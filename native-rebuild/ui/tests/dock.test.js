@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animationAvailable:true,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,replaceTaskbar:false,reserveWorkArea:false,statusBar:false,statusBarReserve:true,statusBarAllDisplays:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animationAvailable:true,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,replaceTaskbar:false,reserveWorkArea:false,statusBar:false,statusBarReserve:true,statusBarAllDisplays:false,statusAutoDedup:true,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -193,9 +193,10 @@ test('Status bar preferences survive native acknowledgements and legacy snapshot
   assert.equal(legacy.dock.statusBar,false);
   assert.equal(legacy.dock.statusBarReserve,true);
   assert.equal(legacy.dock.statusBarAllDisplays,false);
+  assert.equal(legacy.dock.statusAutoDedup,true);
   const sent=[];
   const bridge=createBridge({postMessage:value=>sent.push(value)});
-  for(const [key,changed] of [['statusBar',true],['statusBarReserve',false],['statusBarAllDisplays',true]]) {
+  for(const [key,changed] of [['statusBar',true],['statusBarReserve',false],['statusBarAllDisplays',true],['statusAutoDedup',false]]) {
     const pending=reduce(legacy,{type:'request',scope:'dock',key,value:changed});
     assert.equal(bridge.send('dock',key,changed),true);
     assert.equal(bridge.send('dock',key,String(changed)),false);
@@ -204,7 +205,7 @@ test('Status bar preferences survive native acknowledgements and legacy snapshot
     assert.equal(reduce(pending,{type:'host',message:result}).dock[key],changed);
     assert.equal(validHostMessage(snapshot({[key]:'false'})),false);
   }
-  assert.deepEqual(sent,['v1|dock|statusBar|true','v1|dock|statusBarReserve|false','v1|dock|statusBarAllDisplays|true']);
+  assert.deepEqual(sent,['v1|dock|statusBar|true','v1|dock|statusBarReserve|false','v1|dock|statusBarAllDisplays|true','v1|dock|statusAutoDedup|false']);
 });
 test('Dock settings place control center after running apps and omit launchpad counts',()=>{
   const state={...initialState(),dock:{...initialState().dock,enabled:true,running:true,material:'frosted-glass',pinned:4,added:1},dockStatus:'idle'};
@@ -214,7 +215,7 @@ test('Dock settings place control center after running apps and omit launchpad c
   assert.match(settings,/data-dock-animation-group hidden/);
   const supported={...state,dock:{...state.dock,animationAvailable:true}};
   assert.match(dockPage(supported,'settings'),/data-dock-animation-group>/);
-  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,6);
+  assert.equal([...settings.matchAll(/class="settings-group__body"/g)].length,7);
   assert.doesNotMatch(settings,/data-action="dock-reflection"/);
   for(const value of ['liquid-glass','frosted-glass','none'])
     assert.ok(settings.includes(`data-dock-material="${value}" aria-pressed="${value==='frosted-glass'}"`));

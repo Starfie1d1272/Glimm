@@ -287,7 +287,11 @@ int main() {
         Check(Encode(old, encoded) && Decode(encoded, reopened, key) && !reopened.statusBar && reopened.ShowStatusBar(),
               "replacement follows configuration without pinning an override");
         reopened.enabled = false;
-        Check(!reopened.ShowStatusBar(), "disabled Dock has no status bar");
+        Check(!reopened.ShowStatusBar(), "automatic status bar follows enabled replacement");
+        reopened.statusBar=true; reopened.statusAutoDedup=false;
+        Check(Encode(reopened,encoded) && Decode(encoded,old,key) && old.ShowStatusBar() && !old.enabled && !old.statusAutoDedup,
+              "explicit standalone top bar and manual entry policy survive restart");
+        old.enabled=true;
         old.statusBar = false;
         Check(Encode(old, encoded) && Decode(encoded, reopened, key) && !reopened.ShowStatusBar(),
               "explicit off survives restart during replacement");

@@ -268,6 +268,34 @@ int main(int argc,char** argv){
     for(int i=0;i<6;++i)reading.snapshot->hourly.push_back({"2026-09-26T06:00",20.0+i,i*20,u8"多云",true});
     Expect(WeatherStatus(reading)==L"更新失败 · 显示上次天气","stale data error stays honest");
     Expect(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"COM");
+    if(argc==3&&std::string(argv[1])=="--glass-ink"){
+        std::filesystem::create_directories(argv[2]);
+        reading.snapshot->temperature=-1;
+        for(bool bright:{false,true}) for(int style=1;style<=4;++style){
+            WidgetCanvas canvas; WidgetBitmap bitmap;
+            Expect(canvas.Begin(320,152,96),"weather ink canvas");
+            canvas.defaultInk=bright?0x19191c:0xffffff;
+            DrawWeather(canvas,320,152,reading,"auto",style);
+            Expect(canvas.Finish(bitmap),"weather ink render");
+            unsigned readable=0;
+            for(auto& pixel:bitmap.pixels){
+                const unsigned a=pixel>>24;
+                // Count text color, not the chromatic native weather icon.
+                if(a>180 && (bright ? (pixel&0xffffffu)==0x19191c : (pixel&0xffffffu)==0xffffffu)) ++readable;
+                const auto bg=(bright?240u:32u)*(255-a)/255;
+                pixel=0xff000000u|((pixel&0xffffffu)+bg*0x010101u);
+            }
+            Expect(readable>50,"weather has visible foreground strokes");
+            BITMAPFILEHEADER file{}; BITMAPINFOHEADER info{};
+            file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(info);file.bfSize=file.bfOffBits+static_cast<DWORD>(bitmap.pixels.size()*4);
+            info.biSize=sizeof(info);info.biWidth=bitmap.width;info.biHeight=-static_cast<LONG>(bitmap.height);info.biPlanes=1;info.biBitCount=32;
+            std::ofstream out(std::filesystem::path(argv[2])/(std::string(bright?"weather-light-":"weather-dark-")+std::to_string(style)+".bmp"),std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&file),sizeof(file));out.write(reinterpret_cast<const char*>(&info),sizeof(info));
+            out.write(reinterpret_cast<const char*>(bitmap.pixels.data()),bitmap.pixels.size()*4);
+            Expect(out.good(),"weather foreground evidence");
+        }
+        CoUninitialize();return 0;
+    }
     CheckDomesticIcons();
     CheckCloudMinification();
     CheckLongLocation();

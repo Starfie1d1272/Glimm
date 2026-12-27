@@ -84,7 +84,7 @@ void Hours(WidgetCanvas& canvas,const Facts& f,const Frame& m){
     }
 }
 void Status(WidgetCanvas& canvas,const WeatherReading& reading,const Frame& m){
-    canvas.Text(WeatherStatus(reading),{m.left,m.floor-13*m.s,m.right-m.left,11*m.s},8*m.s,0xffd5ae,1,false,WidgetTextAlign::Center);
+    canvas.Text(WeatherStatus(reading),{m.left,m.floor-13*m.s,m.right-m.left,11*m.s},8*m.s,canvas.defaultInk==0xffffff?0xffd5ae:0x854608,1,false,WidgetTextAlign::Center);
 }
 
 // 样式一: the icon leads a bold temperature with today's range beside it, the
