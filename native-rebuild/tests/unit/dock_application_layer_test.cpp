@@ -819,21 +819,24 @@ int StatusBarPreview() {
         "blank space passes input through");
     std::printf("gap HWND=%p expected=%p\n",WindowFromPoint({bounds.left+width/2,bounds.top+height/2}),bg);std::fflush(stdout);
     Check(WindowFromPoint({bounds.left+width/2,bounds.top+height/2})==bg,"actual transparent gap resolves to underlying window");
+    std::puts("start hit scan");std::fflush(stdout);
     bool hit=false;
-    for(LONG x=width-10;x>width*3/5;--x) {
+    for(LONG x=width-10;x>width*3/5;x-=2) {
         const LONG screenX=bounds.left+x,screenY=bounds.top+height/2;
         if(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(screenX,screenY))==HTCLIENT)
         {
-            hit |= WindowFromPoint({screenX,screenY})==bar.Handle();
+            if(!hit) hit=WindowFromPoint({screenX,screenY})==bar.Handle();
             SendMessageW(bar.Handle(),WM_LBUTTONUP,0,MAKELPARAM(x,height/2));
         }
     }
+    std::printf("end hit scan hit=%d actions=%zu\n",hit,clicks.size());std::fflush(stdout);
     Check(hit,"actual OS hit testing resolves to the native status bar");
     for(const auto action:{StatusBarAction::Clock,StatusBarAction::Tray,StatusBarAction::ControlCenter,StatusBarAction::Input,
                            StatusBarAction::Volume,StatusBarAction::Battery,StatusBarAction::Network}) {
+        std::printf("action %d count=%zu\n",static_cast<int>(action),static_cast<std::size_t>(std::count(clicks.begin(),clicks.end(),action)));std::fflush(stdout);
         Check(std::find(clicks.begin(),clicks.end(),action)!=clicks.end(),"status action has its own hit region");
     }
-    bar.Stop();DestroyWindow(bg);CoUninitialize();
+    std::puts("stop bar");std::fflush(stdout);bar.Stop();DestroyWindow(bg);CoUninitialize();
     std::puts("PASS: native status-bar composition, transparent margin and seven distinct clickable actions.");
     return 0;
 }
