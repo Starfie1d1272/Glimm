@@ -719,13 +719,21 @@ COLORREF StatusBackdropColor(int phase, int i) {
     return phase==0?RGB(31+i*2,45+i*2,68+i*2):
         phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
 }
+// Narrow tiles guarantee several transitions within both a percentage
+// label and the longer clock label, independent of locale/font metrics.
+int StatusBackdropTile(int phase,LONG x,LONG width) {
+    return phase==3?static_cast<int>(x/14):static_cast<int>(std::clamp(x*8/width,0L,7L));
+}
 LRESULT CALLBACK BackdropProcedure(HWND window,UINT msg,WPARAM w,LPARAM l) {
     if (msg==WM_PAINT) {
         PAINTSTRUCT ps{}; HDC dc=BeginPaint(window,&ps);
         RECT client{};GetClientRect(window,&client);
-        for(int i=0;i<8;++i) {
-            RECT tile{client.right*i/8,0,client.right*(i+1)/8,client.bottom};
-            const HBRUSH brush=CreateSolidBrush(StatusBackdropColor(static_cast<int>(GetWindowLongPtrW(window,GWLP_USERDATA)),i));
+        const int phase=static_cast<int>(GetWindowLongPtrW(window,GWLP_USERDATA));
+        const int count=phase==3?(client.right+13)/14:8;
+        for(int i=0;i<count;++i) {
+            RECT tile{phase==3?i*14:client.right*i/8,0,
+                phase==3?std::min(client.right,LONG((i+1)*14)):client.right*(i+1)/8,client.bottom};
+            const HBRUSH brush=CreateSolidBrush(StatusBackdropColor(phase,i));
             FillRect(dc,&tile,brush);DeleteObject(brush);
         }
         EndPaint(window,&ps);
@@ -802,7 +810,7 @@ int StatusBarPreview() {
     RECT bounds{};GetWindowRect(bar.Handle(),&bounds);
     const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
     Check(width*96/GetDpiForWindow(bar.Handle())>=900 && height>=20,"status bar geometry fits seven cells");
-    for(int phase=0;phase<3;++phase) {
+    for(int phase=0;phase<4;++phase) {
         // Live contrasting backdrop windows, analogous to wallpaper / app chrome.
         SetWindowLongPtrW(bg,GWLP_USERDATA,phase);
         InvalidateRect(bg,nullptr,FALSE);UpdateWindow(bg);
@@ -811,11 +819,11 @@ int StatusBarPreview() {
         bar.Update(state,L"EN");Pump(200);DwmFlush();
         std::puts("updated");std::fflush(stdout);
         bar.Update(state,L"EN");Pump(120);DwmFlush();
-        const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
+        const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":phase==2?L"mixed.bmp":L"cross-boundary.bmp"),bounds);
         const auto pixelAt=[&](LONG x,LONG y) {const auto p=pixels[(y-bounds.top)*width+x-bounds.left];return RGB((p>>16)&255,(p>>8)&255,p&255);};
         const POINT gap{bounds.left+width*3/4,bounds.top+1};
         const COLORREF actual=pixelAt(gap.x,gap.y);
-        const auto tile=std::clamp((gap.x-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L);
+        const auto tile=StatusBackdropTile(phase,gap.x-info.rcWork.left,info.rcWork.right-info.rcWork.left);
         const auto expected=StatusBackdropColor(phase,tile);
         Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2 &&
               abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2 &&
@@ -824,13 +832,13 @@ int StatusBarPreview() {
         for (LONG yy=bounds.top+5;yy<bounds.bottom-4;yy+=2) {
             for (LONG xx=bounds.right-180;xx<bounds.right-16;xx+=2) {
                 const auto pixel=pixelAt(xx,yy);
-                const auto expectedPixel=StatusBackdropColor(phase,std::clamp((xx-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L));
+                const auto expectedPixel=StatusBackdropColor(phase,StatusBackdropTile(phase,xx-info.rcWork.left,info.rcWork.right-info.rcWork.left));
                 if (abs(int(GetRValue(pixel))-int(GetRValue(expectedPixel)))>40) ++foregroundPixels;
             }
         }
         Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
     }
-    std::puts("three captures and color checks passed");std::fflush(stdout);
+    std::puts("four captures and color checks passed");std::fflush(stdout);
     // Check transparent space and real independent clickable cell actions.
     Check(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(bounds.left+10,bounds.top+height/2))==HTTRANSPARENT,
         "blank space passes input through");
