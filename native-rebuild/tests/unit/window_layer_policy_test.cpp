@@ -1,5 +1,6 @@
 #include "platform/windows/widget_ui/desktop_level.h"
 #include <cstdio>
+#include <string>
 #include "apps/shell/balanced_game_policy.h"
 #include <atomic>
 #include <thread>
@@ -172,7 +173,7 @@ void PassiveFullscreenScenario(){
     const VisibleSurface manager{{0,0,800,560},false,true,WS_OVERLAPPEDWINDOW|WS_MAXIMIZE};
     const VisibleSurface projector{secondary,true,false,WS_POPUP};
     const VisibleSurface maximized{secondary,true,true,WS_OVERLAPPEDWINDOW|WS_MAXIMIZE};
-    const VisibleSurface coveringApp{{850,30,1300,500},false,false,WS_OVERLAPPEDWINDOW};
+    const VisibleSurface coveringApp{{850,30,1550,500},false,false,WS_OVERLAPPEDWINDOW};
     auto found=VisibleFullscreen({manager,projector},monitors);
     Check(found.size()==1&&EqualRect(&found.front(),&secondary),
           "a nonforeground borderless projector protects only its displayed monitor");
@@ -180,6 +181,12 @@ void PassiveFullscreenScenario(){
           "a fullscreen window behind an ordinary application is not an active projector");
     Check(VisibleFullscreen({manager,maximized},monitors).empty(),
           "a monitor-sized ordinary maximized app does not activate passive fullscreen");
+    const VisibleSurface seam{{0,0,802,600},false,true,WS_OVERLAPPEDWINDOW};
+    const VisibleSurface helper{{900,10,902,12},false,false,WS_POPUP};
+    const VisibleSurface dialog{{1000,90,1240,240},false,false,WS_OVERLAPPEDWINDOW};
+    found=VisibleFullscreen({seam,helper,dialog,projector},monitors);
+    Check(found.size()==1&&EqualRect(&found.front(),&secondary),
+          "monitor seam, tiny helper and small dialog do not expose the projector");
     const auto shellSurface=VisibleSurface{secondary,false,false,WS_POPUP};
     Check(VisibleFullscreen({manager,shellSurface,projector},monitors).empty(),
           "a returning desktop does not expose a background fullscreen window as active");
@@ -203,6 +210,82 @@ void PassiveFullscreenScenario(){
     Check(!Suppressed(top)&&!Suppressed(bottom),"passive projector exit releases only the affected roots");
     Stop();contextReader={};
     for(HWND h:{bottom,top,app,first})DestroyWindow(h);
+}
+constexpr wchar_t PassiveProjectorClass[]=L"GlimmLayerPolicyExternalProjector";
+constexpr UINT ProjectorMaximize=WM_APP+15,ProjectorRestore=WM_APP+16;
+LRESULT CALLBACK ProjectorProc(HWND h,UINT m,WPARAM w,LPARAM l){
+    if(m==ProjectorMaximize){
+        SetWindowLongPtrW(h,GWL_STYLE,WS_OVERLAPPEDWINDOW|WS_VISIBLE);
+        SetWindowPos(h,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        ShowWindow(h,SW_MAXIMIZE);return 0;
+    }
+    if(m==ProjectorRestore){
+        ShowWindow(h,SW_RESTORE);
+        SetWindowLongPtrW(h,GWL_STYLE,WS_POPUP|WS_VISIBLE);
+        const auto screen=MonitorFromWindow(h,MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{sizeof(info)};GetMonitorInfoW(screen,&info);
+        const auto& r=info.rcMonitor;
+        SetWindowPos(h,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_FRAMECHANGED);
+        return 0;
+    }
+    if(m==WM_CLOSE){DestroyWindow(h);PostQuitMessage(0);return 0;}
+    return DefWindowProcW(h,m,w,l);
+}
+int ExternalProjector(){
+    MONITORINFO info{sizeof(info)};
+    if(!GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&info))return 2;
+    WNDCLASSW c{};c.hInstance=GetModuleHandleW(nullptr);c.lpfnWndProc=ProjectorProc;c.lpszClassName=PassiveProjectorClass;
+    RegisterClassW(&c);const auto& r=info.rcMonitor;
+    const auto window=CreateWindowExW(WS_EX_NOACTIVATE,PassiveProjectorClass,L"Passive projector fixture",WS_POPUP|WS_VISIBLE,
+        r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,c.hInstance,nullptr);
+    if(!window)return 2;
+    MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    return 0;
+}
+void PassiveFullscreenLiveScenario(const wchar_t* desktopName){
+    using namespace window_layer;
+    wchar_t exe[MAX_PATH]{};GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    wchar_t args[MAX_PATH+64]{};swprintf_s(args,L"\"%ls\" --passive-projector",exe);
+    STARTUPINFOW startup{sizeof(startup)};startup.lpDesktop=const_cast<wchar_t*>(desktopName);
+    PROCESS_INFORMATION child{};
+    if(!CreateProcessW(exe,args,nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&child)){
+        Check(false,"start external projector on isolated desktop");return;
+    }
+    HWND projector=nullptr;
+    for(unsigned i=0;i<100&&!projector;++i){Sleep(30);projector=FindWindowW(PassiveProjectorClass,nullptr);}
+    Check(projector!=nullptr,"external borderless projector becomes visible on isolated desktop");
+    if(projector){
+        MONITORINFO info{sizeof(info)};
+        GetMonitorInfoW(MonitorFromWindow(projector,MONITOR_DEFAULTTOPRIMARY),&info);
+        const auto r=info.rcMonitor;const LONG width=r.right-r.left,height=r.bottom-r.top;
+        const auto manager=Make(L"GlimmPassiveLiveManager",{r.left+width/3,r.top+height/3,r.left+width/2,r.top+height/2},0);
+        const auto helper=Make(L"GlimmPassiveLiveHelper",{r.left+2,r.top+2,r.left+4,r.top+4},0);
+        constexpr UINT restack=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW;
+        SetWindowPos(projector,HWND_TOP,0,0,0,0,restack);
+        SetWindowPos(manager,HWND_TOP,0,0,0,0,restack);
+        SetWindowPos(helper,HWND_TOP,0,0,0,0,restack);
+        Pump();
+        const auto protectedDisplay=[&]{
+            const auto found=CapturePassiveFullscreen(manager,{});
+            return std::any_of(found.begin(),found.end(),[&](const RECT& d){return EqualRect(&d,&r)!=FALSE;});
+        };
+        Check(protectedDisplay(),"production scan detects separate process projector behind tiny helper and foreground dialog");
+        SetWindowPos(manager,HWND_TOP,r.left,r.top,width,height,SWP_NOACTIVATE);
+        Pump();Check(!protectedDisplay(),"production scan excludes background fullscreen behind a covering ordinary app");
+        SetWindowPos(manager,HWND_TOP,r.left+20,r.top+20,width/4,height/4,SWP_NOACTIVATE);
+        Pump();Check(protectedDisplay(),"production scan restores passive fullscreen after covering window shrinks");
+        SendMessageW(projector,ProjectorMaximize,0,0);
+        Pump();Check(!protectedDisplay(),"production scan excludes ordinary maximized external app");
+        SendMessageW(projector,ProjectorRestore,0,0);Pump();
+        Check(protectedDisplay(),"production scan recognizes restored external borderless presentation");
+        DestroyWindow(helper);DestroyWindow(manager);
+        PostMessageW(projector,WM_CLOSE,0,0);
+    }
+    if(WaitForSingleObject(child.hProcess,5000)!=WAIT_OBJECT_0){
+        Check(false,"external fixture exits normally");TerminateProcess(child.hProcess,1);
+        WaitForSingleObject(child.hProcess,1000);
+    }
+    CloseHandle(child.hThread);CloseHandle(child.hProcess);
 }
 void DesktopPeekScenario(){
     using namespace window_layer;
@@ -752,11 +835,12 @@ void ImmediateRestackScenario(){
     DestroyWindow(widget);DestroyWindow(view);DestroyWindow(host);
 }
 }
-int main(){
+int main(int argc,char** argv){
+    if(argc==2&&std::string(argv[1])=="--passive-projector")return ExternalProjector();
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
-    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DockPreviewScenario();PassiveFullscreenScenario();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();BackgroundExplorerShowScenario();ImmediateRestackScenario();});test.join();CloseDesktop(desktop);
+    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DockPreviewScenario();PassiveFullscreenScenario();PassiveFullscreenLiveScenario(name);DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();BackgroundExplorerShowScenario();ImmediateRestackScenario();});test.join();CloseDesktop(desktop);
     if(!failures)std::puts("PASS isolated display policy: fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }
