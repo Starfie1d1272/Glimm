@@ -761,10 +761,12 @@ int StatusBarPreview() {
     wchar_t runner[32768]{}, actions[16]{};
     Check(GetEnvironmentVariableW(L"GITHUB_ACTIONS",actions,16) && wcscmp(actions,L"true")==0 &&
         GetEnvironmentVariableW(L"LUME_STATUS_BAR_PREVIEW",runner,32768),"CI-only status preview");
+    std::printf("BEGIN status preview\n"); std::fflush(stdout);
     Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize status preview COM");
     std::filesystem::create_directories(runner);
     MONITORINFO info{sizeof(info)};
     Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status bar monitor");
+    std::printf("MONITOR %ldx%ld\n",info.rcWork.right-info.rcWork.left,info.rcWork.bottom-info.rcWork.top); std::fflush(stdout);
     const auto bg=Window(L"GlimmStatusBackdropFixture",info.rcWork);
     SetWindowLongPtrW(bg,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(BackdropProcedure));
     ShowWindow(bg,SW_SHOWNOACTIVATE);
@@ -772,7 +774,9 @@ int StatusBarPreview() {
     DisplayMonitor monitor{}; monitor.bounds=info.rcMonitor;monitor.work=info.rcWork;monitor.primary=true;
     std::vector<StatusBarAction> clicks;
     StatusBar bar(GetModuleHandleW(nullptr),[&](StatusBarAction a,HWND,RECT){ clicks.push_back(a); });
+    std::puts("CONFIGURE");std::fflush(stdout);
     Check(bar.Configure(monitor,false),"show floating native status bar");
+    std::puts("CONFIGURED");std::fflush(stdout);
     control_center::State state;state.wifiAdapter=true;state.wifiConnected=true;state.signal=80;
     state.volume=65;state.audioAvailable=true;state.batteryAvailable=true;state.battery=83;
     RECT bounds{};GetWindowRect(bar.Handle(),&bounds);
@@ -782,9 +786,12 @@ int StatusBarPreview() {
         // Live contrasting backdrop windows, analogous to wallpaper / app chrome.
         SetWindowLongPtrW(bg,GWLP_USERDATA,phase);
         InvalidateRect(bg,nullptr,FALSE);UpdateWindow(bg);
+        std::printf("phase=%d begin\n",phase);std::fflush(stdout);
         Pump(150);DwmFlush();
         bar.Update(state,L"EN");Pump(200);DwmFlush();
+        std::puts("updated");std::fflush(stdout);
         bar.Update(state,L"EN");Pump(120);DwmFlush();
+        SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
         const POINT gap{bounds.left+width*3/4,bounds.top+1};
         HDC screen=GetDC(nullptr);
         const COLORREF actual=GetPixel(screen,gap.x,gap.y);ReleaseDC(nullptr,screen);
@@ -806,7 +813,6 @@ int StatusBarPreview() {
         }
         ReleaseDC(nullptr,screen);
         Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
-        SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
     }
     // Check transparent space and real independent clickable cell actions.
     Check(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(bounds.left+10,bounds.top+height/2))==HTTRANSPARENT,
