@@ -829,14 +829,23 @@ int StatusBarPreview() {
               abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2 &&
               abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"transparent margin retains real backdrop color");
         unsigned foregroundPixels=0;
+        unsigned inkPixels=0;
         for (LONG yy=bounds.top+5;yy<bounds.bottom-4;yy+=2) {
             for (LONG xx=bounds.right-180;xx<bounds.right-16;xx+=2) {
                 const auto pixel=pixelAt(xx,yy);
                 const auto expectedPixel=StatusBackdropColor(phase,StatusBackdropTile(phase,xx-info.rcWork.left,info.rcWork.right-info.rcWork.left));
                 if (abs(int(GetRValue(pixel))-int(GetRValue(expectedPixel)))>40) ++foregroundPixels;
+                const auto near=[&](int r,int g,int b) {
+                    return abs(int(GetRValue(pixel))-r)<=10 &&
+                        abs(int(GetGValue(pixel))-g)<=10 && abs(int(GetBValue(pixel))-b)<=10;
+                };
+                if(near(22,24,28)||near(250,250,250)) ++inkPixels;
             }
         }
         Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
+        // Dense mixed colors and their contrast tints are far from either
+        // foreground color; a painted background alone cannot pass this.
+        if(phase==3) Check(inkPixels>10,"cross-boundary capture contains actual crisp foreground ink");
     }
     std::puts("four captures and color checks passed");std::fflush(stdout);
     // Check transparent space and real independent clickable cell actions.
