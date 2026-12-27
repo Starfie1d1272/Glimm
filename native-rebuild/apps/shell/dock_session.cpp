@@ -246,6 +246,7 @@ struct DockSession::Impl {
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
     std::vector<std::unique_ptr<StatusBar>> statusBars;
+    std::vector<bool> statusCoverage;
     control_center::State statusSnapshot;
     std::future<control_center::State> statusRead;
     ULONGLONG statusReadAt = 0;
@@ -346,7 +347,6 @@ struct DockSession::Impl {
     }
     void StopDocks() {
         EndSummon();
-        StopStatusBars();
         for (auto& window : docks) window->Stop();
         projected.clear();
         activeSlot = 0;
@@ -406,7 +406,7 @@ struct DockSession::Impl {
         for (auto& bar : statusBars) bar->Update(statusSnapshot,inputLanguage);
     }
     void ActivateStatus(StatusBarAction action, HWND owner, RECT anchor) {
-        if (!StatusOwner(owner) || stopped || !ready || gameIdle || !CurrentDesktopAcceptsInput()) return;
+        if (!StatusOwner(owner) || stopped || gameIdle || !CurrentDesktopAcceptsInput()) return;
         switch(action) {
         case StatusBarAction::Tray:
             controlCenter.Close();
@@ -728,7 +728,7 @@ struct DockSession::Impl {
             {"reflectionRatio", prefs.reflectionRatio}, {"reflectionTransparency", prefs.reflectionTransparency},
             {"systemTray", dock::SystemTrayAvailable && prefs.controlCenter},
             {"showNotificationArea", prefs.showNotificationArea},
-            {"statusBar",prefs.ShowStatusBar()},{"statusBarReserve",prefs.statusBarReserve},{"statusBarAllDisplays",prefs.statusBarAllDisplays},
+            {"statusBar",prefs.ShowStatusBar()},{"statusBarReserve",prefs.statusBarReserve},{"statusBarAllDisplays",prefs.statusBarAllDisplays},{"statusAutoDedup",prefs.statusAutoDedup},
             {"replaceTaskbar",prefs.replaceTaskbar}, {"reserveWorkArea",prefs.reserveWorkArea}, {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
             {"summonHotkeyRegistered",summonHotkeyRegistered},
@@ -921,7 +921,7 @@ struct DockSession::Impl {
         return success;
     }
     bool Refresh(bool force = false) {
-        if (!ready) return false;
+        if (!ready && !prefs.ShowStatusBar()) return false;
         if (gameIdle && !force && !summoned) return true;
         bool inventoryChanged = false;
         const auto now = GetTickCount64();
@@ -935,6 +935,7 @@ struct DockSession::Impl {
             }
         }
         RefreshStatusBars();
+        if (!prefs.enabled) return !statusBars.empty() && std::all_of(statusBars.begin(),statusBars.end(),[](const auto& bar){return bar->Handle()!=nullptr;});
         auto desired = Targets();
         if (desired.empty()) {
             diag::Log("dock", "restore: no display available");
@@ -942,6 +943,15 @@ struct DockSession::Impl {
             return FinishLayout(false);
         }
         const bool moved = desired != projected;
+        std::vector<bool> covered;
+        for(const auto& monitor:desired) covered.push_back(prefs.statusAutoDedup &&
+            std::any_of(statusBars.begin(),statusBars.end(),[&](const auto& bar){
+                const HWND handle=bar->Handle();
+                return StatusOwner(handle)&&MonitorFromWindow(handle,MONITOR_DEFAULTTONULL)==
+                    MonitorFromPoint({monitor.bounds.left+(monitor.bounds.right-monitor.bounds.left)/2,
+                                      monitor.bounds.top+(monitor.bounds.bottom-monitor.bounds.top)/2},MONITOR_DEFAULTTONULL);
+            }));
+        const bool coverageChanged=covered!=statusCoverage;
         auto running = dock_sources::RunningApps();
         const bool managerOpen = managerVisible && managerVisible();
         if (managerOpen && options.managerWindow && !lumePath.empty())
@@ -954,10 +964,11 @@ struct DockSession::Impl {
         // Explorer can hide one of the two layered Dock windows while
         // restarting its desktop host. Keep refreshing in that state so the
         // Dock re-shows and restacks instead of waiting for a process restart.
-        if (!force && !moved && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
+        if (!force && !moved && !coverageChanged && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
                 [](const auto& window) { return window->LayersVisible(); }))
             return FinishLayout(true, inventoryChanged);
         items = std::move(next);
+        statusCoverage=std::move(covered);
         if (moved) {
             EndSummon();
             controlCenter.Close(); collectionPopup.Hide(); launchpad.Hide();
@@ -972,7 +983,14 @@ struct DockSession::Impl {
         look.reserveWorkArea = prefs.reserveWorkArea && !options.verification;
         for (std::size_t slot = 0; slot < projected.size(); ++slot) {
             look.monitor = projected[slot];
-            if (!docks[slot]->Show(items, look)) {
+            auto visible=items;
+            if (statusCoverage[slot]) {
+                visible.erase(std::remove_if(visible.begin(),visible.end(),[](const auto& item){
+                    return item.kind==dock::Kind::SystemTray||item.kind==dock::Kind::NotificationArea;
+                }),visible.end());
+                if(!visible.empty()&&visible.back().kind==dock::Kind::Separator) visible.pop_back();
+            }
+            if (!docks[slot]->Show(visible, look)) {
                 diag::Log("dock", "window show or paint failed, slot=" + std::to_string(slot));
                 error = "runtime"; return FinishLayout(false);
             }
@@ -1189,7 +1207,10 @@ struct DockSession::Impl {
         return CallNextHookEx(self ? self->summonMouseHook : nullptr, code, message, data);
     }
     bool CreateHelper() {
-        if (helper) return true;
+        if (helper) {
+            if (prefs.enabled && !hook) StartDockHooks();
+            return true;
+        }
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.hInstance = instance;
@@ -1199,6 +1220,10 @@ struct DockSession::Impl {
         helper = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
         if (!helper) return false;
         current = this;
+        if(prefs.enabled) StartDockHooks();
+        return true;
+    }
+    void StartDockHooks() {
         hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, WindowEvent, 0, 0,
                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         // Minimized windows join and leave the Dock promptly.
@@ -1208,7 +1233,11 @@ struct DockSession::Impl {
             SetTimer(helper, PollTimer, 3000, nullptr);
             SetTimer(helper, PrepareTimer, 2500, nullptr);
         }
-        return true;
+    }
+    void StopDockHooks() {
+        if (hook) { UnhookWinEvent(hook); hook = nullptr; }
+        if (minimizeHook) { UnhookWinEvent(minimizeHook); minimizeHook = nullptr; }
+        if(helper){KillTimer(helper,PollTimer);KillTimer(helper,PrepareTimer);KillTimer(helper,SettleTimer);}
     }
     void DestroyHelper(bool keepIcons = false) {
         pendingMenu.reset();
@@ -1302,7 +1331,7 @@ struct DockSession::Impl {
             }
             return 0;
         }
-        if (self && message == WM_TIMER && w == StatusTimer) { self->RefreshStatusValues(); return 0; }
+        if (self && message == WM_TIMER && w == StatusTimer) { if(self->prefs.enabled) self->RefreshStatusValues(); else self->Refresh(); return 0; }
         if (self && message == WM_TIMER && w == MotionTimer) {
             self->PollMotion();
             return 0;
@@ -1327,8 +1356,16 @@ struct DockSession::Impl {
             launchpad.Stop();
             collectionPopup.Stop();
             StopDocks();
-            DestroyHelper(true);
+            StopDockHooks();
+            icons.Suspend();
+            launchpadDesktop.clear();
             items.clear();
+            if(value.ShowStatusBar()) {
+                if(!CreateHelper() || !Refresh(true)) return false;
+            } else {
+                StopStatusBars();
+                DestroyHelper(true);
+            }
             const bool stoppedAnimation = animation.Stop();
             motionRunning = false;
             return stoppedAnimation;
@@ -1426,8 +1463,13 @@ struct DockSession::Impl {
         if (!idleChanged && dockEdgeProtected == protectDockEdge) return;
         gameIdle=idle;
         dockEdgeProtected=protectDockEdge;
-        if (!idle && !ready && prefs.enabled && !stopped && restoreAttempts && !restoreTimer) ScheduleRestore();
-        if (!helper || !ready || stopped) return;
+        if (!idle && !ready && (prefs.enabled||prefs.ShowStatusBar()) && !stopped && restoreAttempts && !restoreTimer) ScheduleRestore();
+        if (!helper || stopped) return;
+        if (!ready) {
+            if(idle){KillTimer(helper,StatusTimer);statusTimerActive=false;controlCenter.Close();}
+            else Refresh(true);
+            return;
+        }
         if (dock::IsEdgeSummon(prefs.summonMode) && !WantsEdgeSummon()) EndSummon();
         if (!idleChanged) {
             if (dock::IsEdgeSummon(prefs.summonMode)) UpdateSummonTriggers(true);
@@ -1472,14 +1514,14 @@ struct DockSession::Impl {
         auto* self = it->second;
         if (self->applying) return;
         self->CancelRestore();
-        if (self->stopped || self->gameIdle || !self->prefs.enabled) return;
+        if (self->stopped || self->gameIdle || (!self->prefs.enabled && !self->prefs.ShowStatusBar())) return;
         const bool recovered = self->Restore(true);
         if (self->notify && (recovered || !self->restoreTimer))
             self->notify(self->State(), !recovered);
     }
     void ScheduleRestore() {
         static constexpr UINT delays[] = {750, 1500, 3000, 6000, 12000};
-        if (restoreTimer || stopped || !prefs.enabled || restoreAttempts >= ARRAYSIZE(delays)) return;
+        if (restoreTimer || stopped || (!prefs.enabled && !prefs.ShowStatusBar()) || restoreAttempts >= ARRAYSIZE(delays)) return;
         restoreTimer = SetTimer(nullptr, 0, delays[restoreAttempts++], RetryRestore);
         if (restoreTimer) restoreTimers.emplace(restoreTimer, this);
         else diag::Log("dock", "could not schedule recovery");
@@ -1492,7 +1534,10 @@ struct DockSession::Impl {
         ResolveTargets();
         const bool ok = Runtime(prefs, true);
         if (!ok) {
-            Runtime({});
+            StopStatusBars();
+            StopDocks();
+            DestroyHelper(true);
+            animation.Stop(); motionRunning=false; ready=layoutReady=false;
             error = "runtime";
             ScheduleRestore();
             diag::Log("dock", restoreTimer ? "restore failed, retry pending" : "restore failed, no retries left");
@@ -1528,7 +1573,7 @@ struct DockSession::Impl {
             if (rollback) CancelRestore();
             else {
                 layoutReady = false;
-                if (previous.enabled) ScheduleRestore();
+                if (previous.enabled||previous.ShowStatusBar()) ScheduleRestore();
             }
             UpdateSummonTriggers(true);
             error = rollback ? (ok ? "save" : motionFailed ? "animation" : "runtime") : "rollback";
@@ -2360,6 +2405,8 @@ struct DockSession::Impl {
             case PageCommand::DockStatusBarReserveOff: next.statusBarReserve = false; break;
             case PageCommand::DockStatusBarAllDisplaysOn: next.statusBarAllDisplays = true; break;
             case PageCommand::DockStatusBarAllDisplaysOff: next.statusBarAllDisplays = false; break;
+            case PageCommand::DockStatusAutoDedupOn: next.statusAutoDedup = true; break;
+            case PageCommand::DockStatusAutoDedupOff: next.statusAutoDedup = false; break;
             case PageCommand::DockSummonEnable: next.summonEnabled = true; break;
             case PageCommand::DockSummonDisable: next.summonEnabled = false; break;
             case PageCommand::DockSummonShortcutMode: next.summonMode = dock::SummonMode::Shortcut; break;
@@ -2393,6 +2440,7 @@ struct DockSession::Impl {
         launchpad.Stop();
         collectionPopup.Stop();
         StopDocks();
+        StopStatusBars();
         DestroyHelper();
     }
 };

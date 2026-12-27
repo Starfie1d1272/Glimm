@@ -72,8 +72,9 @@ struct Preferences {
     bool replaceTaskbar = false;
     bool reserveWorkArea = false;
     std::optional<bool> statusBar;
-    bool ShowStatusBar() const { return enabled && statusBar.value_or(replaceTaskbar); }
+    bool ShowStatusBar() const { return statusBar.value_or(enabled && replaceTaskbar); }
     bool statusBarReserve = true, statusBarAllDisplays = false;
+    bool statusAutoDedup = true;
     bool showRunning = true;   // separate running-app section; pinned running state is retained
     bool runningPreview = false;
     bool animation = false, animateRestore = true, animateLaunch = true, animateClose = true;

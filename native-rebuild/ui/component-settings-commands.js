@@ -43,6 +43,7 @@ const toggles={
   'dock-status-bar':['dock','statusBar','statusBar'],
   'dock-status-bar-reserve':['dock','statusBarReserve','statusBarReserve'],
   'dock-status-bar-all-displays':['dock','statusBarAllDisplays','statusBarAllDisplays'],
+  'dock-status-auto-dedup':['dock','statusAutoDedup','statusAutoDedup'],
   'dock-summon-enabled':['dock','summonEnabled','summonEnabled'],
   'icons-autoHide':['icons','autoHide','enableAutoHide'],'icons-restoreOnInput':['icons','restoreOnInput','showIconsOnAnyInput'],
   'taskbar-transparent':['taskbar','transparent','transparentTaskbar'],'taskbar-autoHide':['taskbar','autoHide','autoHideTaskbar'],

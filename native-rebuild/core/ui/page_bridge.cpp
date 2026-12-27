@@ -483,6 +483,8 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|statusBarReserve|false", PageCommand::DockStatusBarReserveOff},
         {L"v1|dock|statusBarAllDisplays|true", PageCommand::DockStatusBarAllDisplaysOn},
         {L"v1|dock|statusBarAllDisplays|false", PageCommand::DockStatusBarAllDisplaysOff},
+        {L"v1|dock|statusAutoDedup|true", PageCommand::DockStatusAutoDedupOn},
+        {L"v1|dock|statusAutoDedup|false", PageCommand::DockStatusAutoDedupOff},
         {L"v1|dock|summonEnabled|true", PageCommand::DockSummonEnable},
         {L"v1|dock|summonEnabled|false", PageCommand::DockSummonDisable},
         {L"v1|dock|summonMode|shortcut", PageCommand::DockSummonShortcutMode},

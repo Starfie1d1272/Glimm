@@ -224,7 +224,7 @@ enum class PageCommand {
     PomodoroScaleFirst, PomodoroScaleLast = PomodoroScaleFirst + 250,
     CountdownScaleFirst, CountdownScaleLast = CountdownScaleFirst + 250,
     DockStatusBarOn, DockStatusBarOff, DockStatusBarReserveOn, DockStatusBarReserveOff,
-    DockStatusBarAllDisplaysOn, DockStatusBarAllDisplaysOff,
+    DockStatusBarAllDisplaysOn, DockStatusBarAllDisplaysOff, DockStatusAutoDedupOn, DockStatusAutoDedupOff,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.
