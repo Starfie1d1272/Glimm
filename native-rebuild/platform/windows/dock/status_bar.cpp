@@ -151,7 +151,7 @@ struct StatusBar::Impl {
             state.audioAvailable != snapshot.audioAvailable || state.volume != snapshot.volume ||
             state.muted != snapshot.muted || state.batteryAvailable != snapshot.batteryAvailable ||
             state.battery != snapshot.battery || state.charging != snapshot.charging ||
-            state.wifiAdapter != snapshot.wifiAdapter || state.signal != snapshot.signal;
+            state.wifiAdapter != snapshot.wifiAdapter;
         state = snapshot; input = language; clock = nextClock; dark = nextDark; en = nextEn;
         if (window && IsWindowVisible(window) && !window_layer::Suppressed(window)) {
             const auto next = BackgroundInk();
@@ -266,7 +266,7 @@ struct StatusBar::Impl {
                 for (int i=0;i<3;++i) {
                     const float radius=3.f+3*i;
                     canvas.AnnularSector(x,y+5,radius,radius+t,-45,90,c,
-                        state.wifiConnected && state.signal>=i*30 ? a : a*.35f);
+                        state.wifiConnected ? a : a*.35f);
                 }
                 canvas.Ellipse({x-1,y+4,2,2},c,a);
             }

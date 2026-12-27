@@ -3,6 +3,8 @@
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/status_bar.h"
 #include <fstream>
+#include <algorithm>
+#include <dwmapi.h>
 #include <filesystem>
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
@@ -783,16 +785,34 @@ int StatusBarPreview() {
         Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2 &&
               abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2 &&
               abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"transparent margin retains real backdrop color");
+        unsigned foregroundPixels=0;
+        screen=GetDC(nullptr);
+        for (LONG yy=bounds.top+5;yy<bounds.bottom-4;yy+=2) {
+            for (LONG xx=bounds.right-160;xx<bounds.right-8;xx+=2) {
+                const auto pixel=GetPixel(screen,xx,yy);
+                if (pixel==CLR_INVALID) continue;
+                const auto expectedPixel=StatusBackdropColor(phase,std::clamp((xx-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L));
+                if (abs(int(GetRValue(pixel))-int(GetRValue(expectedPixel)))>40) ++foregroundPixels;
+            }
+        }
+        ReleaseDC(nullptr,screen);
+        Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
         SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
     }
     // Check transparent space and real independent clickable cell actions.
     Check(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(bounds.left+10,bounds.top+height/2))==HTTRANSPARENT,
         "blank space passes input through");
+    Check(WindowFromPoint({bounds.left+width/2,bounds.top+height/2})==bg,"actual transparent gap resolves to underlying window");
+    bool hit=false;
     for(LONG x=width-10;x>width*3/5;--x) {
         const LONG screenX=bounds.left+x,screenY=bounds.top+height/2;
         if(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(screenX,screenY))==HTCLIENT)
+        {
+            hit |= WindowFromPoint({screenX,screenY})==bar.Handle();
             SendMessageW(bar.Handle(),WM_LBUTTONUP,0,MAKELPARAM(x,height/2));
+        }
     }
+    Check(hit,"actual OS hit testing resolves to the native status bar");
     for(const auto action:{StatusBarAction::Clock,StatusBarAction::Tray,StatusBarAction::ControlCenter,StatusBarAction::Input,
                            StatusBarAction::Volume,StatusBarAction::Battery,StatusBarAction::Network}) {
         Check(std::find(clicks.begin(),clicks.end(),action)!=clicks.end(),"status action has its own hit region");
