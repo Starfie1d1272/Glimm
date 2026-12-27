@@ -248,7 +248,7 @@ struct DockSession::Impl {
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
     std::vector<std::unique_ptr<StatusBar>> statusBars;
-    std::vector<bool> statusCoverage;
+    std::vector<unsigned> statusCoverage;
     control_center::State statusSnapshot;
     std::future<control_center::State> statusRead;
     ULONGLONG statusReadAt = 0;
@@ -441,19 +441,21 @@ struct DockSession::Impl {
         case StatusBarAction::Clock: OpenOrganizerTarget(L"ms-settings:dateandtime"); break;
         }
     }
-    void RefreshStatusBars() {
-        if (!prefs.ShowStatusBar() || options.verification || screens.empty()) { if (!statusBars.empty()) StopStatusBars(); return; }
+    bool RefreshStatusBars() {
+        if (!prefs.ShowStatusBar() || options.verification || screens.empty()) { if (!statusBars.empty()) StopStatusBars(); return options.verification || !prefs.ShowStatusBar(); }
         std::vector<DisplayMonitor> monitors;
         if (prefs.statusBarAllDisplays) monitors=screens;
         else monitors.push_back(screens[Primary(screens)-1]);
         if (statusBars.size() != monitors.size()) { StopStatusBars(); }
+        bool configured=true;
         for (std::size_t i=0;i<monitors.size();++i) {
             if (i>=statusBars.size()) statusBars.push_back(std::make_unique<StatusBar>(instance,
                 [this](StatusBarAction action,HWND owner,RECT anchor){ActivateStatus(action,owner,anchor);}));
-            statusBars[i]->Configure(monitors[i],prefs.statusBarReserve);
+            configured=statusBars[i]->Configure(monitors[i],prefs.statusBarReserve)&&configured;
         }
         if (!gameIdle && helper && !statusTimerActive) statusTimerActive=SetTimer(helper,StatusTimer,1000,nullptr)!=0;
         RefreshStatusValues();
+        return configured;
     }
     bool DragHover(POINT point) {
         for (std::size_t slot = 0; slot < projected.size(); ++slot) {
@@ -949,8 +951,8 @@ struct DockSession::Impl {
                 BindLegacyScreen();
             }
         }
-        RefreshStatusBars();
-        if (!prefs.enabled) return options.verification || (!statusBars.empty() && std::all_of(statusBars.begin(),statusBars.end(),[](const auto& bar){return bar->Handle()!=nullptr;}));
+        const bool statusReady=RefreshStatusBars();
+        if (!prefs.enabled) return statusReady;
         auto desired = Targets();
         if (desired.empty()) {
             diag::Log("dock", "restore: no display available");
@@ -958,14 +960,19 @@ struct DockSession::Impl {
             return FinishLayout(false);
         }
         const bool moved = desired != projected;
-        std::vector<bool> covered;
-        for(const auto& monitor:desired) covered.push_back(prefs.statusAutoDedup &&
-            std::any_of(statusBars.begin(),statusBars.end(),[&](const auto& bar){
+        std::vector<unsigned> covered;
+        for(const auto& monitor:desired) {
+            unsigned controls=0;
+            if(prefs.statusAutoDedup) for(const auto& bar:statusBars) {
                 const HWND handle=bar->Handle();
-                return StatusOwner(handle)&&MonitorFromWindow(handle,MONITOR_DEFAULTTONULL)==
+                if(!StatusOwner(handle)||MonitorFromWindow(handle,MONITOR_DEFAULTTONULL)!=
                     MonitorFromPoint({monitor.bounds.left+(monitor.bounds.right-monitor.bounds.left)/2,
-                                      monitor.bounds.top+(monitor.bounds.bottom-monitor.bounds.top)/2},MONITOR_DEFAULTTONULL);
-            }));
+                                      monitor.bounds.top+(monitor.bounds.bottom-monitor.bounds.top)/2},MONITOR_DEFAULTTONULL)) continue;
+                if(bar->HasAction(StatusBarAction::ControlCenter)) controls|=1;
+                if(bar->HasAction(StatusBarAction::Tray)) controls|=2;
+            }
+            covered.push_back(controls);
+        }
         const bool coverageChanged=covered!=statusCoverage;
         auto running = dock_sources::RunningApps();
         const bool managerOpen = managerVisible && managerVisible();
@@ -1001,8 +1008,9 @@ struct DockSession::Impl {
             look.monitor = projected[slot];
             auto visible=items;
             if (statusCoverage[slot]) {
-                visible.erase(std::remove_if(visible.begin(),visible.end(),[](const auto& item){
-                    return item.kind==dock::Kind::SystemTray||item.kind==dock::Kind::NotificationArea;
+                visible.erase(std::remove_if(visible.begin(),visible.end(),[&](const auto& item){
+                    return (item.kind==dock::Kind::SystemTray&&(statusCoverage[slot]&1))||
+                        (item.kind==dock::Kind::NotificationArea&&(statusCoverage[slot]&2));
                 }),visible.end());
                 if(!visible.empty()&&visible.back().kind==dock::Kind::Separator) visible.pop_back();
             }
@@ -1224,7 +1232,7 @@ struct DockSession::Impl {
     }
     bool CreateHelper() {
         if (helper) {
-            if (prefs.enabled && !hook) StartDockHooks();
+            if (prefs.enabled && (!hook||!minimizeHook)) StartDockHooks();
             return true;
         }
         WNDCLASSEXW wc{};
@@ -1240,10 +1248,10 @@ struct DockSession::Impl {
         return true;
     }
     void StartDockHooks() {
-        hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, WindowEvent, 0, 0,
+        if(!hook) hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, WindowEvent, 0, 0,
                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         // Minimized windows join and leave the Dock promptly.
-        minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WindowEvent, 0, 0,
+        if(!minimizeHook) minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WindowEvent, 0, 0,
                                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if (!gameIdle) {
             SetTimer(helper, PollTimer, 3000, nullptr);
@@ -1373,6 +1381,7 @@ struct DockSession::Impl {
             collectionPopup.Stop();
             StopDocks();
             StopDockHooks();
+            pendingMenu.reset(); pendingRecycle.reset();
             icons.Suspend();
             launchpadDesktop.clear();
             items.clear();

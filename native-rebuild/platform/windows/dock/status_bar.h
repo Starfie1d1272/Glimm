@@ -18,6 +18,7 @@ public:
     void Update(const control_center::State&, const std::wstring& input);
     void Stop();
     HWND Handle() const;
+    bool HasAction(StatusBarAction) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

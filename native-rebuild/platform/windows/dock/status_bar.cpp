@@ -385,4 +385,5 @@ void StatusBar::Update(const control_center::State& state,const std::wstring& in
 void StatusBar::Stop(){impl_->Stop();}
 void StatusBar::SetEnglish(bool value){english=value;}
 HWND StatusBar::Handle() const{return impl_->window;}
+bool StatusBar::HasAction(StatusBarAction action) const {return std::any_of(impl_->cells.begin(),impl_->cells.end(),[action](const auto& cell){return cell.action==action;});}
 }
