@@ -835,11 +835,11 @@ int StatusBarPreview() {
                 const auto pixel=pixelAt(xx,yy);
                 const auto expectedPixel=StatusBackdropColor(phase,StatusBackdropTile(phase,xx-info.rcWork.left,info.rcWork.right-info.rcWork.left));
                 if (abs(int(GetRValue(pixel))-int(GetRValue(expectedPixel)))>40) ++foregroundPixels;
-                const auto near=[&](int r,int g,int b) {
+                const auto nearInk=[&](int r,int g,int b) {
                     return abs(int(GetRValue(pixel))-r)<=10 &&
                         abs(int(GetGValue(pixel))-g)<=10 && abs(int(GetBValue(pixel))-b)<=10;
                 };
-                if(near(22,24,28)||near(250,250,250)) ++inkPixels;
+                if(nearInk(22,24,28)||nearInk(250,250,250)) ++inkPixels;
             }
         }
         Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
