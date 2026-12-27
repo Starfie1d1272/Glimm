@@ -539,6 +539,8 @@ int main(int argc,char** argv){
         using lume::material::UsesAutomaticInk;
         using lume::material::DarkInk;
         Expect(UsesAutomaticInk(scope::ForInstance(scope::Clock,2)) &&
+               UsesAutomaticInk(scope::Music) && UsesAutomaticInk(scope::ForInstance(scope::Music,1)) &&
+               UsesAutomaticInk(scope::Weather) && UsesAutomaticInk(scope::ForInstance(scope::Weather,1)) &&
                !UsesAutomaticInk(scope::Dock) && !UsesAutomaticInk(scope::Moments), "text lenses only");
         uint32_t pixels[9]{};
         Expect(DarkInk(pixels,true), "ignore missing samples");

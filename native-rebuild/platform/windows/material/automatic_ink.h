@@ -6,7 +6,8 @@ namespace lume::material {
 constexpr bool UsesAutomaticInk(uint32_t scope) {
     using namespace lume::platform::windows::glass_scope;
     switch (KindOf(scope)) {
-    case Calendar: case Clock: case Countdown: case Pomodoro: case Performance: return true;
+    case Calendar: case Clock: case Countdown: case Pomodoro: case Performance:
+    case Music: case Weather: return true;
     default: return false;
     }
 }
