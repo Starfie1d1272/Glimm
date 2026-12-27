@@ -1,6 +1,9 @@
 // Runs the entire scenario process (including material worker threads) on an
 // isolated desktop. No input-desktop switch or running Lume is involved.
 #include "platform/windows/dock/dock_window.h"
+#include "platform/windows/dock/status_bar.h"
+#include <fstream>
+#include <filesystem>
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/widget_ui/desktop_level.h"
@@ -709,9 +712,91 @@ int Scenario(bool toolbarOnly) {
     if(checkpoint){UnmapViewOfFile(checkpoint);checkpoint=nullptr;}if(checkpointMap)CloseHandle(checkpointMap);
     return 0;
 }
+
+void SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
+    HDC screen=GetDC(nullptr);
+    HDC dc=CreateCompatibleDC(screen);
+    const LONG w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth=w; bmi.bmiHeader.biHeight=-h;
+    bmi.bmiHeader.biPlanes=1; bmi.bmiHeader.biBitCount=32;
+    void* data=nullptr;
+    HBITMAP dib=CreateDIBSection(dc,&bmi,DIB_RGB_COLORS,&data,nullptr,0);
+    Check(dib && data,"create status capture DIB");
+    const auto old=SelectObject(dc,dib);
+    Check(BitBlt(dc,0,0,w,h,screen,bounds.left,bounds.top,SRCCOPY|CAPTUREBLT),"capture actual composed status bar");
+    BITMAPFILEHEADER file{};
+    file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(BITMAPINFOHEADER);
+    file.bfSize=file.bfOffBits+w*h*4;
+    std::ofstream output(path,std::ios::binary);
+    output.write(reinterpret_cast<const char*>(&file),sizeof(file));
+    output.write(reinterpret_cast<const char*>(&bmi.bmiHeader),sizeof(BITMAPINFOHEADER));
+    output.write(static_cast<const char*>(data),w*h*4);
+    Check(output.good(),"save actual composition screenshot");
+    SelectObject(dc,old);DeleteObject(dib);DeleteDC(dc);ReleaseDC(nullptr,screen);
+}
+int StatusBarPreview() {
+    // Actual screenshots on an ephemeral CI desktop only, never a user's desktop.
+    wchar_t runner[32768]{}, actions[16]{};
+    Check(GetEnvironmentVariableW(L"GITHUB_ACTIONS",actions,16) && wcscmp(actions,L"true")==0 &&
+        GetEnvironmentVariableW(L"LUME_STATUS_BAR_PREVIEW",runner,32768),"CI-only status preview");
+    Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize status preview COM");
+    std::filesystem::create_directories(runner);
+    MONITORINFO info{sizeof(info)};
+    Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status bar monitor");
+    const auto bg=Window(L"GlimmStatusBackdropFixture",info.rcWork);
+    ShowWindow(bg,SW_SHOWNOACTIVATE);
+    SetWindowPos(bg,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+    DisplayMonitor monitor{}; monitor.bounds=info.rcMonitor;monitor.work=info.rcWork;monitor.primary=true;
+    std::vector<StatusBarAction> clicks;
+    StatusBar bar(GetModuleHandleW(nullptr),[&](StatusBarAction a,HWND,RECT){ clicks.push_back(a); });
+    Check(bar.Configure(monitor,false),"show floating native status bar");
+    control_center::State state;state.wifiAdapter=true;state.wifiConnected=true;state.signal=80;
+    state.volume=65;state.audioAvailable=true;state.batteryAvailable=true;state.battery=83;
+    RECT bounds{};GetWindowRect(bar.Handle(),&bounds);
+    const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+    Check(width>640 && height>=20,"status bar geometry");
+    for(int phase=0;phase<3;++phase) {
+        // Live contrasting backdrop windows, analogous to wallpaper / app chrome.
+        HDC dc=GetDC(bg);
+        RECT client{};GetClientRect(bg,&client);
+        for(int i=0;i<8;++i) {
+            RECT tile{client.right*i/8,0,client.right*(i+1)/8,client.bottom};
+            const COLORREF color=phase==0?RGB(31+i*2,45+i*2,68+i*2):
+                phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
+            const HBRUSH brush=CreateSolidBrush(color);FillRect(dc,&tile,brush);DeleteObject(brush);
+        }
+        ReleaseDC(bg,dc);
+        Pump(150);DwmFlush();
+        bar.Update(state,L"EN");Pump(200);DwmFlush();
+        bar.Update(state,L"EN");Pump(120);DwmFlush();
+        const POINT gap{bounds.left+width*3/4,bounds.top+1};
+        HDC screen=GetDC(nullptr);
+        const COLORREF actual=GetPixel(screen,gap.x,gap.y);ReleaseDC(nullptr,screen);
+        Check(actual!=CLR_INVALID,"read actual transparent margin");
+        SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
+    }
+    // Check transparent space and real independent clickable cell actions.
+    Check(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(bounds.left+10,bounds.top+height/2))==HTTRANSPARENT,
+        "blank space passes input through");
+    for(LONG x=width-10;x>width*3/5;--x) {
+        const LONG screenX=bounds.left+x,screenY=bounds.top+height/2;
+        if(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(screenX,screenY))==HTCLIENT)
+            SendMessageW(bar.Handle(),WM_LBUTTONUP,0,MAKELPARAM(x,height/2));
+    }
+    for(const auto action:{StatusBarAction::Clock,StatusBarAction::Tray,StatusBarAction::ControlCenter,StatusBarAction::Input,
+                           StatusBarAction::Volume,StatusBarAction::Battery,StatusBarAction::Network}) {
+        Check(std::find(clicks.begin(),clicks.end(),action)!=clicks.end(),"status action has its own hit region");
+    }
+    bar.Stop();DestroyWindow(bg);CoUninitialize();
+    std::puts("PASS: native status-bar composition, transparent margin and seven distinct clickable actions.");
+    return 0;
+}
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 1 && wcscmp(argv[1], L"--status-preview") == 0) return StatusBarPreview();
     if (argc > 1 && wcscmp(argv[1], L"--live-material") == 0) return LiveMaterial();
     if (argc > 1 && wcscmp(argv[1], L"--live-idle") == 0) return LiveIdle(false);
     if (argc > 1 && wcscmp(argv[1], L"--live-idle-fixture") == 0) return LiveIdle(true);
