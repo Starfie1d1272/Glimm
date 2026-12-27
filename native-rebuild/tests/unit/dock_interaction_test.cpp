@@ -37,6 +37,11 @@ HWND Find(const wchar_t* name) {
     }, reinterpret_cast<LPARAM>(&search));
     return search.found;
 }
+bool GalleryVisible(HWND window) {
+    // Hover labels and window galleries deliberately share the same HWND
+    // class. Only the latter is an interactive window preview.
+    return window && IsWindowVisible(window) && !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TRANSPARENT);
+}
 std::wstring Title(HWND window) {
     wchar_t title[512]{}; GetWindowTextW(window, title, 512); return title;
 }
@@ -220,15 +225,17 @@ void Scenario(bool visual) {
         Pump(300);
         Hover(dock, 1);
         HWND gallery = Find(L"LumeNativeDockPreview");
-        Check(!gallery || !IsWindowVisible(gallery), "closed pin has no gallery");
+        Check(!GalleryVisible(gallery), "closed pin has no gallery");
+        Check(gallery && IsWindowVisible(gallery) && (GetWindowLongPtrW(gallery,GWL_EXSTYLE)&WS_EX_TRANSPARENT),
+              "closed pin still displays a click-through hover label");
         SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, At(dock, 0));
         Pump(350);
         gallery = Find(L"LumeNativeDockPreview");
-        Check(!gallery || !IsWindowVisible(gallery), "brief hover keeps the gallery closed");
+        Check(!GalleryVisible(gallery), "brief hover keeps the gallery closed");
         const auto timeout = GetTickCount64() + 1000;
         do { Pump(3); gallery = Find(L"LumeNativeDockPreview"); }
-        while ((!gallery || !IsWindowVisible(gallery)) && GetTickCount64() < timeout);
-        Check(gallery && IsWindowVisible(gallery), "running pin opens the window gallery without the running area");
+        while (!GalleryVisible(gallery) && GetTickCount64() < timeout);
+        Check(GalleryVisible(gallery), "running pin opens the window gallery without the running area");
         RECT start{}, end{};
         GetWindowRect(gallery, &start); Pump(300); GetWindowRect(gallery, &end);
         const LONG dx = end.left - start.left, dy = end.top - start.top;
@@ -303,8 +310,9 @@ void Scenario(bool visual) {
     Check(!selected && IsWindowVisible(leftGallery), "clicking between cards does not select a window");
     click(secondCenter, scale(28));
     Check(selected == h2 && !IsWindowVisible(leftGallery), "the former caption gap activates its card's window");
+    SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
     Hover(dock,0); Pump(250);
-    Check(IsWindowVisible(leftGallery),"reopen preview with two windows");
+    Check(GalleryVisible(leftGallery),"reopen preview with two windows");
     const int secondCloseX=width-scale(18);
     click(secondCloseX,scale(20)); Pump(50);
     Check(closeRequests==std::vector<HWND>{second} && IsWindow(first) && IsWindow(second),

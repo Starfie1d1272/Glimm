@@ -106,7 +106,6 @@ jobs:
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(organizer-icon-host|window-layer-policy|control-center-native|organizer-model)-test$'
           exit $LASTEXITCODE
       - name: Check Dock toolbar on an isolated desktop
-        if: steps.fixtures.outputs.selected == 'true'
         shell: pwsh
         run: |
           & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --toolbar-only
