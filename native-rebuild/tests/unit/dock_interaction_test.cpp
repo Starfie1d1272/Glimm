@@ -89,7 +89,9 @@ void PaintFixture(HWND hwnd, HDC dc, RECT rect, COLORREF color) {
     const auto title = Title(hwnd);
     DrawTextW(dc, title.c_str(), -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
+std::vector<HWND> closeRequests;
 LRESULT CALLBACK FixtureProcedure(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_CLOSE) { closeRequests.push_back(hwnd); return 0; }
     if (message == WM_PAINT) {
         PAINTSTRUCT paint{}; const auto dc = BeginPaint(hwnd, &paint);
         RECT rect{}; GetClientRect(hwnd, &rect);
@@ -301,6 +303,13 @@ void Scenario(bool visual) {
     Check(!selected && IsWindowVisible(leftGallery), "clicking between cards does not select a window");
     click(secondCenter, scale(28));
     Check(selected == h2 && !IsWindowVisible(leftGallery), "the former caption gap activates its card's window");
+    Hover(dock,0); Pump(250);
+    Check(IsWindowVisible(leftGallery),"reopen preview with two windows");
+    const int secondCloseX=width-scale(18);
+    click(secondCloseX,scale(20)); Pump(50);
+    Check(closeRequests==std::vector<HWND>{second} && IsWindow(first) && IsWindow(second),
+        "close button posts WM_CLOSE only to the requested window and leaves its confirmation decision alone");
+    Check(!IsWindowVisible(leftGallery),"window close dismisses preview");
     CloseHandle(secondSnapshot);
     CloseHandle(firstSnapshot);
     windows.pop_back();

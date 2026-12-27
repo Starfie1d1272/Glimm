@@ -153,13 +153,15 @@ struct DockWindow::Impl {
     struct PreviewCard {
         std::uint64_t window = 0;
         std::wstring caption;
-        RECT bounds{}, imageRect{};
+        RECT bounds{}, imageRect{}, closeRect{};
+        DWORD process=0, thread=0;
         HTHUMBNAIL thumbnail = nullptr;
     };
     std::vector<PreviewCard> previewCards;
     std::vector<dock::ProgramWindow> previewWindows;
     std::size_t labelIndex = None, pendingPreview = None, previewIndex = None, previewPage = 0, previewPageSize = 1;
     std::uint64_t previewPressed = 0;
+    bool previewPressedClose = false;
     std::vector<std::string> runningOrder;
     std::unique_ptr<WidgetCanvas> previewCanvas;
     WidgetBitmap previewBitmap;
@@ -999,6 +1001,7 @@ struct DockWindow::Impl {
         labelIndex = pendingPreview = previewIndex = None;
         previewSlideStart = 0;
         previewPressed = 0;
+        previewPressedClose = false;
         previewLeaving = false;
         ReleasePreviewCards();
         previewWindows.clear();
@@ -1007,9 +1010,10 @@ struct DockWindow::Impl {
             ShowWindow(preview, SW_HIDE);
         }
     }
-    std::uint64_t PreviewHit(POINT point) const {
+    std::uint64_t PreviewHit(POINT point, bool* close=nullptr) const {
+        if(close) *close=false;
         for (const auto& card : previewCards)
-            if (PtInRect(&card.bounds, point)) return card.window;
+            if (PtInRect(&card.bounds, point)) { if(close) *close=PtInRect(&card.closeRect,point)!=FALSE; return card.window; }
         return 0;
     }
     bool ContainsPreviewPoint(POINT screen) const {
@@ -1111,13 +1115,20 @@ struct DockWindow::Impl {
             const int titleLength = GetWindowTextW(source, title, static_cast<int>(std::size(title)));
             PreviewCard entry;
             entry.window = window.handle;
+            entry.thread = GetWindowThreadProcessId(source,&entry.process);
             auto titleText = titleLength > 0 ? std::wstring(title, titleLength) : OrganizerWide(window.title);
             if (titleText.empty()) titleText = L"点击打开窗口";
             entry.bounds = pixels(card);
             previewCanvas->Rounded(card, 11, 0xe4ecef, .96f);
             if (appIcon) previewCanvas->ImageBitmap(appIcon, {card.x + inset, card.y + 13, 16, 16});
             const float titleInset = appIcon ? inset + 24 : inset;
-            const WidgetRect captionText{card.x + titleInset, card.y + 4, card.width - titleInset - inset, 34};
+            const WidgetRect close{card.x+card.width-30,card.y+7,24,26};
+            entry.closeRect=pixels(close);
+            previewCanvas->Rounded(close,5,0x30383c,.10f);
+            const float cx=close.x+close.width/2,cy=close.y+close.height/2;
+            previewCanvas->Line(cx-4,cy-4,cx+4,cy+4,0x30383c,1,1.4f);
+            previewCanvas->Line(cx+4,cy-4,cx-4,cy+4,0x30383c,1,1.4f);
+            const WidgetRect captionText{card.x + titleInset, card.y + 4, std::max(1.f,card.width - titleInset - 34), 34};
             constexpr auto weight = WidgetTextWeight::Normal;
             entry.caption = FitWeightedText(*previewCanvas, std::move(titleText), captionText.width, 14, weight);
             previewCanvas->Text(entry.caption, captionText, 14, 0x30383c, 1, weight);
@@ -1794,15 +1805,31 @@ struct DockWindow::Impl {
                 SetTimer(self->icons, PreviewLeaveTimer, 350, nullptr);
                 return 0;
             case WM_LBUTTONDOWN:
-                self->previewPressed = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+                self->previewPressed = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)},&self->previewPressedClose);
                 return 0;
             case WM_LBUTTONUP: {
-                const auto handle = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
-                if (handle && handle == self->previewPressed) {
-                    self->HidePreview();
-                    if (self->ports.focusWindow) self->ports.focusWindow(handle);
-                    else dock_sources::FocusWindow(handle);
+                bool close=false;
+                const auto handle = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)},&close);
+                if (handle && handle == self->previewPressed && close==self->previewPressedClose) {
+                    if(close) {
+                        const auto target=std::find_if(self->previewCards.begin(),self->previewCards.end(),
+                            [handle](const auto& card){return card.window==handle;});
+                        const auto window=reinterpret_cast<HWND>(handle);
+                        DWORD process=0;
+                        const DWORD thread=GetWindowThreadProcessId(window,&process);
+                        // This is a window close, never a process-wide action.
+                        // Match the captured HWND's owner again before sending.
+                        if(target!=self->previewCards.end() && thread && thread==target->thread && process==target->process)
+                            PostMessageW(window,WM_CLOSE,0,0);
+                        self->HidePreview();
+                    } else {
+                        self->HidePreview();
+                        if (self->ports.focusWindow) self->ports.focusWindow(handle);
+                        else dock_sources::FocusWindow(handle);
+                    }
                 }
+                self->previewPressed=0;
+                self->previewPressedClose=false;
                 return 0;
             }
             case WM_MOUSEWHEEL: {
