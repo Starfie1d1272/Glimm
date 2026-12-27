@@ -1114,8 +1114,9 @@ struct DockSession::Impl {
         RaiseDock(activeSlot, true);
     }
     bool FullscreenOnDisplay(const window_layer::Context& front, std::size_t slot) const {
-        return slot < projected.size() && std::any_of(front.fullscreen.begin(), front.fullscreen.end(),
-            [&](const RECT& bounds) { return window_layer::Intersects(bounds, projected[slot].bounds); });
+        return slot < projected.size() && (window_layer::PassiveFullscreenOn(projected[slot].bounds,front) ||
+            std::any_of(front.fullscreen.begin(), front.fullscreen.end(),
+                [&](const RECT& bounds) { return window_layer::Intersects(bounds, projected[slot].bounds); }));
     }
     void ObserveFullscreenEdge(const window_layer::Context& front, bool protectDockEdge) {
         if (!helper || !edgeSummoned || fullscreenEdgeDismissQueued) return;
@@ -1151,7 +1152,7 @@ struct DockSession::Impl {
         const auto front = window_layer::ReadContext();
         const auto& display = projected[slot];
         const bool fullscreen = FullscreenOnDisplay(front, slot);
-        if (front.exclusive || (front.foreignForeground && options.configuredGame && options.configuredGame(front.foreground)) ||
+        if (front.exclusive || window_layer::PassiveFullscreenOn(display.bounds,front) || (front.foreignForeground && options.configuredGame && options.configuredGame(front.foreground)) ||
             (fullscreen && !FullscreenEdgeOptIn()) ||
             (!fullscreen && (!DockSummonEdge::AtEdge(cursor, display, prefs.edge) || gameIdle))) {
             CancelEdgeSummon();

@@ -165,6 +165,45 @@ void DockPreviewScenario(){
     Stop();contextReader={};applicationCeiling={};
     for(HWND window:{menu,preview,app,dock})DestroyWindow(window);
 }
+void PassiveFullscreenScenario(){
+    using namespace window_layer;
+    constexpr RECT primary{0,0,800,600},secondary{800,0,1600,600};
+    const std::vector<RECT> monitors{primary,secondary};
+    const VisibleSurface manager{{0,0,800,560},false,true,WS_OVERLAPPEDWINDOW|WS_MAXIMIZE};
+    const VisibleSurface projector{secondary,true,false,WS_POPUP};
+    const VisibleSurface maximized{secondary,true,true,WS_OVERLAPPEDWINDOW|WS_MAXIMIZE};
+    const VisibleSurface coveringApp{{850,30,1300,500},false,false,WS_OVERLAPPEDWINDOW};
+    auto found=VisibleFullscreen({manager,projector},monitors);
+    Check(found.size()==1&&EqualRect(&found.front(),&secondary),
+          "a nonforeground borderless projector protects only its displayed monitor");
+    Check(VisibleFullscreen({manager,coveringApp,projector},monitors).empty(),
+          "a fullscreen window behind an ordinary application is not an active projector");
+    Check(VisibleFullscreen({manager,maximized},monitors).empty(),
+          "a monitor-sized ordinary maximized app does not activate passive fullscreen");
+    const auto shellSurface=VisibleSurface{secondary,false,false,WS_POPUP};
+    Check(VisibleFullscreen({manager,shellSurface,projector},monitors).empty(),
+          "a returning desktop does not expose a background fullscreen window as active");
+
+    const HWND first=Make(L"GlimmPassivePrimaryDock",{30,500,770,580});
+    const HWND top=Make(L"GlimmPassiveSecondaryStatus",{830,0,1570,32});
+    const HWND bottom=Make(L"GlimmPassiveSecondaryDock",{830,500,1570,580});
+    const HWND app=Make(L"GlimmPassiveManager",manager.bounds,0);
+    Context next;next.foreground=app;next.foreignForeground=true;
+    contextReader=[&]{return next;};
+    Check(Register(first,Kind::Dock)&&Register(top,Kind::Dock)&&Register(bottom,Kind::Dock),"register independent monitor Dock roots");
+    Start(false);
+    next.passiveFullscreen=found;Refresh();Pump();
+    Check(!Suppressed(first)&&Suppressed(top)&&Suppressed(bottom)&&!IsWindowVisible(top)&&!IsWindowVisible(bottom),
+          "passive projector keeps top status bar and Dock hidden while other monitor is usable");
+    Check(!Protected(primary,next)&&!balancedIdle,"passive coverage does not trigger global widget suspension");
+    auto& root=windows.at(bottom);root.dockSummon=DockSummon::Fullscreen;root.summonedFullscreen=app;
+    Refresh();Pump();
+    Check(Suppressed(bottom),"summon over unrelated foreground must not expose passive projector");
+    next.passiveFullscreen.clear();Refresh();Pump();
+    Check(!Suppressed(top)&&!Suppressed(bottom),"passive projector exit releases only the affected roots");
+    Stop();contextReader={};
+    for(HWND h:{bottom,top,app,first})DestroyWindow(h);
+}
 void DesktopPeekScenario(){
     using namespace window_layer;
     HWND desktop=Make(L"LumeNativeDesktopPeekRoot",{30,30,230,200});
@@ -717,7 +756,7 @@ int main(){
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
-    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DockPreviewScenario();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();BackgroundExplorerShowScenario();ImmediateRestackScenario();});test.join();CloseDesktop(desktop);
+    std::thread test([&]{if(!SetThreadDesktop(desktop)){++failures;return;}BalancedGames();FullscreenProtectionDisabled();PopupContentOcclusion();DockPreviewScenario();PassiveFullscreenScenario();DesktopPeekScenario();BlockedMaterialRestackScenario();ShellTransitionScenario();MaximizedWorkAreaTransitionScenario();FullscreenInputReleaseScenario();Scenario();DesktopRestoreScenario();DesktopMenuScenario();BackgroundExplorerShowScenario();ImmediateRestackScenario();});test.join();CloseDesktop(desktop);
     if(!failures)std::puts("PASS isolated display policy: fullscreen, multimonitor, families, late callbacks and application ceilings");
     return failures?1:0;
 }
