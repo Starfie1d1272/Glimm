@@ -67,6 +67,8 @@ english.UninstallRecovery=Open Glimm and exit from its tray after restoring the 
 chinesesimp.UninstallRecovery=请打开 Glimm 并恢复 Windows 任务栏，然后从系统托盘退出，再重试卸载。你的数据已保留。
 english.UninstallStartup=Could not clear Glimm startup registration. Open Glimm, turn off startup in Settings, exit, and try again.
 chinesesimp.UninstallStartup=无法清理 Glimm 的开机启动项。请打开 Glimm，在设置中关闭开机启动，退出后重试。
+english.HookUpgradeBlocked=Setup could not move an older Glimm animation file out of the way. Close applications still using Glimm animation or sign out and back in, then retry setup.%n%nFile: %1
+chinesesimp.HookUpgradeBlocked=安装程序无法暂移旧版 Glimm 动画文件。请关闭仍在使用 Glimm 动画的应用，或注销后重新登录，再重试安装。%n%n文件：%1
 english.WebView2Missing=Install Microsoft Edge WebView2 Runtime before opening Glimm: https://developer.microsoft.com/microsoft-edge/webview2/#download
 chinesesimp.WebView2Missing=请先安装 Microsoft Edge WebView2 Runtime，再启动 Glimm：https://developer.microsoft.com/microsoft-edge/webview2/#download
 
@@ -98,6 +100,79 @@ Name: "{userdesktop}\Glimm"; Filename: "{app}\Glimm.exe"; WorkingDir: "{app}"; T
 Filename: "{app}\Glimm.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchGlimm}"; Flags: postinstall nowait skipifsilent
 
 [Code]
+const
+  HookBackupSlots = 32;
+
+var
+  Hook32Backup, Hook64Backup: String;
+
+function HookPath(const Name: String): String;
+begin
+  Result := ExpandConstant('{app}\') + Name;
+end;
+
+function HookBackupPath(const Path: String; Slot: Integer): String;
+begin
+  Result := Path + '.glimm-upgrade-' + IntToStr(Slot) + '.old';
+end;
+
+// Windows can keep the old global hook DLL mapped after Glimm exits. Rename
+// on the same volume so existing processes keep their loaded image and fresh
+// loads use the canonical name. Never close the applications using that image.
+function MoveHookAside(const Name: String; var Backup: String): Boolean;
+var
+  Path, Candidate: String;
+  I: Integer;
+begin
+  Path := HookPath(Name);
+  Result := not DirExists(Path);
+  if not Result or (Backup <> '') or not FileExists(Path) then Exit;
+  Result := False;
+  for I := 0 to HookBackupSlots - 1 do
+  begin
+    Candidate := HookBackupPath(Path, I);
+    if FileExists(Candidate) or DirExists(Candidate) then Continue;
+    if RenameFile(Path, Candidate) then
+    begin
+      Backup := Candidate;
+      Log('Moved previous Glimm animation DLL: ' + Backup);
+      Result := True;
+    end;
+    Exit;
+  end;
+end;
+
+procedure RestoreHook(const Name: String; var Backup: String);
+var
+  Path: String;
+begin
+  if Backup = '' then Exit;
+  Path := HookPath(Name);
+  if not FileExists(Path) and RenameFile(Backup, Path) then
+    Backup := ''
+  else
+    Log('Previous Glimm animation DLL retained at: ' + Backup);
+end;
+
+procedure CleanHookBackups(const Name: String);
+var
+  Path: String;
+  I: Integer;
+begin
+  for I := 0 to HookBackupSlots - 1 do
+  begin
+    Path := HookBackupPath(HookPath(Name), I);
+    if FileExists(Path) and not DeleteFile(Path) then
+      Log('Still in use; leaving prior Glimm animation DLL: ' + Path);
+  end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  RestoreHook('LumeMinimizeHook32.dll', Hook32Backup);
+  RestoreHook('LumeMinimizeHook64.dll', Hook64Backup);
+end;
+
 function ShouldSetDefaultDataDirectory: Boolean;
 var
   Existing: String;
@@ -163,6 +238,12 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssPostInstall then Exit;
+  // The new pair is installed. Unmapped backups are now safe to delete;
+  // mapped ones can be cleaned by the next successful upgrade.
+  Hook32Backup := '';
+  Hook64Backup := '';
+  CleanHookBackups('LumeMinimizeHook32.dll');
+  CleanHookBackups('LumeMinimizeHook64.dll');
   RemoveRetiredNotificationRecord;
   if IsOwnedRunCommand then
     RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'GlazeNook',
@@ -171,7 +252,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Previous: String;
+  Previous, BlockedHook: String;
 begin
   Result := '';
   if CheckForMutexes('Local\GlazeNook.Shell.v1') then
@@ -196,6 +277,17 @@ begin
   begin
     Result := CustomMessage('WebView2Missing');
     Exit;
+  end;
+  BlockedHook := '';
+  if not MoveHookAside('LumeMinimizeHook32.dll', Hook32Backup) then
+    BlockedHook := 'LumeMinimizeHook32.dll'
+  else if not MoveHookAside('LumeMinimizeHook64.dll', Hook64Backup) then
+    BlockedHook := 'LumeMinimizeHook64.dll';
+  if BlockedHook <> '' then
+  begin
+    RestoreHook('LumeMinimizeHook32.dll', Hook32Backup);
+    RestoreHook('LumeMinimizeHook64.dll', Hook64Backup);
+    Result := FmtMessage(CustomMessage('HookUpgradeBlocked'), [BlockedHook]);
   end;
 end;
 

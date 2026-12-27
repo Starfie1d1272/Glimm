@@ -30,11 +30,11 @@ $originalHash = (Get-FileHash -LiteralPath $sentinel).Hash
 $setups = @(Get-ChildItem $SetupDirectory -Filter '*.exe')
 if ($setups.Count -ne 1) { throw 'Expected one setup executable.' }
 $setup = $setups[0].FullName
-function Invoke-Setup {
-    $log = Join-Path $root 'install.log'
+function Invoke-Setup([int]$ExpectedExit = 0, [string]$LogName = 'install.log') {
+    $log = Join-Path $root $LogName
     $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $program + '" /LOG="' + $log + '"'
     $p = Start-Process -FilePath $setup -ArgumentList $args -PassThru -Wait
-    if ($p.ExitCode -ne 0) {
+    if ($p.ExitCode -ne $ExpectedExit) {
         Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Output
         throw "Setup exited $($p.ExitCode)."
     }
@@ -49,6 +49,7 @@ function Assert-Payload {
         }
     }
 }
+$hookProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
 try {
     New-Item -Path $oldNotifyKey -Force | Out-Null
     New-ItemProperty -Path $oldNotifyKey -Name PeriodicNotificationCount -Value 2 -PropertyType DWord | Out-Null
@@ -69,8 +70,103 @@ try {
     New-ItemProperty -Path $runKey -Name GlazeNook -Value ('"' + $exe + '" --tray-only') -PropertyType String -Force | Out-Null
     New-Item -Path $oldNotifyKey -Force | Out-Null
     New-ItemProperty -Path $oldNotifyKey -Name Enabled -Value 0 -PropertyType DWord | Out-Null
-    # Installed directory and registered startup persist through upgrade.
+    # Windows may keep real hook images mapped in applications after Glimm
+    # exits. Load both architectures in disposable processes on the runner,
+    # not by installing a global hook. PE overlay bytes distinguish old files.
+    $loader = Join-Path $root 'MapHook.ps1'
+    @'
+param([string]$Hook, [string]$Ready, [string]$Release)
+$ErrorActionPreference = 'Stop'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class HookLoader {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr LoadLibraryEx(string path, IntPtr reserved, uint flags);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FreeLibrary(IntPtr module);
+}
+"@
+$module = [HookLoader]::LoadLibraryEx($Hook, [IntPtr]::Zero, 0x900)
+if ($module -eq [IntPtr]::Zero) { throw "Could not map hook: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+try {
+    if ([HookLoader]::GetProcAddress($module, 'LumeMinimizeCbt') -eq [IntPtr]::Zero) {
+        throw 'Mapped hook is missing its CBT export.'
+    }
+    Set-Content -LiteralPath $Ready -Value 'loaded' -Encoding ascii
+    for ($n = 0; $n -lt 300 -and !(Test-Path -LiteralPath $Release); $n++) { Start-Sleep -Milliseconds 100 }
+    if (!(Test-Path -LiteralPath $Release)) { throw 'Hook fixture was not released.' }
+} finally {
+    [HookLoader]::FreeLibrary($module) | Out-Null
+}
+'@ | Set-Content -LiteralPath $loader -Encoding ascii
+    function Start-HookFixture([int]$Arch, [string]$Phase) {
+        $path = Join-Path $program "LumeMinimizeHook${Arch}.dll"
+        $ready = Join-Path $root "ready-$Phase-$Arch"
+        $release = Join-Path $root 'release-hooks'
+        $system = if ($Arch -eq 32) { 'SysWOW64' } else { 'System32' }
+        $shell = Join-Path $env:SystemRoot "$system\WindowsPowerShell1.0\powershell.exe"
+        $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Hook "{1}" -Ready "{2}" -Release "{3}"' -f $loader,$path,$ready,$release
+        $p = Start-Process -FilePath $shell -ArgumentList $args -PassThru
+        $hookProcesses.Add($p)
+        for ($i = 0; $i -lt 150 -and !(Test-Path -LiteralPath $ready); $i++) {
+            if ($p.HasExited) { throw "Hook fixture exited: $($p.ExitCode)" }
+            Start-Sleep -Milliseconds 100
+        }
+        if (!(Test-Path -LiteralPath $ready)) { throw "Hook did not load: $path" }
+        return $p
+    }
+    $oldHookHash = @{}
+    foreach ($arch in 32,64) {
+        $path = Join-Path $program "LumeMinimizeHook${arch}.dll"
+        $file = [IO.File]::Open($path, [IO.FileMode]::Append)
+        try { $file.WriteByte(123) } finally { $file.Dispose() }
+        $oldHookHash[$arch] = (Get-FileHash -LiteralPath $path).Hash
+    }
+
+    # A non-delete-sharing handle on the second DLL must block before
+    # [Files] or registry writes, and restore the first successfully moved DLL.
+    $lockedHook = Join-Path $program 'LumeMinimizeHook64.dll'
+    $hardLock = [IO.File]::Open($lockedHook, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try { Invoke-Setup -ExpectedExit 7 -LogName 'hard-lock.log' } finally { $hardLock.Dispose() }
+    if (!(Select-String -LiteralPath (Join-Path $root 'hard-lock.log') -SimpleMatch 'Moved previous Glimm animation DLL:')) {
+        throw 'Hard-lock fixture did not exercise the partial preflight rollback.'
+    }
+    foreach ($arch in 32,64) {
+        $path = Join-Path $program "LumeMinimizeHook${arch}.dll"
+        if ((Get-FileHash -LiteralPath $path).Hash -ne $oldHookHash[$arch]) {
+            throw "Failed preflight changed the old $arch-bit DLL."
+        }
+    }
+    if (@(Get-ChildItem -LiteralPath $program -Filter '*.glimm-upgrade-*.old').Count -ne 0) {
+        throw 'Failed preflight left a displaced DLL.'
+    }
+
+    # Existing mapped images remain usable at the renamed paths, and a fresh
+    # process can load the newly installed image at the canonical path.
+    $oldLoaders = @(Start-HookFixture 32 'old'; Start-HookFixture 64 'old')
     Invoke-Setup
+    Assert-Payload
+    foreach ($arch in 32,64) {
+        $prior = Get-ChildItem -LiteralPath $program -Filter "LumeMinimizeHook${arch}.dll.glimm-upgrade-*.old"
+        if (@($prior).Count -ne 1 -or (Get-FileHash -LiteralPath $prior.FullName).Hash -ne $oldHookHash[$arch]) {
+            throw "Displaced $arch-bit image does not match the live old version."
+        }
+        $null = Start-HookFixture $arch 'new'
+    }
+    if ($oldLoaders | Where-Object HasExited) { throw 'Setup closed a process using an old image.' }
+    Set-Content -LiteralPath (Join-Path $root 'release-hooks') -Value 'exit' -Encoding ascii
+    foreach ($p in $hookProcesses) {
+        if (!$p.WaitForExit(10000) -or $p.ExitCode -ne 0) { throw 'Hook loader did not exit cleanly.' }
+    }
+    Invoke-Setup
+    if (@(Get-ChildItem -LiteralPath $program -Filter '*.glimm-upgrade-*.old').Count -ne 0) {
+        throw 'Released old images were not removed on the subsequent upgrade.'
+    }
+    Write-Output 'PASS: mapped x86/x64 DLL upgrade, fresh loads, hard-lock preflight rollback, and old-image cleanup.'
     if ((Get-ItemProperty -LiteralPath $oldNotifyKey).Enabled -ne 0) { throw 'Personal notification setting removed.' }
     Assert-Payload
     if (!(Test-Path -LiteralPath $marker) -or (Get-FileHash -LiteralPath $sentinel).Hash -ne $originalHash) {
@@ -105,6 +201,13 @@ try {
     }
     Write-Output 'PASS: actual setup, complete payload, upgrade, recovery guard, native startup cleanup and data preservation.'
 } finally {
+    foreach ($fixture in $hookProcesses) {
+        if (!$fixture.HasExited) {
+            $fixture.Kill() # Only disposable processes started by this fixture.
+            $fixture.WaitForExit()
+        }
+        $fixture.Dispose()
+    }
     Remove-Item -LiteralPath $oldNotifyKey,$newIdentityKey -Force -Recurse -ErrorAction SilentlyContinue
     Remove-ItemProperty -LiteralPath $runKey -Name GlazeNook -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $productKey -Force -Recurse -ErrorAction SilentlyContinue
