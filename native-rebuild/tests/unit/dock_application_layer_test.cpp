@@ -776,6 +776,7 @@ int StatusBarPreview() {
     SetWindowPos(bg,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     DisplayMonitor monitor{}; monitor.bounds=info.rcMonitor;monitor.work=info.rcWork;monitor.primary=true;
     std::vector<StatusBarAction> clicks;
+    {
     StatusBar bar(GetModuleHandleW(nullptr),[&](StatusBarAction a,HWND,RECT){ clicks.push_back(a); });
     std::puts("CONFIGURE");std::fflush(stdout);
     Check(bar.Configure(monitor,false),"show floating native status bar");
@@ -836,7 +837,14 @@ int StatusBarPreview() {
         std::printf("action %d count=%zu\n",static_cast<int>(action),static_cast<std::size_t>(std::count(clicks.begin(),clicks.end(),action)));std::fflush(stdout);
         Check(std::find(clicks.begin(),clicks.end(),action)!=clicks.end(),"status action has its own hit region");
     }
-    std::puts("stop bar");std::fflush(stdout);bar.Stop();DestroyWindow(bg);CoUninitialize();
+    std::puts("stop bar");std::fflush(stdout);bar.Stop();
+    std::puts("bar stopped");std::fflush(stdout);
+    }
+    std::puts("bar destroyed");std::fflush(stdout);
+    DestroyWindow(bg);
+    std::puts("backdrop destroyed");std::fflush(stdout);
+    CoUninitialize();
+    std::puts("COM closed");std::fflush(stdout);
     std::puts("PASS: native status-bar composition, transparent margin and seven distinct clickable actions.");
     return 0;
 }
