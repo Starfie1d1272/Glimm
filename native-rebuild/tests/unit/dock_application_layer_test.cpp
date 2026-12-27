@@ -10,6 +10,12 @@
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include <objbase.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <shobjidl.h>
+#include <shobjidl_core.h>
+#include <utility>
+#include <wrl/client.h>
 #include <commctrl.h>
 #include <cstdio>
 #include <cstdlib>
@@ -69,10 +75,11 @@ std::wstring DesktopName() {
 struct Child {
     PROCESS_INFORMATION process{};
     HANDLE job = nullptr;
-    Child(const wchar_t* mode, const std::wstring& desktop) {
+    Child(const wchar_t* mode, const std::wstring& desktop, const std::wstring& image={}) {
         wchar_t executable[32768]{};
         Check(GetModuleFileNameW(nullptr, executable, 32768) != 0, "find fixture executable");
-        std::wstring command = std::wstring(L"\"") + executable + L"\" " + mode;
+        const std::wstring program=image.empty()?executable:image;
+        std::wstring command = L"\"" + program + L"\" " + mode;
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.lpDesktop = const_cast<wchar_t*>(desktop.c_str());
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
@@ -82,7 +89,7 @@ struct Child {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         Check(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)), "bound fixture lifetime");
-        Check(CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+        Check(CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
             nullptr, nullptr, &startup, &process), "start isolated fixture process");
         Check(AssignProcessToJobObject(job, process.hProcess), "assign fixture lifetime job");
         Check(ResumeThread(process.hThread) != static_cast<DWORD>(-1), "resume fixture process");
@@ -298,6 +305,16 @@ int Scenario(bool toolbarOnly) {
     // The HWND can be found while CreateWindowEx is still completing its
     // initial show. Wait for the actual taskbar provider to observe it.
     Check(WaitFor(listed), "open taskbar application is enumerated");
+    const auto originalStyle=GetWindowLongPtrW(app,GWL_STYLE);
+    SetWindowLongPtrW(app,GWL_STYLE,WS_POPUP|WS_VISIBLE);
+    SetWindowPos(app,nullptr,190,190,2,2,SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    RECT helperBounds{};GetWindowRect(app,&helperBounds);
+    Check(helperBounds.right-helperBounds.left==2 && helperBounds.bottom-helperBounds.top==2 && !IsIconic(app),
+          "fixture reproduces Raycast's titled visible 2x2 helper");
+    Check(!listed(),"a tiny nonminimized helper is not a running application");
+    SetWindowLongPtrW(app,GWL_STYLE,originalStyle);
+    SetWindowPos(app,nullptr,100,100,800,600,SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    Check(listed(),"restored normal-size application is still eligible");
     SetWindowLongPtrW(app, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host));
     Check(!listed(), "ordinary owned popup is excluded");
     SetWindowLongPtrW(app, GWL_EXSTYLE, WS_EX_APPWINDOW | WS_EX_NOACTIVATE);
@@ -701,6 +718,38 @@ int Scenario(bool toolbarOnly) {
           "queued restore preserves its previous maximized state after the GUI resumes");
     Check(dock_sources::CloseProgram(executable), "close-window posts WM_CLOSE to the external application");
     Check(WaitForSingleObject(external.process.hProcess, 1500) == WAIT_OBJECT_0, "fixture exits cleanly");
+    const auto root=std::filesystem::temp_directory_path()/(L"Glimm-Relaunch-"+std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(root/L"helper");
+    wchar_t fixtureImage[32768]{};
+    Check(GetModuleFileNameW(nullptr,fixtureImage,32768)!=0,"read fixture image");
+    const auto launcher=root/L"launcher.exe", helper=root/L"helper"/L"window.exe";
+    std::filesystem::copy_file(fixtureImage,launcher,std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(fixtureImage,helper,std::filesystem::copy_options::overwrite_existing);
+    const auto checkRelaunch=[&](const std::wstring& command,bool accepted){
+        // Windows argv quoting: this simple fixture argument is a full path
+        // or a full path plus explicit arguments. The command is never run.
+        const auto mode=L"--relaunch-fixture \""+command+L"\"";
+        Child child(mode.c_str(),DesktopName(),helper.wstring());
+        bool found=false;
+        Check(WaitFor([&]{
+            for(const auto& running:dock_sources::RunningApps()) {
+                if(running.appId!="Glimm.Test.Relaunch")continue;
+                if (running.windows.empty() || !IsIconic(reinterpret_cast<HWND>(running.windows.front()))) continue;
+                const bool selected=dock_sources::PathKey(running.iconPath)==dock_sources::PathKey(launcher.u8string()) ||
+                    dock_sources::PathKey(running.fallbackIconPath)==dock_sources::PathKey(launcher.u8string());
+                found=selected==accepted;return true;
+            }
+            return false;
+        }),"find actual minimized relaunch application");
+        Check(found,"only a verified simple relaunch executable may supply artwork");
+        const HWND window=FindWindowW(L"LumeProbeRelaunchApplication",nullptr);
+        Check(window && PostMessageW(window,WM_CLOSE,0,0),"close only relaunch fixture");
+        Check(WaitForSingleObject(child.process.hProcess,1500)==WAIT_OBJECT_0,"relaunch fixture exits");
+    };
+    checkRelaunch(launcher.wstring(),true);
+    checkRelaunch(launcher.wstring()+L" --app-id=test",false);
+    std::filesystem::remove_all(root);
+    std::puts("PASS: native hidden helper filter and verified relaunch icon identity");
     Check(true,"cleanup browser");DestroyWindow(browser);
     Check(true,"cleanup manager glass");DestroyWindow(managerGlass);
     Check(true,"cleanup manager");DestroyWindow(manager);
@@ -889,6 +938,24 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"--live-idle") == 0) return LiveIdle(false);
     if (argc > 1 && wcscmp(argv[1], L"--live-idle-fixture") == 0) return LiveIdle(true);
     if (argc > 1 && wcscmp(argv[1], L"--live-idle-frosted") == 0) return LiveIdle(true, true);
+    if (argc > 2 && wcscmp(argv[1], L"--relaunch-fixture") == 0) {
+        Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"relaunch fixture COM");
+        const HWND window=Window(L"LumeProbeRelaunchApplication",{100,100,800,600},WS_OVERLAPPEDWINDOW);
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IPropertyStore> store;
+        Check(SUCCEEDED(SHGetPropertyStoreForWindow(window,IID_PPV_ARGS(&store))),"window application identity store");
+        for (const auto& pair: {std::pair<const PROPERTYKEY*,const wchar_t*>{&PKEY_AppUserModel_ID,L"Glimm.Test.Relaunch"},
+              {&PKEY_AppUserModel_RelaunchCommand,argv[2]}}) {
+            PROPVARIANT value{};
+            Check(SUCCEEDED(InitPropVariantFromString(pair.second,&value)) &&
+                  SUCCEEDED(store->SetValue(*pair.first,value)),"publish actual window relaunch identity");
+            PropVariantClear(&value);
+        }
+        ShowWindow(window,SW_SHOWMINNOACTIVE);
+        MSG message{};
+        while(GetMessageW(&message,nullptr,0,0)>0){TranslateMessage(&message);DispatchMessageW(&message);}
+        store.Reset();CoUninitialize();return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--application") == 0) {
         Window(L"LumeProbeExternalApplication", {0, 0, 800, 600}, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
         MSG message{};

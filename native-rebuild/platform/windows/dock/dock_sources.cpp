@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <initializer_list>
 #include <set>
 
 namespace lume::platform::windows::dock_sources {
@@ -85,7 +86,7 @@ std::wstring HostedSettings(HWND frame, DWORD hostPid, const std::wstring& appId
     }, reinterpret_cast<LPARAM>(&search));
     return search.found ? WindowsSettingsImage() : std::wstring{};
 }
-std::wstring Description(const std::wstring& path) {
+std::wstring VersionField(const std::wstring& path, std::initializer_list<const wchar_t*> fields) {
     DWORD ignored = 0;
     const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
     if (!size) return {};
@@ -95,7 +96,7 @@ std::wstring Description(const std::wstring& path) {
     UINT bytes = 0;
     if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&translations), &bytes) ||
         bytes < sizeof(Translation)) return {};
-    for (const auto* field : {L"FileDescription", L"ProductName"}) {
+    for (const auto* field : fields) {
         wchar_t query[96]{};
         swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\%s", translations[0].language, translations[0].codePage, field);
         wchar_t* value = nullptr;
@@ -104,6 +105,39 @@ std::wstring Description(const std::wstring& path) {
             return std::wstring(value, wcsnlen(value, length));
     }
     return {};
+}
+std::wstring Description(const std::wstring& path) {
+    return VersionField(path,{L"FileDescription",L"ProductName"});
+}
+std::string ResolveRelaunchExecutable(const std::wstring& command, const std::wstring& process) {
+    // The window itself publishes a relaunch target. Use it as artwork only
+    // if it is one existing local executable, without profile/app arguments,
+    // from the same vendor and install directory tree as the window's image.
+    std::wstring path=command;
+    if (path.size()>2 && path.front()==L'"' && path.back()==L'"') path=path.substr(1,path.size()-2);
+    if (path.find(L'"')!=std::wstring::npos) return {};
+    const auto normalized=organizer::NormalizeLocalPath(OrganizerUtf8(path));
+    if (!normalized) return {};
+    path=OrganizerWide(*normalized);
+    if (_wcsicmp(std::filesystem::path(path).extension().c_str(),L".exe")!=0) return {};
+    const wchar_t root[]{path[0],L':',L'\\',L'\0'};
+    if (GetDriveTypeW(root)!=DRIVE_FIXED) return {};
+    const auto attributes=GetFileAttributesW(path.c_str());
+    if (attributes==INVALID_FILE_ATTRIBUTES || (attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) return {};
+    const auto folder=std::filesystem::path(path).parent_path().wstring();
+    if (folder.size()<4 || process.size()<=folder.size() || process[folder.size()]!=L'\\' ||
+        _wcsnicmp(process.c_str(),folder.c_str(),folder.size())!=0) return {};
+    const auto company=VersionField(path,{L"CompanyName"});
+    const auto processCompany=VersionField(process,{L"CompanyName"});
+    if (company.empty() || processCompany.empty() || _wcsicmp(company.c_str(),processCompany.c_str())!=0) return {};
+    return *normalized;
+}
+std::string RelaunchExecutable(const std::wstring& command, const std::wstring& process) {
+    static thread_local std::map<std::pair<std::wstring,std::wstring>,std::string> cache;
+    if(cache.size()>=512) cache.clear();
+    const auto [entry,fresh]=cache.try_emplace(std::make_pair(command,process));
+    if(fresh) entry->second=ResolveRelaunchExecutable(command,process);
+    return entry->second;
 }
 bool TaskbarWindow(HWND window) {
     if (!IsWindowVisible(window)) return false;
@@ -116,6 +150,12 @@ bool TaskbarWindow(HWND window) {
         // Keep the same Dock item while its real window is hidden behind
         // the Genie surface. Shell cloaks (e.g. another desktop) still win.
         if (cloaked != DWM_CLOAKED_APP || !GetPropW(window,window_ids::AnimationOwnerProperty)) return false;
+    }
+    if (!IsIconic(window)) {
+        RECT bounds{};
+        // Some launchers keep titled WS_VISIBLE helper windows at 1–2 pixels
+        // when their main UI is hidden. These are not user-facing task windows.
+        if (GetWindowRect(window,&bounds) && (bounds.right-bounds.left<=2 || bounds.bottom-bounds.top<=2)) return false;
     }
     if (!GetWindowTextLengthW(window)) return false;
     wchar_t name[64]{};
@@ -250,6 +290,10 @@ std::vector<Window> Windows() {
         const bool nativePackage = !appId.empty() && effectiveId == packageAppId;
         auto label = properties && !appId.empty() ? RelaunchName(*properties.Get()) : std::string{};
         auto iconPath = properties && !appId.empty() ? RelaunchIcon(*properties.Get()) : std::string{};
+        if (properties && !appId.empty() && iconPath.empty() && !nativePackage) {
+            const auto command=StringProperty(*properties.Get(),PKEY_AppUserModel_RelaunchCommand);
+            if (!command.empty()) iconPath=RelaunchExecutable(command,image);
+        }
         state.first->push_back({window, dock::ProgramKey(*normalized, appId, PathKey), *normalized,
                                 std::move(label), std::move(appId), std::move(iconPath), folder, nativePackage});
         return TRUE;
