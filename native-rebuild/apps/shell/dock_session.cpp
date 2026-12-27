@@ -2277,7 +2277,7 @@ struct DockSession::Impl {
         if (items[index].kind == dock::Kind::Running && items[index].appId.empty()) {
             const auto program = pathKey(path);
             const auto existing = std::find_if(items.begin(), items.end(), [&](const auto& item) {
-                return item.kind == dock::Kind::Pinned && item.appId.empty() && (pathKey(item.path) == program ||
+                return item.kind == dock::Kind::Pinned && !item.taskbarMirror && item.appId.empty() && (pathKey(item.path) == program ||
                     (!item.target.empty() && pathKey(item.target) == program) ||
                     (!item.runningProgram.empty() && pathKey(item.runningProgram) == program));
             });
