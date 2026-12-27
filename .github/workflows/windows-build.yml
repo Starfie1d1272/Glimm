@@ -137,6 +137,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & ../build-artifacts/native-rebuild/release/lume-dock-context-menu-test.exe --status-lifecycle
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/lume-dock-context-menu-test.exe --native-taskbar-pin-source
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $out = $env:LUME_CALENDAR_PROBE_OUTPUT = Join-Path $env:RUNNER_TEMP 'calendar-ink'
           & ../build-artifacts/native-rebuild/release/lume-weather-view-test.exe --glass-ink $out
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -15,6 +15,8 @@
 #include "vendor/nlohmann/json.hpp"
 #include <windowsx.h>
 #include <objbase.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1222,10 +1224,56 @@ void DragGhostProbe(bool acrylic = false) {
     std::filesystem::remove_all(traceFolder);
     CoUninitialize();
 }
+void NativeTaskbarPinSourceProbe() {
+    using namespace lume::platform::windows;
+    using Microsoft::WRL::ComPtr;
+    Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize link fixture COM");
+    wchar_t temp[MAX_PATH]{};
+    Check(GetTempPathW(MAX_PATH, temp) != 0, "find isolated link fixture root");
+    const auto folder = std::filesystem::path(temp) / (L"GlimmTaskbarPinsProbe-" + std::to_wstring(GetCurrentProcessId()));
+    Check(std::filesystem::create_directory(folder), "create isolated taskbar source directory");
+    wchar_t executable[32768]{};
+    Check(GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable)) != 0, "resolve fixture target");
+    const auto createLink = [&](const wchar_t* name, const wchar_t* arguments) {
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> file;
+        Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+              SUCCEEDED(link->SetPath(executable)) && SUCCEEDED(link->SetArguments(arguments)) &&
+              SUCCEEDED(link->SetIconLocation(executable, 0)) && SUCCEEDED(link.As(&file)) &&
+              SUCCEEDED(file->Save((folder / name).c_str(), TRUE)), "write real Shell shortcut with arguments");
+    };
+    createLink(L"Zulu.lnk", L"--fixture-zulu");
+    createLink(L"Alpha.LNK", L"--fixture-alpha");
+    std::ofstream(folder / L"not-a-pin.txt") << "not a shortcut";
+    Check(std::filesystem::create_directory(folder / L"Folder.lnk"), "create invalid directory entry");
+    const auto expected = [&](const wchar_t* name) {
+        return dock_sources::PathKey(OrganizerUtf8((folder / name).wstring()));
+    };
+    const auto links = dock_sources::TaskbarPinnedPathsIn(folder.wstring());
+    Check(links.size() == 2 && dock_sources::PathKey(links.front()) == expected(L"Alpha.LNK") &&
+          dock_sources::PathKey(links.back()) == expected(L"Zulu.lnk"), "read only .lnk file paths in deterministic order");
+    Check(dock_sources::TaskbarPinnedPathsIn((folder / L"missing").wstring()).empty(), "missing source returns no pins");
+    for (std::size_t i=0; i<links.size(); ++i) {
+        const auto identity = dock_sources::ShortcutIdentity(links[i]);
+        Check(dock_sources::PathKey(identity.path) == dock_sources::PathKey(OrganizerUtf8(executable)),
+              "both original paths resolve to the same executable identity");
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> file;
+        wchar_t args[128]{};
+        Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+              SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Load(OrganizerWide(links[i]).c_str(), STGM_READ)) &&
+              SUCCEEDED(link->GetArguments(args, ARRAYSIZE(args))) &&
+              std::wstring(args) == (i ? L"--fixture-zulu" : L"--fixture-alpha"), "original shortcut arguments remain intact");
+    }
+    std::filesystem::remove_all(folder);
+    CoUninitialize();
+    std::puts("PASS native taskbar shortcut inventory and launch-argument preservation");
+}
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 1 && wcscmp(argv[1], L"--native-taskbar-pin-source") == 0) { NativeTaskbarPinSourceProbe(); return 0; }
     if (argc > 1 && wcscmp(argv[1], L"--status-lifecycle-scenario") == 0) {StatusLifecycleProbe();return 0;}
     if (argc > 1 && wcscmp(argv[1], L"--toggle-latency-scenario") == 0) {
         ToggleLatencyProbe();

@@ -297,6 +297,12 @@ std::vector<std::string> TaskbarPinnedPaths() {
     if (folder.empty()) return {};
     const auto pinned = std::filesystem::path(folder) / L"Microsoft" / L"Internet Explorer" /
                         L"Quick Launch" / L"User Pinned" / L"TaskBar";
+    return TaskbarPinnedPathsIn(pinned.wstring());
+}
+
+std::vector<std::string> TaskbarPinnedPathsIn(std::wstring_view folder) {
+    if (folder.empty()) return {};
+    const auto pinned = std::filesystem::path(folder);
     std::error_code error;
     std::vector<std::string> result;
     for (std::filesystem::directory_iterator it(pinned, std::filesystem::directory_options::skip_permission_denied, error), end;
