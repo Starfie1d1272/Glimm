@@ -261,6 +261,16 @@ std::vector<Window> Windows() {
 
 std::string PathKey(std::string_view path) { return OrganizerPathKey(path); }
 std::string SearchKey(std::string_view text) { return OrganizerSearchKey(text); }
+std::wstring InputLanguageLabel(HKL layout) {
+    if (!layout) return {};
+    const LANGID language=LOWORD(reinterpret_cast<ULONG_PTR>(layout));
+    wchar_t locale[LOCALE_NAME_MAX_LENGTH]{}, name[16]{};
+    if (!LCIDToLocaleName(MAKELCID(language,SORT_DEFAULT),locale,ARRAYSIZE(locale),0) ||
+        !GetLocaleInfoEx(locale,LOCALE_SISO639LANGNAME,name,ARRAYSIZE(name))) return {};
+    std::wstring result=name;
+    if (!result.empty()) CharUpperBuffW(result.data(),static_cast<DWORD>(result.size()));
+    return result;
+}
 bool IsWindowsSettings(const std::string& path) {
     return !WindowsSettingsImage().empty() && _wcsicmp(OrganizerWide(path).c_str(), WindowsSettingsImage().c_str()) == 0;
 }
@@ -303,10 +313,15 @@ std::string ShellName(IShellItem& item) {
 
 // Shell names and version resources are stable across window enumeration.
 // Key registrations by their exact ID, never by a shared browser executable.
-const dock::ProgramIdentity& ProgramDetails(const std::string& path, const std::string& appId) {
-    static thread_local std::map<std::string, dock::ProgramIdentity> cache;
+struct DisplayDetails {
+    std::string name, iconPath, executableIcon;
+};
+const DisplayDetails& ProgramDetails(const std::string& path, const std::string& appId) {
+    // Unlike grouping, artwork fallback also depends on the executable image.
+    // The same AUMID can appear under different executable paths.
+    static thread_local std::map<std::pair<std::string,std::string>, DisplayDetails> cache;
     if (cache.size() >= 512) cache.clear();
-    const auto [it, fresh] = cache.try_emplace(dock::ProgramKey(path, appId, PathKey));
+    const auto [it, fresh] = cache.try_emplace(std::make_pair(PathKey(path), appId));
     auto& details = it->second;
     if (!fresh) return details;
     if (appId.empty()) {
@@ -321,6 +336,19 @@ const dock::ProgramIdentity& ProgramDetails(const std::string& path, const std::
         AppIdKey(ItemString(*item.Get(), PKEY_AppUserModel_ID)) == appId) {
         details.iconPath = OrganizerUtf8(parsing);
         details.name = ShellName(*item.Get());
+        // Only fall back to an executable when this exact AppUserModelID is
+        // registered for that executable without launch arguments. Hosted
+        // PWAs must retain their own artwork rather than the browser icon.
+        const auto target = organizer::NormalizeLocalPath(OrganizerUtf8(ItemString(*item.Get(), PKEY_Link_TargetParsingPath)));
+        ComPtr<IShellItem2> properties;
+        PROPVARIANT args{};
+        const bool noArgs = SUCCEEDED(item.As(&properties)) &&
+            SUCCEEDED(properties->GetProperty(PKEY_Link_Arguments, &args)) &&
+            (args.vt == VT_EMPTY || (args.vt == VT_LPWSTR && args.pwszVal && !*args.pwszVal));
+        PropVariantClear(&args);
+        if (target && noArgs && PathKey(*target) == PathKey(path) &&
+            _wcsicmp(std::filesystem::path(OrganizerWide(path)).extension().c_str(), L".exe") == 0)
+            details.executableIcon = path;
     }
     return details;
 }
@@ -510,6 +538,8 @@ std::vector<dock::RunningApp> RunningApps() {
         auto name = details.name;
         auto icon = details.iconPath.empty() ? window.iconPath : details.iconPath;
         auto fallback = icon == window.iconPath ? std::string{} : window.iconPath;
+        if (fallback.empty() && icon != details.executableIcon)
+            fallback = details.executableIcon;
         if (name.empty()) name = window.name;
         if (name.empty() && !window.appId.empty()) name = ProgramDetails(window.target, {}).name;
         ordered.push_back({sequence->second, {window.target, std::move(name), false, frontWindow, {frontWindow},

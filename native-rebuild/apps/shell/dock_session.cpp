@@ -368,18 +368,19 @@ struct DockSession::Impl {
         DWORD pid=0;
         const DWORD thread=GetWindowThreadProcessId(foreground,&pid);
         // Keep the typing app's layout when clicking a Glimm or shell popup.
-        if (thread && pid && pid!=GetCurrentProcessId() && foreground!=typingWindow &&
+        if (thread && pid && pid!=GetCurrentProcessId() &&
+            (foreground!=typingWindow || thread!=typingThread) &&
             !shell_surface::ShellSurface(foreground)) { typingWindow=foreground; typingThread=thread; }
         if (!typingWindow || !IsWindow(typingWindow) || GetWindowThreadProcessId(typingWindow,nullptr)!=typingThread) {
-            typingWindow=nullptr; typingThread=0; inputLanguage.clear(); return;
+            typingWindow=nullptr; typingThread=0;
         }
-        const LANGID language=LOWORD(reinterpret_cast<ULONG_PTR>(GetKeyboardLayout(typingThread)));
-        wchar_t locale[LOCALE_NAME_MAX_LENGTH]{}, name[16]{};
-        inputLanguage.clear();
-        if (LCIDToLocaleName(MAKELCID(language,SORT_DEFAULT),locale,ARRAYSIZE(locale),0) &&
-            GetLocaleInfoEx(locale, LOCALE_SISO639LANGNAME, name, ARRAYSIZE(name))) {
-            inputLanguage= name; if (!inputLanguage.empty()) CharUpperBuffW(inputLanguage.data(),static_cast<DWORD>(inputLanguage.size()));
-        }
+        // The desktop/shell may be foreground or the last typing window may
+        // have closed. Preserve the last known label rather than blanking it.
+        if (!typingThread && !inputLanguage.empty()) return;
+        if (const auto label=dock_sources::InputLanguageLabel(GetKeyboardLayout(typingThread)); !label.empty())
+            inputLanguage=label;
+        else if (inputLanguage.empty())
+            inputLanguage=dock_sources::InputLanguageLabel(GetKeyboardLayout(0));
     }
     void RefreshStatusValues() {
         if (statusBars.empty() || gameIdle) return;

@@ -1,5 +1,6 @@
 #include "core/dock/dock_model.h"
 #include "core/ui/page_bridge.h"
+#include "platform/windows/dock/dock_sources.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -17,6 +18,12 @@ std::string Lower(std::string_view text) {
 const TextKey key = [](std::string_view text) { return Lower(text); };
 }  // namespace
 int main() {
+    // HKL includes a language identifier in its low word, regardless of
+    // the installed keyboard's device identifier in the upper word.
+    using lume::platform::windows::dock_sources::InputLanguageLabel;
+    Check(InputLanguageLabel(reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x04090409))) == L"EN" &&
+          InputLanguageLabel(reinterpret_cast<HKL>(static_cast<ULONG_PTR>(0x08040804))) == L"ZH" &&
+          InputLanguageLabel(nullptr).empty(), "status input label follows the keyboard language, not the UI locale");
     {
         Preferences prefs, restored;
         std::string encoded;

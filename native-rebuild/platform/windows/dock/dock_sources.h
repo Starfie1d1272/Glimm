@@ -12,6 +12,8 @@ namespace lume::platform::windows::dock_sources {
 std::string PathKey(std::string_view);
 std::string SearchKey(std::string_view);
 bool IsWindowsSettings(const std::string& path);
+// ISO language label for a real keyboard layout; invalid layouts return empty.
+std::wstring InputLanguageLabel(HKL);
 // Files and folders on the user and public desktops, excluding hidden and
 // system entries such as desktop.ini. Paths are normalized UTF-8.
 std::vector<std::string> DesktopPaths();
