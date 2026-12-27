@@ -114,7 +114,8 @@ struct StatusBar::Impl {
             // Floating mode is a narrow status area: leave the entire central
             // strip physically transparent to the existing Dynamic Island.
             // Reserved mode remains a continuous full-width menu bar.
-            const HRGN region=reserve?nullptr:CreateRectRgn(width*55/100,0,width,thickness);
+            const LONG islandLimit=std::max(width*55/100,width/2+MulDiv(142,static_cast<int>(dpi),96));
+            const HRGN region=reserve?nullptr:CreateRectRgn(islandLimit,0,width,thickness);
             if (!reserve && !region) return finish(false);
             if (!SetWindowRgn(window,region,TRUE)) { if(region)DeleteObject(region); return finish(false); }
             regionReady=true; lastRegionReserve=reserve; regionWidth=width; regionHeight=thickness;
@@ -230,12 +231,13 @@ struct StatusBar::Impl {
             return (GetRValue(color)<<16)|(GetGValue(color)<<8)|GetBValue(color);
         };
         cells.clear();
-        float right=width-16;
-        const float limit=width*0.55f;
-        constexpr float fontSize=15;
+        const bool compact=width<1250;
+        float right=width-(compact?8:16);
+        const float limit=std::max(width*0.55f,width/2+142.f);
+        const float fontSize=compact?13.f:15.f;
         auto append=[&](StatusBarAction action, const std::wstring& value, float iconWidth, auto drawIcon) {
             const float textWidth=value.empty()?0:canvas.MeasureText(value,fontSize,WidgetTextWeight::Medium)+2;
-            const float cellWidth=std::max(36.f, textWidth+iconWidth+(textWidth&&iconWidth?6.f:0.f)+16.f);
+            const float cellWidth=std::max(compact?28.f:36.f, textWidth+iconWidth+(textWidth&&iconWidth?6.f:0.f)+(compact?10.f:16.f));
             if (right-cellWidth<limit) return;
             const float left=right-cellWidth;
             const auto& bands=darkInk[static_cast<std::size_t>(action)];
@@ -271,10 +273,13 @@ struct StatusBar::Impl {
                     // complete shaped text layout and choose ink by local strip,
                     // avoiding per-character changes to kerning or date format.
                     const float bandWidth=cellWidth/bands.size();
-                    for(std::size_t i=0;i<bands.size();++i) {
-                        if(canvas.PushClip({left+bandWidth*static_cast<float>(i),0,bandWidth,height})) {
+                    for(std::size_t i=0;i<bands.size();) {
+                        auto end=i+1;
+                        while(end<bands.size()&&bands[end]==bands[i]) ++end;
+                        if(canvas.PushClip({left+bandWidth*static_cast<float>(i),0,bandWidth*static_cast<float>(end-i),height})) {
                             drawText(bands[i]); canvas.PopClip();
                         }
+                        i=end;
                     }
                 }
             }
@@ -283,7 +288,7 @@ struct StatusBar::Impl {
         };
         const auto noIcon=[](float,float,std::uint32_t,float,float){};
         append(StatusBarAction::Clock,clock,0,noIcon);
-        right-=6;
+        right-=compact?4:6;
         append(StatusBarAction::Tray,L"",18,[&](float x,float y,std::uint32_t c,float a,float t) {
             canvas.Line(x-6,y-3,x,y+3,c,a,t); canvas.Line(x,y+3,x+6,y-3,c,a,t);
         });
@@ -299,7 +304,7 @@ struct StatusBar::Impl {
                 canvas.Ellipse({knob-2.4f,yy-2.4f,4.8f,4.8f},c,a);
             }
         });
-        right-=6;
+        right-=compact?4:6;
         append(StatusBarAction::Input,input,0,noIcon);
         if (state.audioAvailable) append(StatusBarAction::Volume,L"",20,[&](float x,float y,std::uint32_t c,float a,float t) {
             canvas.Polygon({x-8,y-3,x-4,y-3,x,y-7,x,y+7,x-4,y+3,x-8,y+3},c,a);

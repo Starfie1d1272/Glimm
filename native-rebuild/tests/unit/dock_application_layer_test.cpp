@@ -767,6 +767,22 @@ int StatusBarPreview() {
     std::printf("BEGIN status preview\n"); std::fflush(stdout);
     Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize status preview COM");
     std::filesystem::create_directories(runner);
+    DEVMODEW original{}; original.dmSize=sizeof(original);
+    bool changedMode=false;
+    if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&original)) {
+        for(DWORD i=0;;++i) {
+            DEVMODEW candidate{}; candidate.dmSize=sizeof(candidate);
+            if(!EnumDisplaySettingsW(nullptr,i,&candidate)) break;
+            if(candidate.dmPelsWidth<1440 || candidate.dmPelsHeight<800 || candidate.dmBitsPerPel!=original.dmBitsPerPel) continue;
+            candidate.dmFields=DM_PELSWIDTH|DM_PELSHEIGHT|DM_BITSPERPEL;
+            changedMode=ChangeDisplaySettingsW(&candidate,CDS_FULLSCREEN)==DISP_CHANGE_SUCCESSFUL;
+            if(changedMode) break;
+        }
+    }
+    struct RestoreDisplay {
+        DEVMODEW original; bool changed;
+        ~RestoreDisplay(){if(changed){original.dmFields=DM_PELSWIDTH|DM_PELSHEIGHT|DM_BITSPERPEL;ChangeDisplaySettingsW(&original,0);}}
+    } restoreDisplay{original,changedMode};
     MONITORINFO info{sizeof(info)};
     Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status bar monitor");
     std::printf("MONITOR %ldx%ld\n",info.rcWork.right-info.rcWork.left,info.rcWork.bottom-info.rcWork.top); std::fflush(stdout);
