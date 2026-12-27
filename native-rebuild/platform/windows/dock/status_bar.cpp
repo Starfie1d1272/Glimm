@@ -39,8 +39,12 @@ struct StatusBar::Impl {
     DockAppBar reservation;
     DisplayMonitor display;
     bool reserve = false, layingOut = false, queued = false, dark = true, en = false;
-    using InkBands = std::array<bool,16>;
-    std::array<InkBands,7> darkInk{};
+    struct Ink {
+        bool dark = false;
+        unsigned tint = 0;
+        bool operator==(const Ink& other) const { return dark==other.dark && tint==other.tint; }
+    };
+    std::array<Ink,7> inkStyles{};
     bool regionReady = false, lastRegionReserve = false;
     LONG regionWidth = 0, regionHeight = 0;
     unsigned dpi = 96;
@@ -49,7 +53,7 @@ struct StatusBar::Impl {
     LayeredSurface surface;
     control_center::State state{};
     std::wstring input, clock;
-    struct Cell { StatusBarAction action; RECT bounds; };
+    struct Cell { StatusBarAction action; RECT bounds; LONG contentLeft, contentRight; };
     std::vector<Cell> cells;
     Impl(HINSTANCE owner, Activate action):instance(owner),activate(std::move(action)) {}
     ~Impl() { Stop(); }
@@ -157,24 +161,24 @@ struct StatusBar::Impl {
             state.wifiAdapter != snapshot.wifiAdapter;
         state = snapshot; input = language; clock = nextClock; dark = nextDark; en = nextEn;
         if (window && IsWindowVisible(window) && !window_layer::Suppressed(window)) {
-            if(cells.empty()) for(auto& band:darkInk) band.fill(!dark);
+            if(cells.empty()) for(auto& style:inkStyles) style = {!dark,0};
             const auto next = BackgroundInk();
-            if (changed || next != darkInk || cells.empty()) { darkInk = next; Paint(); }
+            if (changed || next != inkStyles || cells.empty()) { inkStyles = next; Paint(); }
         }
     }
     // Sample only the clear top/bottom margin, never the rendered glyphs.
     // Two one-pixel strips on the existing one-second status refresh.
     // This works for desktop/video wallpapers and real overlapping windows.
-    std::array<InkBands,7> BackgroundInk() const {
+    std::array<Ink,7> BackgroundInk() const {
         RECT r{};
-        if (!window || !GetWindowRect(window, &r)) return darkInk;
-        if (cells.empty()) return darkInk;
+        if (!window || !GetWindowRect(window, &r)) return inkStyles;
+        if (cells.empty()) return inkStyles;
         LONG left=r.right;
         for(const auto& cell:cells) left=std::min(left,r.left+cell.bounds.left);
         const LONG width=r.right-left;
-        if (width<=0 || width>8192) return darkInk;
+        if (width<=0 || width>8192) return inkStyles;
         HDC screen=GetDC(nullptr);
-        if (!screen) return darkInk;
+        if (!screen) return inkStyles;
         // Read two one-pixel-high strips in bulk, not individual GetPixel
         // calls (which can synchronize the compositor on each invocation).
         HDC dc=CreateCompatibleDC(screen);
@@ -187,28 +191,52 @@ struct StatusBar::Impl {
         void* data=nullptr;
         HBITMAP dib=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
         HGDIOBJ old=dc && dib ? SelectObject(dc,dib) : nullptr;
-        auto next=darkInk;
+        auto next=inkStyles;
         if (old && data &&
             BitBlt(dc,0,0,width,1,screen,left,r.top+1,SRCCOPY|CAPTUREBLT) &&
             BitBlt(dc,0,1,width,1,screen,left,r.bottom-2,SRCCOPY|CAPTUREBLT)) {
             GdiFlush();
             const auto* pixels=static_cast<const std::uint32_t*>(data);
+            // Use a single ink for each complete glyph/label. Only when both
+            // inks have poor contrast somewhere under the content, tint that
+            // content locally; never draw a second shifted copy of the text.
+            static const auto linear=[] {
+                std::array<float,256> values{};
+                for(unsigned i=0;i<values.size();++i) {
+                    const float c=i/255.f;
+                    values[i]=c<=.04045f?c/12.92f:std::pow((c+.055f)/1.055f,2.4f);
+                }
+                return values;
+            }();
+            const auto luminance=[&](unsigned r,unsigned g,unsigned b) {
+                return .2126f*linear[r]+.7152f*linear[g]+.0722f*linear[b];
+            };
+            const float darkL=luminance(22,24,28);
+            const float lightL=luminance(250,250,250);
+            constexpr std::array<unsigned,8> tints{0,10,20,30,40,50,60,70};
             for (const auto& cell : cells) {
                 const auto index=static_cast<std::size_t>(cell.action);
-                const LONG start=r.left+cell.bounds.left-left, end=r.left+cell.bounds.right-left;
-                const bool clockCell=cell.action==StatusBarAction::Clock;
-                const int count=clockCell?static_cast<int>(next[index].size()):1;
-                for(int band=0;band<count;++band) {
-                    unsigned sum=0;
-                    for(int i=1;i<=3;++i) {
-                        const LONG x=std::clamp(start+(end-start)*(band*4+i)/(count*4),0L,width-1);
-                        for(int y=0;y<2;++y) {
+                const LONG start=std::max(0L,r.left+cell.contentLeft-left);
+                const LONG end=std::min(width,r.left+cell.contentRight-left);
+                const auto requiredTint=[&](bool darkText) {
+                    for(const unsigned tint : tints) {
+                        bool readable=true;
+                        for(LONG x=start;x<end&&readable;++x) for(int y=0;y<2;++y) {
                             const auto pixel=pixels[y*width+x];
-                            sum += 54*((pixel>>16)&255)+183*((pixel>>8)&255)+19*(pixel&255);
+                            const auto blend=[&](unsigned channel) {
+                                return (channel*(100-tint)+(darkText?255u:0u)*tint+50)/100;
+                            };
+                            const float L=luminance(blend((pixel>>16)&255),blend((pixel>>8)&255),blend(pixel&255));
+                            const float ratio=darkText?(L+.05f)/(darkL+.05f):(lightL+.05f)/(L+.05f);
+                            if(ratio<4.5f) { readable=false; break; }
                         }
+                        if(readable) return tint;
                     }
-                    next[index][band]=sum >= 6*256*(darkInk[index][band] ? 117u : 143u);
-                }
+                    return tints.back();
+                };
+                const auto darkTint=requiredTint(true), lightTint=requiredTint(false);
+                const bool darkText=darkTint==lightTint?inkStyles[index].dark:darkTint<lightTint;
+                next[index]={darkText,darkText?darkTint:lightTint};
             }
         }
         if (old) SelectObject(dc,old);
@@ -240,50 +268,23 @@ struct StatusBar::Impl {
             const float cellWidth=std::max(compact?28.f:36.f, textWidth+iconWidth+(textWidth&&iconWidth?6.f:0.f)+(compact?10.f:16.f));
             if (right-cellWidth<limit) return;
             const float left=right-cellWidth;
-            const auto& bands=darkInk[static_cast<std::size_t>(action)];
-            const bool ink=bands[0];
-            const std::uint32_t foreground=highContrast ? rgb(GetSysColor(COLOR_WINDOWTEXT)) : ink ? 0x16181c : 0xfafafa;
-            const std::uint32_t edge=ink ? 0xffffff : 0x000000;
+            const auto style=inkStyles[static_cast<std::size_t>(action)];
+            const std::uint32_t foreground=highContrast ? rgb(GetSysColor(COLOR_WINDOWTEXT)) : style.dark ? 0x16181c : 0xfafafa;
             // Alpha zero everywhere except interactive cells; the reserved
             // strip still reserves its work area without intercepting clicks.
             canvas.Rounded({left,0,cellWidth,height},0,highContrast?rgb(GetSysColor(COLOR_WINDOW)):0,highContrast?1.f:1.f/255.f);
             const float contentWidth=textWidth+iconWidth+(textWidth&&iconWidth?6.f:0.f);
             const float x=left+(cellWidth-contentWidth)/2;
             const float cy=height/2;
-            if (iconWidth) {
-                if (!highContrast) drawIcon(x+iconWidth/2,cy+0.7f,edge,0.65f,3.1f);
-                drawIcon(x+iconWidth/2,cy,foreground,1.f,1.9f);
-            }
+            if (!highContrast && style.tint)
+                canvas.Rounded({x-4,3,contentWidth+8,height-6},5,style.dark?0xffffff:0x000000,style.tint/100.f);
+            if (iconWidth) drawIcon(x+iconWidth/2,cy,foreground,1.f,1.9f);
             if (!value.empty()) {
                 const float tx=x+iconWidth+(iconWidth?6.f:0.f);
-                const auto drawText=[&](bool darkText) {
-                    const auto color=highContrast ? foreground : darkText ? 0x16181c : 0xfafafa;
-                    const auto outline=darkText?0xffffff:0x000000;
-                    const WidgetRect area{tx,2,textWidth,height-4};
-                    if (!highContrast) {
-                        for(const POINT offset : {POINT{-1,0},POINT{1,0},POINT{0,-1},POINT{0,1}})
-                            canvas.Text(value,{area.x+offset.x*.65f,area.y+offset.y*.65f,area.width,area.height},
-                                fontSize,outline,.75f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
-                    }
-                    canvas.Text(value,area,fontSize,color,1,WidgetTextWeight::Medium,WidgetTextAlign::Center);
-                };
-                if (action!=StatusBarAction::Clock || highContrast) drawText(ink);
-                else {
-                    // The clock may cross a sharp wallpaper transition. Keep the
-                    // complete shaped text layout and choose ink by local strip,
-                    // avoiding per-character changes to kerning or date format.
-                    const float bandWidth=cellWidth/bands.size();
-                    for(std::size_t i=0;i<bands.size();) {
-                        auto end=i+1;
-                        while(end<bands.size()&&bands[end]==bands[i]) ++end;
-                        if(canvas.PushClip({left+bandWidth*static_cast<float>(i),0,bandWidth*static_cast<float>(end-i),height})) {
-                            drawText(bands[i]); canvas.PopClip();
-                        }
-                        i=end;
-                    }
-                }
+                canvas.Text(value,{tx,2,textWidth,height-4},fontSize,foreground,1,WidgetTextWeight::Medium,WidgetTextAlign::Center);
             }
-            cells.push_back({action,{static_cast<LONG>(left*dpi/96),0,static_cast<LONG>(right*dpi/96),client.bottom}});
+            cells.push_back({action,{static_cast<LONG>(left*dpi/96),0,static_cast<LONG>(right*dpi/96),client.bottom},
+                             static_cast<LONG>(x*dpi/96),static_cast<LONG>((x+contentWidth)*dpi/96)});
             right=left;
         };
         const auto noIcon=[](float,float,std::uint32_t,float,float){};
