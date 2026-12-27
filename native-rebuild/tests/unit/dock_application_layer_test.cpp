@@ -713,6 +713,10 @@ int Scenario(bool toolbarOnly) {
     return 0;
 }
 
+COLORREF StatusBackdropColor(int phase, int i) {
+    return phase==0?RGB(31+i*2,45+i*2,68+i*2):
+        phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
+}
 void SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
     HDC screen=GetDC(nullptr);
     HDC dc=CreateCompatibleDC(screen);
@@ -763,8 +767,7 @@ int StatusBarPreview() {
         RECT client{};GetClientRect(bg,&client);
         for(int i=0;i<8;++i) {
             RECT tile{client.right*i/8,0,client.right*(i+1)/8,client.bottom};
-            const COLORREF color=phase==0?RGB(31+i*2,45+i*2,68+i*2):
-                phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
+            const COLORREF color=StatusBackdropColor(phase,i);
             const HBRUSH brush=CreateSolidBrush(color);FillRect(dc,&tile,brush);DeleteObject(brush);
         }
         ReleaseDC(bg,dc);
@@ -775,6 +778,11 @@ int StatusBarPreview() {
         HDC screen=GetDC(nullptr);
         const COLORREF actual=GetPixel(screen,gap.x,gap.y);ReleaseDC(nullptr,screen);
         Check(actual!=CLR_INVALID,"read actual transparent margin");
+        const auto tile=std::clamp((gap.x-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L);
+        const auto expected=StatusBackdropColor(phase,tile);
+        Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2 &&
+              abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2 &&
+              abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"transparent margin retains real backdrop color");
         SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
     }
     // Check transparent space and real independent clickable cell actions.
