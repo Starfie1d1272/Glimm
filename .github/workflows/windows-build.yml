@@ -86,7 +86,7 @@ jobs:
           chcp 65001 >nul
           call "%GLIMM_VCVARS%" 10.0.26100.0 || exit /b 1
           "%GLIMM_CMAKE%" --preset windows-release "-DCMAKE_MAKE_PROGRAM:FILEPATH=%GLIMM_NINJA%" || exit /b 1
-          "%GLIMM_CMAKE%" --build --preset windows-release --target LumeShell LumeLauncher lume-installer-shutdown-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target LumeShell LumeLauncher lume-installer-shutdown-test lume-dock-application-layer-test || exit /b 1
           '@ | Set-Content $build -Encoding ascii
           if ($env:RUN_PREVIEW_FIXTURES -eq 'true') {
             @'
@@ -135,6 +135,18 @@ jobs:
           name: calendar-ink
           path: ${{ runner.temp }}/calendar-ink/*.bmp
           retention-days: 3
+      - name: Capture native status bar contrast and transparency
+        shell: pwsh
+        run: |
+          $env:LUME_STATUS_BAR_PREVIEW = Join-Path $env:RUNNER_TEMP 'status-bar-preview'
+          & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview
+          exit $LASTEXITCODE
+      - name: Upload status bar comparisons
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: status-bar-preview
+          path: ${{ runner.temp }}/status-bar-preview/*.bmp
+          retention-days: 7
       - name: Stage Windows preview
         shell: pwsh
         run: |
