@@ -451,7 +451,7 @@ struct DockSession::Impl {
         for (std::size_t i=0;i<monitors.size();++i) {
             if (i>=statusBars.size()) statusBars.push_back(std::make_unique<StatusBar>(instance,
                 [this](StatusBarAction action,HWND owner,RECT anchor){ActivateStatus(action,owner,anchor);}));
-            configured=statusBars[i]->Configure(monitors[i],prefs.statusBarReserve)&&configured;
+            if(!statusBars[i]->Configure(monitors[i],prefs.statusBarReserve)){statusBars[i]->Stop();configured=false;}
         }
         if (!gameIdle && helper && !statusTimerActive) statusTimerActive=SetTimer(helper,StatusTimer,1000,nullptr)!=0;
         RefreshStatusValues();
@@ -918,9 +918,13 @@ struct DockSession::Impl {
         }
         if (!force && nativePinsReadAt && now - nativePinsReadAt < 5000) return;
         nativePinsReadAt = now;
-        nativePins.clear();
-        for (const auto& path : dock_sources::TaskbarPinnedPaths())
-            nativePins.emplace_back(path, dock_sources::ShortcutIdentity(path));
+        dock::NativePins next;
+        for (const auto& path : dock_sources::TaskbarPinnedPaths()) {
+            if(next.size()>=dock::MaxPinned*2) break;
+            const auto old=std::find_if(nativePins.begin(),nativePins.end(),[&](const auto& pin){return pin.first==path;});
+            next.emplace_back(path,!force&&old!=nativePins.end()?old->second:dock_sources::ShortcutIdentity(path));
+        }
+        nativePins=std::move(next);
     }
     std::size_t ResolveDockItem(std::size_t index) const {
         const auto displayed = ActiveDock().ItemAt(index);
