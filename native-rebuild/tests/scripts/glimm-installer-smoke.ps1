@@ -66,7 +66,7 @@ function Start-TrayFixture {
     $trayProcesses.Add($p)
     for ($i = 0; $i -lt 200; $i++) {
         if ($p.HasExited) { throw "Glimm tray exited before setup: $($p.ExitCode)" }
-        $window = [TrayProbe]::FindWindow('GlazeNookApplicationTray', $null)
+        $window = [TrayProbe]::FindWindow('GlazeNookApplicationTray', 'Glimm background')
         [uint32]$owner = 0
         if ($window -ne [IntPtr]::Zero) {
             $null = [TrayProbe]::GetWindowThreadProcessId($window, [ref]$owner)
