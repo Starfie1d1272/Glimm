@@ -2,6 +2,7 @@
 #include "platform/windows/dock/dock_appbar.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
 #include "platform/windows/widget_ui/layered_surface.h"
+#include <array>
 #include <cmath>
 #include <shellscalingapi.h>
 #include <windowsx.h>
@@ -38,7 +39,7 @@ struct StatusBar::Impl {
     DockAppBar reservation;
     DisplayMonitor display;
     bool reserve = false, layingOut = false, queued = false, dark = true, en = false;
-    bool darkInk = false;
+    std::array<bool, 7> darkInk{};
     bool regionReady = false, lastRegionReserve = false;
     LONG regionWidth = 0, regionHeight = 0;
     unsigned dpi = 96;
@@ -159,25 +160,31 @@ struct StatusBar::Impl {
         }
     }
     // Sample only the clear top/bottom margin, never the rendered glyphs.
-    // Sixteen bounded screen reads on the existing one-second status refresh.
+    // Six reads per visible cell on the existing one-second status refresh.
     // This works for desktop/video wallpapers and real overlapping windows.
-    bool BackgroundInk() const {
+    std::array<bool,7> BackgroundInk() const {
         RECT r{};
-        if (!window || !GetWindowRect(window, &r)) return !dark;
+        if (!window || !GetWindowRect(window, &r)) return darkInk;
         HDC dc = GetDC(nullptr);
-        if (!dc) return !dark;
-        unsigned sum=0, count=0;
-        for (int i=0; i<8; ++i) {
-            const LONG x = r.right - 2 - (r.right-r.left)*2*i/35;
-            for (const LONG y : {r.top+1, r.bottom-2}) {
-                const COLORREF pixel=GetPixel(dc,x,y);
-                if (pixel==CLR_INVALID) continue;
-                sum += 54*GetRValue(pixel)+183*GetGValue(pixel)+19*GetBValue(pixel);
-                ++count;
+        if (!dc) return darkInk;
+        auto next=darkInk;
+        for (const auto& cell : cells) {
+            const auto index=static_cast<std::size_t>(cell.action);
+            unsigned sum=0,count=0;
+            const LONG left=r.left+cell.bounds.left, right=r.left+cell.bounds.right;
+            for (int i=1;i<=3;++i) {
+                const LONG x=left+(right-left)*i/4;
+                for (const LONG y : {r.top+1, r.bottom-2}) {
+                    const COLORREF pixel=GetPixel(dc,x,y);
+                    if (pixel==CLR_INVALID) continue;
+                    sum += 54*GetRValue(pixel)+183*GetGValue(pixel)+19*GetBValue(pixel);
+                    ++count;
+                }
             }
+            next[index]=count ? sum >= count*256*(darkInk[index] ? 117u : 143u) : !dark;
         }
         ReleaseDC(nullptr,dc);
-        return count ? sum >= count*256*(darkInk ? 117u : 143u) : !dark;
+        return next;
     }
     void Paint() {
         if (!window) return;
@@ -192,8 +199,6 @@ struct StatusBar::Impl {
         const auto rgb=[](COLORREF color) -> std::uint32_t {
             return (GetRValue(color)<<16)|(GetGValue(color)<<8)|GetBValue(color);
         };
-        const std::uint32_t foreground=highContrast ? rgb(GetSysColor(COLOR_WINDOWTEXT)) : darkInk ? 0x16181c : 0xfafafa;
-        const std::uint32_t edge=darkInk ? 0xffffff : 0x000000;
         cells.clear();
         float right=width-8;
         const float limit=width*0.6f;
@@ -203,6 +208,9 @@ struct StatusBar::Impl {
             const float cellWidth=std::max(28.f, textWidth+iconWidth+(textWidth&&iconWidth?5.f:0.f)+14.f);
             if (right-cellWidth<limit) return;
             const float left=right-cellWidth;
+            const bool ink=darkInk[static_cast<std::size_t>(action)];
+            const std::uint32_t foreground=highContrast ? rgb(GetSysColor(COLOR_WINDOWTEXT)) : ink ? 0x16181c : 0xfafafa;
+            const std::uint32_t edge=ink ? 0xffffff : 0x000000;
             // Alpha zero everywhere except interactive cells; the reserved
             // strip still reserves its work area without intercepting clicks.
             canvas.Rounded({left,0,cellWidth,height},0,highContrast?rgb(GetSysColor(COLOR_WINDOW)):0,highContrast?1.f:1.f/255.f);

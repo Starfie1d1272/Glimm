@@ -719,6 +719,20 @@ COLORREF StatusBackdropColor(int phase, int i) {
     return phase==0?RGB(31+i*2,45+i*2,68+i*2):
         phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
 }
+LRESULT CALLBACK BackdropProcedure(HWND window,UINT msg,WPARAM w,LPARAM l) {
+    if (msg==WM_PAINT) {
+        PAINTSTRUCT ps{}; HDC dc=BeginPaint(window,&ps);
+        RECT client{};GetClientRect(window,&client);
+        for(int i=0;i<8;++i) {
+            RECT tile{client.right*i/8,0,client.right*(i+1)/8,client.bottom};
+            const HBRUSH brush=CreateSolidBrush(StatusBackdropColor(static_cast<int>(GetWindowLongPtrW(window,GWLP_USERDATA)),i));
+            FillRect(dc,&tile,brush);DeleteObject(brush);
+        }
+        EndPaint(window,&ps);
+        return 0;
+    }
+    return DefWindowProcW(window,msg,w,l);
+}
 void SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
     HDC screen=GetDC(nullptr);
     HDC dc=CreateCompatibleDC(screen);
@@ -752,6 +766,7 @@ int StatusBarPreview() {
     MONITORINFO info{sizeof(info)};
     Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status bar monitor");
     const auto bg=Window(L"GlimmStatusBackdropFixture",info.rcWork);
+    SetWindowLongPtrW(bg,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(BackdropProcedure));
     ShowWindow(bg,SW_SHOWNOACTIVATE);
     SetWindowPos(bg,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     DisplayMonitor monitor{}; monitor.bounds=info.rcMonitor;monitor.work=info.rcWork;monitor.primary=true;
@@ -762,17 +777,11 @@ int StatusBarPreview() {
     state.volume=65;state.audioAvailable=true;state.batteryAvailable=true;state.battery=83;
     RECT bounds{};GetWindowRect(bar.Handle(),&bounds);
     const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
-    Check(width>640 && height>=20,"status bar geometry");
+    Check(width*96/GetDpiForWindow(bar.Handle())>=900 && height>=20,"status bar geometry fits seven cells");
     for(int phase=0;phase<3;++phase) {
         // Live contrasting backdrop windows, analogous to wallpaper / app chrome.
-        HDC dc=GetDC(bg);
-        RECT client{};GetClientRect(bg,&client);
-        for(int i=0;i<8;++i) {
-            RECT tile{client.right*i/8,0,client.right*(i+1)/8,client.bottom};
-            const COLORREF color=StatusBackdropColor(phase,i);
-            const HBRUSH brush=CreateSolidBrush(color);FillRect(dc,&tile,brush);DeleteObject(brush);
-        }
-        ReleaseDC(bg,dc);
+        SetWindowLongPtrW(bg,GWLP_USERDATA,phase);
+        InvalidateRect(bg,nullptr,FALSE);UpdateWindow(bg);
         Pump(150);DwmFlush();
         bar.Update(state,L"EN");Pump(200);DwmFlush();
         bar.Update(state,L"EN");Pump(120);DwmFlush();
