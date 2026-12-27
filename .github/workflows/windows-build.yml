@@ -94,7 +94,7 @@ jobs:
           '@ | Add-Content $build -Encoding ascii
           }
           @'
-          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-diagnostic-report-test lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-dock-model-test lume-desktop-icons-runtime-test lume-native-calendar-window-test lume-material-studio-shader-test lume-calendar-controller-test lume-calendar-preferences-codec-test lume-music-desktop-controls-test lume-weather-view-test lume-widget-live-ink-probe lume-dock-interaction-test lume-dock-context-menu-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-diagnostic-report-test lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-dock-model-test lume-desktop-icons-runtime-test lume-native-calendar-window-test lume-material-studio-shader-test lume-calendar-controller-test lume-calendar-preferences-codec-test lume-music-desktop_controls-test lume-weather-view-test lume-widget-live-ink-probe lume-dock-interaction-test lume-dock-context-menu-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           & $build
           exit $LASTEXITCODE
@@ -142,7 +142,7 @@ jobs:
           $out = $env:LUME_CALENDAR_PROBE_OUTPUT = Join-Path $env:RUNNER_TEMP 'calendar-ink'
           & ../build-artifacts/native-rebuild/release/lume-weather-view-test.exe --glass-ink $out
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & ../build-artifacts/native-rebuild/release/lume-music-desktop-controls-test.exe $out
+          & ../build-artifacts/native-rebuild/release/lume-music-desktop_controls-test.exe $out
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & ../build-artifacts/native-rebuild/release/lume-widget-live-ink-probe.exe $out
           exit $LASTEXITCODE
