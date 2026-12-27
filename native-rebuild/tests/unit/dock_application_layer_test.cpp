@@ -733,7 +733,7 @@ LRESULT CALLBACK BackdropProcedure(HWND window,UINT msg,WPARAM w,LPARAM l) {
     }
     return DefWindowProcW(window,msg,w,l);
 }
-void SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
+std::vector<std::uint32_t> SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
     HDC screen=GetDC(nullptr);
     HDC dc=CreateCompatibleDC(screen);
     const LONG w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
@@ -754,7 +754,10 @@ void SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
     output.write(reinterpret_cast<const char*>(&bmi.bmiHeader),sizeof(BITMAPINFOHEADER));
     output.write(static_cast<const char*>(data),w*h*4);
     Check(output.good(),"save actual composition screenshot");
+    const auto* pixels=static_cast<const std::uint32_t*>(data);
+    std::vector<std::uint32_t> result(pixels,pixels+w*h);
     SelectObject(dc,old);DeleteObject(dib);DeleteDC(dc);ReleaseDC(nullptr,screen);
+    return result;
 }
 int StatusBarPreview() {
     // Actual screenshots on an ephemeral CI desktop only, never a user's desktop.
@@ -791,27 +794,23 @@ int StatusBarPreview() {
         bar.Update(state,L"EN");Pump(200);DwmFlush();
         std::puts("updated");std::fflush(stdout);
         bar.Update(state,L"EN");Pump(120);DwmFlush();
-        SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
+        const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":L"mixed.bmp"),bounds);
+        const auto pixelAt=[&](LONG x,LONG y) {const auto p=pixels[(y-bounds.top)*width+x-bounds.left];return RGB((p>>16)&255,(p>>8)&255,p&255);};
         const POINT gap{bounds.left+width*3/4,bounds.top+1};
-        HDC screen=GetDC(nullptr);
-        const COLORREF actual=GetPixel(screen,gap.x,gap.y);ReleaseDC(nullptr,screen);
-        Check(actual!=CLR_INVALID,"read actual transparent margin");
+        const COLORREF actual=pixelAt(gap.x,gap.y);
         const auto tile=std::clamp((gap.x-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L);
         const auto expected=StatusBackdropColor(phase,tile);
         Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2 &&
               abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2 &&
               abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"transparent margin retains real backdrop color");
         unsigned foregroundPixels=0;
-        screen=GetDC(nullptr);
         for (LONG yy=bounds.top+5;yy<bounds.bottom-4;yy+=2) {
             for (LONG xx=bounds.right-160;xx<bounds.right-8;xx+=2) {
-                const auto pixel=GetPixel(screen,xx,yy);
-                if (pixel==CLR_INVALID) continue;
+                const auto pixel=pixelAt(xx,yy);
                 const auto expectedPixel=StatusBackdropColor(phase,std::clamp((xx-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L));
                 if (abs(int(GetRValue(pixel))-int(GetRValue(expectedPixel)))>40) ++foregroundPixels;
             }
         }
-        ReleaseDC(nullptr,screen);
         Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
     }
     // Check transparent space and real independent clickable cell actions.

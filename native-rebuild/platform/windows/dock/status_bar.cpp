@@ -155,35 +155,60 @@ struct StatusBar::Impl {
             state.wifiAdapter != snapshot.wifiAdapter;
         state = snapshot; input = language; clock = nextClock; dark = nextDark; en = nextEn;
         if (window && IsWindowVisible(window) && !window_layer::Suppressed(window)) {
+            if(cells.empty()) darkInk.fill(!dark);
             const auto next = BackgroundInk();
             if (changed || next != darkInk || cells.empty()) { darkInk = next; Paint(); }
         }
     }
     // Sample only the clear top/bottom margin, never the rendered glyphs.
-    // Six reads per visible cell on the existing one-second status refresh.
+    // Two one-pixel strips on the existing one-second status refresh.
     // This works for desktop/video wallpapers and real overlapping windows.
     std::array<bool,7> BackgroundInk() const {
         RECT r{};
         if (!window || !GetWindowRect(window, &r)) return darkInk;
-        HDC dc = GetDC(nullptr);
-        if (!dc) return darkInk;
+        if (cells.empty()) return darkInk;
+        LONG left=r.right;
+        for(const auto& cell:cells) left=std::min(left,r.left+cell.bounds.left);
+        const LONG width=r.right-left;
+        if (width<=0 || width>8192) return darkInk;
+        HDC screen=GetDC(nullptr);
+        if (!screen) return darkInk;
+        // Read two one-pixel-high strips in bulk, not individual GetPixel
+        // calls (which can synchronize the compositor on each invocation).
+        HDC dc=CreateCompatibleDC(screen);
+        BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=width;
+        info.bmiHeader.biHeight=-2;
+        info.bmiHeader.biPlanes=1;
+        info.bmiHeader.biBitCount=32;
+        void* data=nullptr;
+        HBITMAP dib=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
+        HGDIOBJ old=dc && dib ? SelectObject(dc,dib) : nullptr;
         auto next=darkInk;
-        for (const auto& cell : cells) {
-            const auto index=static_cast<std::size_t>(cell.action);
-            unsigned sum=0,count=0;
-            const LONG left=r.left+cell.bounds.left, right=r.left+cell.bounds.right;
-            for (int i=1;i<=3;++i) {
-                const LONG x=left+(right-left)*i/4;
-                for (const LONG y : {r.top+1, r.bottom-2}) {
-                    const COLORREF pixel=GetPixel(dc,x,y);
-                    if (pixel==CLR_INVALID) continue;
-                    sum += 54*GetRValue(pixel)+183*GetGValue(pixel)+19*GetBValue(pixel);
-                    ++count;
+        if (old && data &&
+            BitBlt(dc,0,0,width,1,screen,left,r.top+1,SRCCOPY|CAPTUREBLT) &&
+            BitBlt(dc,0,1,width,1,screen,left,r.bottom-2,SRCCOPY|CAPTUREBLT)) {
+            GdiFlush();
+            const auto* pixels=static_cast<const std::uint32_t*>(data);
+            for (const auto& cell : cells) {
+                const auto index=static_cast<std::size_t>(cell.action);
+                unsigned sum=0;
+                const LONG start=r.left+cell.bounds.left-left, end=r.left+cell.bounds.right-left;
+                for (int i=1;i<=3;++i) {
+                    const LONG x=std::clamp(start+(end-start)*i/4,0L,width-1);
+                    for (int y=0;y<2;++y) {
+                        const auto pixel=pixels[y*width+x];
+                        sum += 54*((pixel>>16)&255)+183*((pixel>>8)&255)+19*(pixel&255);
+                    }
                 }
+                next[index]=sum >= 6*256*(darkInk[index] ? 117u : 143u);
             }
-            next[index]=count ? sum >= count*256*(darkInk[index] ? 117u : 143u) : !dark;
         }
-        ReleaseDC(nullptr,dc);
+        if (old) SelectObject(dc,old);
+        if (dib) DeleteObject(dib);
+        if (dc) DeleteDC(dc);
+        ReleaseDC(nullptr,screen);
         return next;
     }
     void Paint() {
