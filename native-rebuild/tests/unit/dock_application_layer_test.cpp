@@ -806,7 +806,7 @@ int StatusBarPreview() {
               abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"transparent margin retains real backdrop color");
         unsigned foregroundPixels=0;
         for (LONG yy=bounds.top+5;yy<bounds.bottom-4;yy+=2) {
-            for (LONG xx=bounds.right-160;xx<bounds.right-8;xx+=2) {
+            for (LONG xx=bounds.right-180;xx<bounds.right-16;xx+=2) {
                 const auto pixel=pixelAt(xx,yy);
                 const auto expectedPixel=StatusBackdropColor(phase,std::clamp((xx-info.rcWork.left)*8/(info.rcWork.right-info.rcWork.left),0L,7L));
                 if (abs(int(GetRValue(pixel))-int(GetRValue(expectedPixel)))>40) ++foregroundPixels;
@@ -822,7 +822,7 @@ int StatusBarPreview() {
     Check(WindowFromPoint({bounds.left+width/2,bounds.top+height/2})==bg,"actual transparent gap resolves to underlying window");
     std::puts("start hit scan");std::fflush(stdout);
     bool hit=false;
-    for(LONG x=width-10;x>width*3/5;x-=2) {
+    for(LONG x=width-10;x>width*55/100;x-=2) {
         const LONG screenX=bounds.left+x,screenY=bounds.top+height/2;
         if(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(screenX,screenY))==HTCLIENT)
         {

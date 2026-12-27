@@ -15,7 +15,7 @@ namespace lume::platform::windows {
 namespace {
 constexpr wchar_t kClass[] = L"GlimmStatusBar";
 constexpr UINT kLayout = WM_APP + 0x791;
-constexpr LONG kHeight = 28;
+constexpr LONG kHeight = 32;
 UINT ExplorerCreated() { static const auto msg = RegisterWindowMessageW(L"TaskbarCreated"); return msg; }
 std::wstring ClockText() {
     wchar_t date[80]{}, time[32]{};
@@ -39,7 +39,8 @@ struct StatusBar::Impl {
     DockAppBar reservation;
     DisplayMonitor display;
     bool reserve = false, layingOut = false, queued = false, dark = true, en = false;
-    std::array<bool, 7> darkInk{};
+    using InkBands = std::array<bool,16>;
+    std::array<InkBands,7> darkInk{};
     bool regionReady = false, lastRegionReserve = false;
     LONG regionWidth = 0, regionHeight = 0;
     unsigned dpi = 96;
@@ -113,7 +114,7 @@ struct StatusBar::Impl {
             // Floating mode is a narrow status area: leave the entire central
             // strip physically transparent to the existing Dynamic Island.
             // Reserved mode remains a continuous full-width menu bar.
-            const HRGN region=reserve?nullptr:CreateRectRgn(width*3/5,0,width,thickness);
+            const HRGN region=reserve?nullptr:CreateRectRgn(width*55/100,0,width,thickness);
             if (!reserve && !region) return finish(false);
             if (!SetWindowRgn(window,region,TRUE)) { if(region)DeleteObject(region); return finish(false); }
             regionReady=true; lastRegionReserve=reserve; regionWidth=width; regionHeight=thickness;
@@ -155,7 +156,7 @@ struct StatusBar::Impl {
             state.wifiAdapter != snapshot.wifiAdapter;
         state = snapshot; input = language; clock = nextClock; dark = nextDark; en = nextEn;
         if (window && IsWindowVisible(window) && !window_layer::Suppressed(window)) {
-            if(cells.empty()) darkInk.fill(!dark);
+            if(cells.empty()) for(auto& band:darkInk) band.fill(!dark);
             const auto next = BackgroundInk();
             if (changed || next != darkInk || cells.empty()) { darkInk = next; Paint(); }
         }
@@ -163,7 +164,7 @@ struct StatusBar::Impl {
     // Sample only the clear top/bottom margin, never the rendered glyphs.
     // Two one-pixel strips on the existing one-second status refresh.
     // This works for desktop/video wallpapers and real overlapping windows.
-    std::array<bool,7> BackgroundInk() const {
+    std::array<InkBands,7> BackgroundInk() const {
         RECT r{};
         if (!window || !GetWindowRect(window, &r)) return darkInk;
         if (cells.empty()) return darkInk;
@@ -193,16 +194,20 @@ struct StatusBar::Impl {
             const auto* pixels=static_cast<const std::uint32_t*>(data);
             for (const auto& cell : cells) {
                 const auto index=static_cast<std::size_t>(cell.action);
-                unsigned sum=0;
                 const LONG start=r.left+cell.bounds.left-left, end=r.left+cell.bounds.right-left;
-                for (int i=1;i<=3;++i) {
-                    const LONG x=std::clamp(start+(end-start)*i/4,0L,width-1);
-                    for (int y=0;y<2;++y) {
-                        const auto pixel=pixels[y*width+x];
-                        sum += 54*((pixel>>16)&255)+183*((pixel>>8)&255)+19*(pixel&255);
+                const bool clockCell=cell.action==StatusBarAction::Clock;
+                const int count=clockCell?static_cast<int>(next[index].size()):1;
+                for(int band=0;band<count;++band) {
+                    unsigned sum=0;
+                    for(int i=1;i<=3;++i) {
+                        const LONG x=std::clamp(start+(end-start)*(band*4+i)/(count*4),0L,width-1);
+                        for(int y=0;y<2;++y) {
+                            const auto pixel=pixels[y*width+x];
+                            sum += 54*((pixel>>16)&255)+183*((pixel>>8)&255)+19*(pixel&255);
+                        }
                     }
+                    next[index][band]=sum >= 6*256*(darkInk[index][band] ? 117u : 143u);
                 }
-                next[index]=sum >= 6*256*(darkInk[index] ? 117u : 143u);
             }
         }
         if (old) SelectObject(dc,old);
@@ -225,57 +230,79 @@ struct StatusBar::Impl {
             return (GetRValue(color)<<16)|(GetGValue(color)<<8)|GetBValue(color);
         };
         cells.clear();
-        float right=width-8;
-        const float limit=width*0.6f;
-        constexpr float fontSize=13;
+        float right=width-16;
+        const float limit=width*0.55f;
+        constexpr float fontSize=15;
         auto append=[&](StatusBarAction action, const std::wstring& value, float iconWidth, auto drawIcon) {
             const float textWidth=value.empty()?0:canvas.MeasureText(value,fontSize,WidgetTextWeight::Medium)+2;
-            const float cellWidth=std::max(28.f, textWidth+iconWidth+(textWidth&&iconWidth?5.f:0.f)+14.f);
+            const float cellWidth=std::max(36.f, textWidth+iconWidth+(textWidth&&iconWidth?6.f:0.f)+16.f);
             if (right-cellWidth<limit) return;
             const float left=right-cellWidth;
-            const bool ink=darkInk[static_cast<std::size_t>(action)];
+            const auto& bands=darkInk[static_cast<std::size_t>(action)];
+            const bool ink=bands[0];
             const std::uint32_t foreground=highContrast ? rgb(GetSysColor(COLOR_WINDOWTEXT)) : ink ? 0x16181c : 0xfafafa;
             const std::uint32_t edge=ink ? 0xffffff : 0x000000;
             // Alpha zero everywhere except interactive cells; the reserved
             // strip still reserves its work area without intercepting clicks.
             canvas.Rounded({left,0,cellWidth,height},0,highContrast?rgb(GetSysColor(COLOR_WINDOW)):0,highContrast?1.f:1.f/255.f);
-            const float contentWidth=textWidth+iconWidth+(textWidth&&iconWidth?5.f:0.f);
+            const float contentWidth=textWidth+iconWidth+(textWidth&&iconWidth?6.f:0.f);
             const float x=left+(cellWidth-contentWidth)/2;
             const float cy=height/2;
             if (iconWidth) {
-                if (!highContrast) drawIcon(x+iconWidth/2,cy+0.75f,edge,0.72f,2.5f);
-                drawIcon(x+iconWidth/2,cy,foreground,1.f,1.5f);
+                if (!highContrast) drawIcon(x+iconWidth/2,cy+0.7f,edge,0.65f,3.1f);
+                drawIcon(x+iconWidth/2,cy,foreground,1.f,1.9f);
             }
             if (!value.empty()) {
-                const float tx=x+iconWidth+(iconWidth?5.f:0.f);
-                if (!highContrast) {
-                    canvas.Text(value,{tx-.6f,2,textWidth,height-4},fontSize,edge,.55f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
-                    canvas.Text(value,{tx+.6f,2,textWidth,height-4},fontSize,edge,.55f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                const float tx=x+iconWidth+(iconWidth?6.f:0.f);
+                const auto drawText=[&](bool darkText) {
+                    const auto color=highContrast ? foreground : darkText ? 0x16181c : 0xfafafa;
+                    const auto outline=darkText?0xffffff:0x000000;
+                    const WidgetRect area{tx,2,textWidth,height-4};
+                    if (!highContrast) {
+                        for(const POINT offset : {POINT{-1,0},POINT{1,0},POINT{0,-1},POINT{0,1}})
+                            canvas.Text(value,{area.x+offset.x*.65f,area.y+offset.y*.65f,area.width,area.height},
+                                fontSize,outline,.75f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                    }
+                    canvas.Text(value,area,fontSize,color,1,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                };
+                if (action!=StatusBarAction::Clock || highContrast) drawText(ink);
+                else {
+                    // The clock may cross a sharp wallpaper transition. Keep the
+                    // complete shaped text layout and choose ink by local strip,
+                    // avoiding per-character changes to kerning or date format.
+                    const float bandWidth=cellWidth/bands.size();
+                    for(std::size_t i=0;i<bands.size();++i) {
+                        if(canvas.PushClip({left+bandWidth*static_cast<float>(i),0,bandWidth,height})) {
+                            drawText(bands[i]); canvas.PopClip();
+                        }
+                    }
                 }
-                canvas.Text(value,{tx,2,textWidth,height-4},fontSize,foreground,1,WidgetTextWeight::Medium,WidgetTextAlign::Center);
             }
             cells.push_back({action,{static_cast<LONG>(left*dpi/96),0,static_cast<LONG>(right*dpi/96),client.bottom}});
             right=left;
         };
         const auto noIcon=[](float,float,std::uint32_t,float,float){};
         append(StatusBarAction::Clock,clock,0,noIcon);
-        right-=4;
-        append(StatusBarAction::Tray,L"",12,[&](float x,float y,std::uint32_t c,float a,float t) {
-            canvas.Line(x-4,y-2,x,y+2,c,a,t); canvas.Line(x,y+2,x+4,y-2,c,a,t);
+        right-=6;
+        append(StatusBarAction::Tray,L"",18,[&](float x,float y,std::uint32_t c,float a,float t) {
+            canvas.Line(x-6,y-3,x,y+3,c,a,t); canvas.Line(x,y+3,x+6,y-3,c,a,t);
         });
-        append(StatusBarAction::ControlCenter,L"",18,[&](float x,float y,std::uint32_t c,float a,float t) {
+        append(StatusBarAction::ControlCenter,L"",20,[&](float x,float y,std::uint32_t c,float a,float t) {
             // Two independent switches, matching the control centre action.
             for (int i=0;i<2;++i) {
-                float yy=y+(i?4.f:-4.f);
-                canvas.Line(x-6,yy,x+6,yy,c,a,t);
-                const float knob=x+(i?-3.f:3.f);
-                canvas.Ellipse({knob-2.5f,yy-2.5f,5,5},c,a);
+                float yy=y+(i?4.5f:-4.5f);
+                const float knob=x+(i?-3.5f:3.5f);
+                canvas.Line(x-7,yy-2.5f,x+7,yy-2.5f,c,a,t);
+                canvas.Line(x-7,yy+2.5f,x+7,yy+2.5f,c,a,t);
+                canvas.AnnularSector(x-7,yy,2.5f-t/2,2.5f+t/2,180,180,c,a);
+                canvas.AnnularSector(x+7,yy,2.5f-t/2,2.5f+t/2,0,180,c,a);
+                canvas.Ellipse({knob-2.4f,yy-2.4f,4.8f,4.8f},c,a);
             }
         });
-        right-=4;
+        right-=6;
         append(StatusBarAction::Input,input,0,noIcon);
-        if (state.audioAvailable) append(StatusBarAction::Volume,L"",17,[&](float x,float y,std::uint32_t c,float a,float t) {
-            canvas.Polygon({x-7,y-2,x-4,y-2,x,y-6,x,y+6,x-4,y+2,x-7,y+2},c,a);
+        if (state.audioAvailable) append(StatusBarAction::Volume,L"",20,[&](float x,float y,std::uint32_t c,float a,float t) {
+            canvas.Polygon({x-8,y-3,x-4,y-3,x,y-7,x,y+7,x-4,y+3,x-8,y+3},c,a);
             if (state.muted || state.volume==0) {
                 canvas.Line(x+3,y-2,x+7,y+2,c,a,t);canvas.Line(x+7,y-2,x+3,y+2,c,a,t);
             } else {
@@ -290,14 +317,14 @@ struct StatusBar::Impl {
             canvas.Rounded({x-8,y-3,16*std::clamp(state.battery,0,100)/100.f,6},1,c,a);
             if (state.charging) canvas.Line(x-1,y-6,x+1,y+6,c,a,t);
         });
-        if (state.wifiAdapter.has_value() || state.ethernet) append(StatusBarAction::Network,L"",18,[&](float x,float y,std::uint32_t c,float a,float t) {
+        if (state.wifiAdapter.has_value() || state.ethernet) append(StatusBarAction::Network,L"",20,[&](float x,float y,std::uint32_t c,float a,float t) {
             if (state.ethernet) {
                 canvas.Line(x-6,y-5,x+6,y-5,c,a,t);canvas.Line(x-6,y-5,x-6,y+4,c,a,t);
                 canvas.Line(x+6,y-5,x+6,y+4,c,a,t);canvas.Line(x-6,y+4,x+6,y+4,c,a,t);
                 canvas.Line(x,y+4,x,y+7,c,a,t);
             } else {
                 for (int i=0;i<3;++i) {
-                    const float radius=3.f+3*i;
+                    const float radius=3.f+3.7f*i;
                     canvas.AnnularSector(x,y+5,radius,radius+t,-45,90,c,
                         state.wifiConnected ? a : a*.35f);
                 }
