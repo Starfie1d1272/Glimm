@@ -10,6 +10,9 @@
 #ifndef AppVersion
 #error AppVersion must be read from the staged Glimm.exe
 #endif
+#ifndef ShutdownHelperFile
+#error ShutdownHelperFile must identify the built shutdown helper
+#endif
 #ifndef BuildCommit
 #error BuildCommit must identify the staged source
 #endif
@@ -35,7 +38,6 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
-AppMutex=Local\GlazeNook.Shell.v1
 SetupMutex=Local\Glimm.Setup.v1
 CloseApplications=no
 RestartApplications=no
@@ -59,8 +61,8 @@ english.LaunchGlimm=Open Glimm
 chinesesimp.LaunchGlimm=打开 Glimm
 english.DesktopShortcut=Create a desktop shortcut
 chinesesimp.DesktopShortcut=创建桌面快捷方式
-english.CloseGlimm=Exit Glimm from the system tray, then continue.
-chinesesimp.CloseGlimm=请从系统托盘退出 Glimm，再继续安装。
+english.CloseGlimm=Could not safely exit Glimm. Exit it from the system tray, then retry. Your files have not changed.
+chinesesimp.CloseGlimm=无法安全退出 Glimm。请从系统托盘退出后重试，你的文件未更改。
 english.WrongFolder=Choose a dedicated Glimm folder. An upgrade must use the existing installation directory.
 chinesesimp.WrongFolder=请选择 Glimm 专用文件夹，升级时请使用原安装目录。
 english.UninstallRecovery=Open Glimm and exit from its tray after restoring the Windows taskbar; then try uninstalling again. Your data has been kept.
@@ -73,6 +75,7 @@ english.WebView2Missing=Install Microsoft Edge WebView2 Runtime before opening G
 chinesesimp.WebView2Missing=请先安装 Microsoft Edge WebView2 Runtime，再启动 Glimm：https://developer.microsoft.com/microsoft-edge/webview2/#download
 
 [Files]
+Source: "{#ShutdownHelperFile}"; DestDir: "{tmp}"; DestName: "GlimmSetupShutdown.exe"; Flags: dontcopy
 ; Only verified staged payload. Never include user files, so Inno's normal
 ; uninstall log removes program files and leaves local preferences/wallpapers.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -253,13 +256,9 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Previous, BlockedHook: String;
+  Code: Integer;
 begin
   Result := '';
-  if CheckForMutexes('Local\GlazeNook.Shell.v1') then
-  begin
-    Result := CustomMessage('CloseGlimm');
-    Exit;
-  end;
   if RegQueryStringValue(HKCU, 'Software\GlazeNook', 'InstalledDirectory', Previous) and
     (CompareText(RemoveBackslashUnlessRoot(Previous), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) then
   begin
@@ -276,6 +275,25 @@ begin
      not WebView2Installed(HKCU, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') then
   begin
     Result := CustomMessage('WebView2Missing');
+    Exit;
+  end;
+  // AppMutex runs before the wizard and cannot request an orderly exit.
+  // Here the user has chosen to install, and the destination is validated.
+  try
+    ExtractTemporaryFile('GlimmSetupShutdown.exe');
+    Code := 3;
+    if not Exec(ExpandConstant('{tmp}\GlimmSetupShutdown.exe'),
+      '--glimm-directory "' + ExpandConstant('{app}\.') + '"',
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+      Code := 3;
+    Log('Glimm graceful shutdown result: ' + IntToStr(Code));
+  except
+    Log(GetExceptionMessage);
+    Code := 3;
+  end;
+  if (Code <> 0) or CheckForMutexes('Local\GlazeNook.Shell.v1') then
+  begin
+    Result := CustomMessage('CloseGlimm');
     Exit;
   end;
   BlockedHook := '';
@@ -295,8 +313,18 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Code: Integer;
 begin
+  // Preserve the original uninstall guard without blocking Setup at startup.
+  if CurUninstallStep = usAppMutexCheck then
+  begin
+    if CheckForMutexes('Local\GlazeNook.Shell.v1') then
+    begin
+      SuppressibleMsgBox(CustomMessage('CloseGlimm'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    Exit;
+  end;
   if CurUninstallStep <> usUninstall then Exit;
-  // AppMutex has already required a normal tray exit. The app-side command
+  // The mutex guard has already required a normal tray exit. The app-side command
   // only reads the existing recovery journal and removes its owned startup.
   // It does not start a desktop, mutate Explorer, or delete profile files.
   Code := 5;

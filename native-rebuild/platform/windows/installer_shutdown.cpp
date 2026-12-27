@@ -67,7 +67,7 @@ std::wstring Canonical(const fs::path& path) {
     const auto normalized = fs::weakly_canonical(path, error);
     return error ? std::wstring{} : normalized.lexically_normal().wstring();
 }
-bool Observe(const std::vector<Target>& targets, std::vector<Process>& processes) {
+bool Observe(const std::vector<Target>& targets, std::vector<Process>& processes, bool allowForce) {
     Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
     if (snapshot.value == INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
@@ -80,7 +80,7 @@ bool Observe(const std::vector<Target>& targets, std::vector<Process>& processes
         if (std::any_of(processes.begin(), processes.end(), [&](const auto& process) {
             return process.id == entry.th32ProcessID && !process.Exited();
         })) continue;
-        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE,
+        Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | (allowForce ? PROCESS_TERMINATE : 0),
             FALSE, entry.th32ProcessID));
         if (!process.value) {
             process.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID);
@@ -126,7 +126,7 @@ bool AllExited(const std::vector<Process>& processes) {
     return std::all_of(processes.begin(), processes.end(), [](const auto& process) { return process.Exited(); });
 }
 }
-InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdownTiming timing) {
+InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdownTiming timing, InstallProduct product) {
     if (directory.empty() || !directory.is_absolute()) return InstallShutdownResult::InvalidDirectory;
     fs::path root(Canonical(directory));
     // Missing directories canonicalize "Lume\\." to "Lume\\"; existing ones do not.
@@ -134,9 +134,12 @@ InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdo
     while (root.has_relative_path() && !root.has_filename()) root = root.parent_path();
     if (root.empty() || root == root.root_path()) return InstallShutdownResult::InvalidDirectory;
     std::vector<Target> targets;
-    for (const auto* relative : {L"LumeShell.exe", L"LumeLauncher.exe", L"LumeMusicHost.exe",
-        L"LumeIconHost.exe", L"LumeMinimizeHost32.exe", L"LumeMinimizeHost64.exe",
-        L"wallpaper-runtime\\mpv.exe"}) {
+    const bool glimm = product == InstallProduct::Glimm;
+    const std::vector<const wchar_t*> relatives = glimm ?
+        std::vector<const wchar_t*>{L"Glimm.exe", L"LumeIconHost.exe", L"LumeMinimizeHost32.exe", L"LumeMinimizeHost64.exe"} :
+        std::vector<const wchar_t*>{L"LumeShell.exe", L"LumeLauncher.exe", L"LumeMusicHost.exe",
+            L"LumeIconHost.exe", L"LumeMinimizeHost32.exe", L"LumeMinimizeHost64.exe", L"wallpaper-runtime\\mpv.exe"};
+    for (const auto* relative : relatives) {
         const auto path = root / relative;
         const auto image = Canonical(path);
         const auto prefix = root.wstring() + L"\\";
@@ -144,21 +147,29 @@ InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdo
         if (image.size() <= prefix.size() || !Same(image.substr(0, prefix.size()), prefix) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)))
             return InstallShutdownResult::InvalidDirectory;
-        targets.push_back({image, Same(relative, L"LumeShell.exe")});
+        targets.push_back({image, Same(relative, glimm ? L"Glimm.exe" : L"LumeShell.exe")});
     }
     std::vector<Process> processes;
     const auto gracefulDeadline = GetTickCount64() + std::min<DWORD>(timing.gracefulMs, 8000);
     for (;;) {
-        if (!Observe(targets, processes)) return InstallShutdownResult::Failed;
-        if (AllExited(processes)) return InstallShutdownResult::Stopped;
+        if (!Observe(targets, processes, !glimm)) return InstallShutdownResult::Failed;
+        if (AllExited(processes)) {
+            if (glimm) for (const auto& process : processes) {
+                DWORD code = 0;
+                if (process.shell && (!GetExitCodeProcess(process.handle.value, &code) || code != 0))
+                    return InstallShutdownResult::Failed;
+            }
+            return InstallShutdownResult::Stopped;
+        }
         for (const auto& process : processes) RequestExit(process);
         if (GetTickCount64() >= gracefulDeadline) break;
         Sleep(50);
     }
+    if (glimm) return InstallShutdownResult::Failed;
     const auto terminateDeadline = GetTickCount64() + std::min<DWORD>(timing.terminateMs, 2000);
     // Retain verified process handles throughout, never reopen a recycled PID.
     for (;;) {
-        if (!Observe(targets, processes)) return InstallShutdownResult::Failed;
+        if (!Observe(targets, processes, !glimm)) return InstallShutdownResult::Failed;
         for (auto& process : processes) {
             if (process.Exited() || process.terminated) continue;
             if (!TerminateProcess(process.handle.value, 0) && !process.Exited())
@@ -171,7 +182,7 @@ InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdo
     }
 }
 InstallShutdownResult RunInstallShutdownWorker(const fs::path& executable,
-    const fs::path& directory, DWORD timeoutMs) {
+    const fs::path& directory, DWORD timeoutMs, InstallProduct product) {
     const auto started = GetTickCount64();
     const auto limit = std::min<DWORD>(timeoutMs, 12000);
     if (!executable.is_absolute()) return InstallShutdownResult::Failed;
@@ -181,7 +192,7 @@ InstallShutdownResult RunInstallShutdownWorker(const fs::path& executable,
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
         return InstallShutdownResult::Failed;
-    auto command = QuoteArgument(executable.wstring()) + L" --worker " + QuoteArgument(directory.wstring());
+    auto command = QuoteArgument(executable.wstring()) + (product == InstallProduct::Glimm ? L" --glimm-worker " : L" --worker ") + QuoteArgument(directory.wstring());
     SIZE_T attributeBytes = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
     if (!attributeBytes) return InstallShutdownResult::Failed;

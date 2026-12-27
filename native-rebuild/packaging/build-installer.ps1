@@ -38,7 +38,7 @@ $out = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $basename = "Glimm-Setup-x64-$($commit.Substring(0,12))"
 $setup = Join-Path $out "$basename.exe"
 if (Test-Path -LiteralPath $setup) { throw 'Use a clean output directory.' }
-& $compiler "/DSourceDir=$stage" "/DOutputDir=$out" "/DOutputBaseFilename=$basename" "/DAppVersion=$version" "/DBuildCommit=$($commit.Substring(0,12))" (Join-Path $PSScriptRoot 'GlimmSetup.iss')
+& $compiler "/DShutdownHelperFile=$(Join-Path $build 'LumeSetupShutdown.exe')" "/DSourceDir=$stage" "/DOutputDir=$out" "/DOutputBaseFilename=$basename" "/DAppVersion=$version" "/DBuildCommit=$($commit.Substring(0,12))" (Join-Path $PSScriptRoot 'GlimmSetup.iss')
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Installer compilation failed.' }
 $checksum = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 "$checksum *$([IO.Path]::GetFileName($setup))" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
