@@ -24,7 +24,7 @@ $profile = Join-Path $root 'Profile'
 New-Item -ItemType Directory -Path $profile -Force | Out-Null
 New-Item -Path $productKey -Force | Out-Null
 New-ItemProperty -Path $productKey -Name DataDirectory -Value $profile -PropertyType String | Out-Null
-$sentinel = Join-Path $profile 'ui-preferences.json'
+$sentinel = Join-Path $profile 'user-owned.json'
 Set-Content -LiteralPath $sentinel -Value '{"fixture":"preserve me"}' -Encoding UTF8
 $originalHash = (Get-FileHash -LiteralPath $sentinel).Hash
 $setups = @(Get-ChildItem $SetupDirectory -Filter '*.exe')
@@ -50,6 +50,40 @@ function Assert-Payload {
     }
 }
 $hookProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
+$trayProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class TrayProbe {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+}
+"@
+function Start-TrayFixture {
+    $p = Start-Process -FilePath (Join-Path $program 'Glimm.exe') -ArgumentList '--tray-only' -WorkingDirectory $program -PassThru
+    $trayProcesses.Add($p)
+    for ($i = 0; $i -lt 200; $i++) {
+        if ($p.HasExited) { throw "Glimm tray exited before setup: $($p.ExitCode)" }
+        $window = [TrayProbe]::FindWindow('GlazeNookApplicationTray', $null)
+        [uint32]$owner = 0
+        if ($window -ne [IntPtr]::Zero) {
+            $null = [TrayProbe]::GetWindowThreadProcessId($window, [ref]$owner)
+            if ($owner -eq $p.Id) { return $p }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'Real previous Glimm tray did not become ready.'
+}
+function Assert-TrayExited($p, [string]$LogName) {
+    if (!$p.WaitForExit(5000) -or $p.ExitCode -ne 0) {
+        throw 'Setup did not gracefully exit the previously running Glimm.'
+    }
+    if (!(Select-String -LiteralPath (Join-Path $root $LogName) -SimpleMatch 'Glimm graceful shutdown result: 0')) {
+        throw 'The setup did not successfully run its owned shutdown helper.'
+    }
+}
 try {
     New-Item -Path $oldNotifyKey -Force | Out-Null
     New-ItemProperty -Path $oldNotifyKey -Name PeriodicNotificationCount -Value 2 -PropertyType DWord | Out-Null
@@ -127,11 +161,21 @@ try {
         $oldHookHash[$arch] = (Get-FileHash -LiteralPath $path).Hash
     }
 
+    $foreignMutex = [Threading.Mutex]::new($false, 'Local\GlazeNook.Shell.v1')
+    try { Invoke-Setup -ExpectedExit 7 -LogName 'foreign-mutex.log' } finally { $foreignMutex.Dispose() }
+    foreach ($arch in 32,64) {
+        $path = Join-Path $program "LumeMinimizeHook${arch}.dll"
+        if ((Get-FileHash -LiteralPath $path).Hash -ne $oldHookHash[$arch]) {
+            throw 'Another running Glimm singleton did not block preflight.'
+        }
+    }
     # A non-delete-sharing handle on the second DLL must block before
     # [Files] or registry writes, and restore the first successfully moved DLL.
+    $oldTray = Start-TrayFixture
     $lockedHook = Join-Path $program 'LumeMinimizeHook64.dll'
     $hardLock = [IO.File]::Open($lockedHook, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try { Invoke-Setup -ExpectedExit 7 -LogName 'hard-lock.log' } finally { $hardLock.Dispose() }
+    Assert-TrayExited $oldTray 'hard-lock.log'
     if (!(Select-String -LiteralPath (Join-Path $root 'hard-lock.log') -SimpleMatch 'Moved previous Glimm animation DLL:')) {
         throw 'Hard-lock fixture did not exercise the partial preflight rollback.'
     }
@@ -148,7 +192,10 @@ try {
     # Existing mapped images remain usable at the renamed paths, and a fresh
     # process can load the newly installed image at the canonical path.
     $oldLoaders = @(Start-HookFixture 32 'old'; Start-HookFixture 64 'old')
-    Invoke-Setup
+    $oldTray = Start-TrayFixture
+    Invoke-Setup -LogName 'running-upgrade.log'
+    Assert-TrayExited $oldTray 'running-upgrade.log'
+    Write-Output 'PASS: setup gracefully exited a previously running real Glimm tray before copying files.'
     Assert-Payload
     foreach ($arch in 32,64) {
         $prior = Get-ChildItem -LiteralPath $program -Filter "LumeMinimizeHook${arch}.dll.glimm-upgrade-*.old"
@@ -201,7 +248,7 @@ try {
     }
     Write-Output 'PASS: actual setup, complete payload, upgrade, recovery guard, native startup cleanup and data preservation.'
 } finally {
-    foreach ($fixture in $hookProcesses) {
+    foreach ($fixture in @($trayProcesses) + @($hookProcesses)) {
         if (!$fixture.HasExited) {
             $fixture.Kill() # Only disposable processes started by this fixture.
             $fixture.WaitForExit()

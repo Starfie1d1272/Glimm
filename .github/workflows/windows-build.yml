@@ -86,7 +86,7 @@ jobs:
           chcp 65001 >nul
           call "%GLIMM_VCVARS%" 10.0.26100.0 || exit /b 1
           "%GLIMM_CMAKE%" --preset windows-release "-DCMAKE_MAKE_PROGRAM:FILEPATH=%GLIMM_NINJA%" || exit /b 1
-          "%GLIMM_CMAKE%" --build --preset windows-release --target LumeShell LumeLauncher || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target LumeShell LumeLauncher lume-installer-shutdown-test || exit /b 1
           '@ | Set-Content $build -Encoding ascii
           if ($env:RUN_PREVIEW_FIXTURES -eq 'true') {
             @'
@@ -121,7 +121,7 @@ jobs:
         shell: pwsh
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
-          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(diagnostic-report|taskbar-(controller|port|visibility|runtime)|dock-model|desktop-icons-runtime|calendar-display-restore|calendar-controller|calendar-preferences-codec|material-studio-shader)-test$'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(installer-shutdown|diagnostic-report|taskbar-(controller|port|visibility|runtime)|dock-model|desktop-icons-runtime|calendar-display-restore|calendar-controller|calendar-preferences-codec|material-studio-shader)-test$'
           exit $LASTEXITCODE
       - name: Render light and dark calendar foregrounds
         shell: pwsh
