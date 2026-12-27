@@ -147,6 +147,33 @@ void Pump(DWORD ms) {
         Sleep(2);
     } while (GetTickCount64() < end);
 }
+void StatusLifecycleProbe() {
+    using namespace lume;
+    Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"status lifecycle COM");
+    Files files;
+    dock::Preferences prefs;
+    prefs.transparent=true; prefs.statusBar=true; prefs.statusBarReserve=false; prefs.showRunning=false;
+    prefs.lumeVisible=false; prefs.launchpadEnabled=false; prefs.showStartMenu=false;
+    Check(dock::Encode(prefs,files.values["status-lifecycle.json"]),"encode standalone status preferences");
+    {
+        // Private CI desktop, floating status only. No real user's taskbar reservation.
+        DockSession session(GetModuleHandleW(nullptr),{"status-lifecycle.json",false},{},{},{},[]{return false;},&files);
+        Check(session.Restore()&&!session.Running(),"restore top bar alone");
+        Pump(120);
+        Check(Find(L"GlimmStatusBar")&&IsWindowVisible(Find(L"GlimmStatusBar")),"standalone bar is visible");
+        Check(session.HandlePage(PageCommand::DockEnable)&&session.Running(),"enable Dock independently");
+        Pump(120);
+        auto command=session.HandlePage(PageCommand::DockStatusAutoDedupOff);
+        Check(command&&!session.Snapshot().statusAutoDedup&&session.Running(),"explicit duplicate controls retained");
+        command=session.HandlePage(PageCommand::DockDisable);
+        Check(command&&!session.Running()&&session.Snapshot().ShowStatusBar()&&IsWindowVisible(Find(L"GlimmStatusBar")),"disable Dock without hiding explicit status bar");
+        command=session.HandlePage(PageCommand::DockStatusBarOff);
+        Check(command&&!Find(L"GlimmStatusBar")&&!session.Running(),"both disabled release status bar");
+        command=session.HandlePage(PageCommand::DockEnable);
+        Check(command&&session.Running()&&!Find(L"GlimmStatusBar"),"Dock alone remains usable");
+    }
+    CoUninitialize();
+}
 void ToggleLatencyProbe(bool animation = false) {
     using namespace lume;
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize toggle fixture COM");
@@ -1199,6 +1226,7 @@ void DragGhostProbe(bool acrylic = false) {
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 1 && wcscmp(argv[1], L"--status-lifecycle-scenario") == 0) {StatusLifecycleProbe();return 0;}
     if (argc > 1 && wcscmp(argv[1], L"--toggle-latency-scenario") == 0) {
         ToggleLatencyProbe();
         std::puts("PASS isolated real Dock repeated toggle latency and first-frame icons");
@@ -1234,7 +1262,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool toggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-latency") == 0;
     const bool animationToggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
-    auto command = std::wstring(L"\"") + executable + (animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
+    const bool statusOnly=argc>1&&wcscmp(argv[1],L"--status-lifecycle")==0;
+    auto command = std::wstring(L"\"") + executable + (statusOnly?L"\" --status-lifecycle-scenario":animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :
         diagnosticOnly ? L"\" --drag-diagnostics-scenario" : L"\" --scenario");

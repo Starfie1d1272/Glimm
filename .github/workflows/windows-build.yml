@@ -94,7 +94,7 @@ jobs:
           '@ | Add-Content $build -Encoding ascii
           }
           @'
-          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-diagnostic-report-test lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-dock-model-test lume-desktop-icons-runtime-test lume-native-calendar-window-test lume-material-studio-shader-test lume-calendar-controller-test lume-calendar-preferences-codec-test lume-music-desktop-controls-test lume-weather-view-test lume-dock-interaction-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-diagnostic-report-test lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-dock-model-test lume-desktop-icons-runtime-test lume-native-calendar-window-test lume-material-studio-shader-test lume-calendar-controller-test lume-calendar-preferences-codec-test lume-music-desktop-controls-test lume-weather-view-test lume-dock-interaction-test lume-dock-context-menu-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           & $build
           exit $LASTEXITCODE
@@ -134,6 +134,8 @@ jobs:
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-dock-interaction-test$'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/lume-dock-context-menu-test.exe --status-lifecycle
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $out = $env:LUME_CALENDAR_PROBE_OUTPUT = Join-Path $env:RUNNER_TEMP 'calendar-ink'
           & ../build-artifacts/native-rebuild/release/lume-weather-view-test.exe --glass-ink $out

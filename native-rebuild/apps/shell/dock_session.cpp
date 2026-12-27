@@ -347,6 +347,7 @@ struct DockSession::Impl {
     }
     void StopDocks() {
         EndSummon();
+        if (controlCenter.IsOpen() && !StatusOwner(GetWindow(controlCenter.Handle(),GW_OWNER))) controlCenter.Close();
         for (auto& window : docks) window->Stop();
         projected.clear();
         activeSlot = 0;
@@ -705,7 +706,7 @@ struct DockSession::Impl {
         value.lumePosition = 0;
     }
     bool Running() const { return ready && ActiveDock().Visible(); }
-    bool CanReplaceTaskbar() const { return prefs.replaceTaskbar && layoutReady && Running(); }
+    bool CanReplaceTaskbar() const { return prefs.enabled && prefs.replaceTaskbar && layoutReady && Running(); }
     std::wstring State(bool applied = false, bool saved = false) const {
         std::size_t missingIcons=0;
         for(const auto& item:items)
@@ -936,7 +937,7 @@ struct DockSession::Impl {
             }
         }
         RefreshStatusBars();
-        if (!prefs.enabled) return !statusBars.empty() && std::all_of(statusBars.begin(),statusBars.end(),[](const auto& bar){return bar->Handle()!=nullptr;});
+        if (!prefs.enabled) return options.verification || (!statusBars.empty() && std::all_of(statusBars.begin(),statusBars.end(),[](const auto& bar){return bar->Handle()!=nullptr;}));
         auto desired = Targets();
         if (desired.empty()) {
             diag::Log("dock", "restore: no display available");
