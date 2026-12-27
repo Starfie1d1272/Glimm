@@ -70,6 +70,8 @@ struct Preferences {
     bool controlCenter = true; // Lume control center at the right edge
     bool showNotificationArea = true;
     bool replaceTaskbar = false;
+    bool mirrorTaskbarPins = true; // Read-only Windows shortcut projection during taskbar takeover.
+    std::vector<std::string> hiddenTaskbarPins; // Explicitly dismissed mirror entries, never native changes.
     bool reserveWorkArea = false;
     std::optional<bool> statusBar;
     bool ShowStatusBar() const { return statusBar.value_or(enabled && replaceTaskbar); }
@@ -176,6 +178,7 @@ struct Item {
     std::vector<std::uint64_t> animationWindows;
     std::vector<std::string> collectionPrograms;  // resolved targets, including apps that have not started yet
     std::string appId, iconPath, fallbackIconPath;
+    bool taskbarMirror = false; // Not a persisted Dock pin; shell file is read-only.
 };
 // Items the user can drag to a new place, and drag off the Dock to remove.
 bool Movable(const Item&);
@@ -195,14 +198,17 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
                             bool lumeVisible = true, int lumePosition = 0,
                             std::string_view lumePath = {}, bool systemTray = false, bool showRunning = true,
                             bool runningPreview = false);
+using NativePins = std::vector<std::pair<std::string, ProgramIdentity>>;
 std::vector<Item> DockItemsFor(const Preferences&, const std::vector<ProgramIdentity>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             std::string_view lumePath = {}, bool managerOpen = false,
-                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets = {});
+                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets = {},
+                            const NativePins& nativePins = {});
 
 enum class Change { Invalid, Unchanged, Changed, Limit };
 Change Pin(Preferences&, std::string_view path, const TextKey& pathKey);
 Change Unpin(Preferences&, std::string_view path, const TextKey& pathKey);
+Change HideTaskbarPin(Preferences&, std::string_view path, const TextKey& pathKey);
 bool IsPinned(const Preferences&, std::string_view path, const TextKey& pathKey);
 Change Add(Preferences&, const std::vector<std::string>& paths, const TextKey& pathKey);
 Change RemoveAdded(Preferences&, std::string_view path, const TextKey& pathKey);

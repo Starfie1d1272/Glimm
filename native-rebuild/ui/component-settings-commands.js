@@ -38,6 +38,7 @@ const toggles={
   'dock-show-start-menu':['dock','showStartMenu','showStartMenu'],
   'dock-system-tray':['dock','systemTray','systemTray'],
   'dock-show-notification-area':['dock','showNotificationArea','showNotificationArea'],
+  'dock-mirror-taskbar-pins':['dock','mirrorTaskbarPins','mirrorTaskbarPins'],
   'dock-replace-taskbar':['dock','replaceTaskbar','replaceTaskbar'],
   'dock-reserve-work-area':['dock','reserveWorkArea','reserveWorkArea'],
   'dock-status-bar':['dock','statusBar','statusBar'],

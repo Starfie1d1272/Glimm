@@ -292,6 +292,26 @@ std::vector<std::string> DesktopPaths() {
     return paths;
 }
 
+std::vector<std::string> TaskbarPinnedPaths() {
+    const auto folder = KnownFolder(FOLDERID_RoamingAppData);
+    if (folder.empty()) return {};
+    const auto pinned = std::filesystem::path(folder) / L"Microsoft" / L"Internet Explorer" /
+                        L"Quick Launch" / L"User Pinned" / L"TaskBar";
+    std::error_code error;
+    std::vector<std::string> result;
+    for (std::filesystem::directory_iterator it(pinned, std::filesystem::directory_options::skip_permission_denied, error), end;
+         !error && it != end; it.increment(error)) {
+        const auto path = it->path().wstring();
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (!EndsWithLnk(path) || attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) continue;
+        if (const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(path)))
+            result.push_back(*normalized);
+    }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return PathKey(a) < PathKey(b); });
+    return result;
+}
+
 namespace {
 std::wstring ItemString(IShellItem& item, REFPROPERTYKEY property) {
     ComPtr<IShellItem2> details;

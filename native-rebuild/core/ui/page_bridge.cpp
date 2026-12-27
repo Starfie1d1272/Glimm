@@ -473,6 +473,8 @@ PageCommand ParsePageCommand(std::wstring_view message) noexcept {
         {L"v1|dock|systemTray|false", PageCommand::DockSystemTrayOff},
         {L"v1|dock|showNotificationArea|true", PageCommand::DockNotificationAreaOn},
         {L"v1|dock|showNotificationArea|false", PageCommand::DockNotificationAreaOff},
+        {L"v1|dock|mirrorTaskbarPins|true", PageCommand::DockMirrorTaskbarPinsOn},
+        {L"v1|dock|mirrorTaskbarPins|false", PageCommand::DockMirrorTaskbarPinsOff},
         {L"v1|dock|replaceTaskbar|true", PageCommand::DockReplaceTaskbarOn},
         {L"v1|dock|replaceTaskbar|false", PageCommand::DockReplaceTaskbarOff},
         {L"v1|dock|reserveWorkArea|true", PageCommand::DockReserveWorkAreaOn},

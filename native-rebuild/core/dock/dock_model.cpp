@@ -185,7 +185,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
            ValidBottomOffset(value.bottomOffset) && ValidIconSpacing(value.iconSpacing) &&
            ValidLumePosition(value.lumePosition, value.pinned.size()) &&
            ValidPaths(value.pinned, MaxPinned, pathKey) && ValidPaths(value.added, MaxAdded, pathKey) &&
-           ValidPaths(value.removed, MaxOrder, pathKey) &&
+           ValidPaths(value.removed, MaxOrder, pathKey) && ValidPaths(value.hiddenTaskbarPins, MaxOrder, pathKey) &&
            ValidOrder(value.order, value.collections, pathKey) && ValidCollections(value.collections, pathKey);
 }
 
@@ -220,6 +220,8 @@ bool Encode(const Preferences& value, std::string& output) {
         if (!value.screenIdentity.empty()) text["screenIdentity"] = value.screenIdentity;
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
         if (value.replaceTaskbar) text["replaceTaskbar"] = true;
+        if (!value.mirrorTaskbarPins) text["mirrorTaskbarPins"] = false;
+        if (!value.hiddenTaskbarPins.empty()) text["hiddenTaskbarPins"] = value.hiddenTaskbarPins;
         if (value.reserveWorkArea) text["reserveWorkArea"] = true;
         if (value.statusBar) text["statusBar"] = *value.statusBar;
         if (!value.statusBarReserve) text["statusBarReserve"] = false;
@@ -252,6 +254,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("summonMode") ? 1 : 0;
         optional += json.contains("showNotificationArea") ? 1 : 0;
         optional += json.contains("replaceTaskbar") ? 1 : 0;
+        optional += json.contains("mirrorTaskbarPins") ? 1 : 0;
+        optional += json.contains("hiddenTaskbarPins") ? 1 : 0;
         optional += json.contains("reserveWorkArea") ? 1 : 0;
         for (const auto* key : {"statusBar", "statusBarReserve", "statusBarAllDisplays", "statusAutoDedup"})
             optional += json.contains(key) ? 1 : 0;
@@ -274,6 +278,11 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
             if (!json.at("showNotificationArea").is_boolean()) return false;
             value.showNotificationArea = json.at("showNotificationArea").get<bool>();
         }
+        if (json.contains("mirrorTaskbarPins")) {
+            if (!json.at("mirrorTaskbarPins").is_boolean()) return false;
+            value.mirrorTaskbarPins = json.at("mirrorTaskbarPins").get<bool>();
+        }
+        if (json.contains("hiddenTaskbarPins") && !ReadPaths(json.at("hiddenTaskbarPins"), value.hiddenTaskbarPins)) return false;
         if (json.contains("replaceTaskbar")) {
             if (!json.at("replaceTaskbar").is_boolean()) return false;
             value.replaceTaskbar = json.at("replaceTaskbar").get<bool>();
@@ -603,7 +612,7 @@ void AppendWindows(std::vector<Item>& items, const std::vector<ProgramWindow>& w
 std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<ProgramIdentity>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             std::string_view lumePath, bool managerOpen,
-                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets) {
+                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets, const NativePins& nativePins) {
     auto openApps = running;
     // Window enumeration excludes our own process so resident widgets never
     // become running apps. Add only the open manager, even if its pin is hidden.
@@ -611,8 +620,37 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<Progr
         std::none_of(openApps.begin(), openApps.end(), [&](const auto& app) {
             return app.appId.empty() && pathKey(app.executable) == pathKey(lumePath);
         })) openApps.push_back({std::string(lumePath), "Glimm"});
-    auto items = DockItems(prefs.pinned, targets, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
+    auto pins = prefs.pinned;
+    auto identities = targets;
+    identities.resize(pins.size());
+    if (prefs.replaceTaskbar && prefs.mirrorTaskbarPins && pathKey) {
+        std::set<std::string> seenKeys, seenPaths, hidden;
+        for (const auto& path : prefs.hiddenTaskbarPins) hidden.insert(pathKey(path));
+        for (std::size_t i = 0; i < pins.size(); ++i) {
+            seenPaths.insert(pathKey(pins[i]));
+            const auto& identity = identities[i];
+            seenKeys.insert(ProgramKey(identity.path.empty() ? pins[i] : identity.path, identity.appId, pathKey));
+        }
+        if (prefs.lumeVisible && !lumePath.empty()) seenKeys.insert(ProgramKey(lumePath, {}, pathKey));
+        for (const auto& pair : nativePins) {
+            if (pins.size() >= MaxPinned) break;
+            const auto path = pathKey(pair.first);
+            const auto key = ProgramKey(pair.second.path.empty() ? pair.first : pair.second.path, pair.second.appId, pathKey);
+            if (path.empty() || key.empty() || hidden.count(path) || seenPaths.count(path) || seenKeys.count(key)) continue;
+            pins.push_back(pair.first);
+            identities.push_back(pair.second);
+            seenPaths.insert(path);
+            seenKeys.insert(key);
+        }
+    }
+    auto items = DockItems(pins, identities, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
                            SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview);
+    for (auto& item : items) {
+        if (item.kind == Kind::Pinned && item.orderIndex >= prefs.pinned.size()) {
+            item.taskbarMirror = true;
+            item.orderIndex = static_cast<std::size_t>(-1);
+        }
+    }
     if (prefs.animation) {
         for (auto& item : items) {
             if (item.kind != Kind::Pinned && item.kind != Kind::Running && item.kind != Kind::Lume) continue;
@@ -674,6 +712,15 @@ void KeepControlCenterLast(std::vector<Item>& items) {
     items.erase(found);
     if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}, false});
     items.push_back(center);
+}
+
+Change HideTaskbarPin(Preferences& value, std::string_view path, const TextKey& pathKey) {
+    const auto normalized = organizer::NormalizeLocalPath(path);
+    if (!normalized || !pathKey || pathKey(*normalized).empty()) return Change::Invalid;
+    if (FindPath(value.hiddenTaskbarPins, *normalized, pathKey) != value.hiddenTaskbarPins.end()) return Change::Unchanged;
+    if (value.hiddenTaskbarPins.size() >= MaxOrder) return Change::Limit;
+    value.hiddenTaskbarPins.push_back(*normalized);
+    return Change::Changed;
 }
 
 Change Unpin(Preferences& value, std::string_view path, const TextKey& pathKey) {
@@ -926,7 +973,7 @@ Change MoveFromDockCollection(Preferences& value, std::string_view id, std::stri
     return Change::Changed;
 }
 bool Movable(const Item& item) {
-    return item.kind == Kind::StartMenu || item.kind == Kind::Lume || item.kind == Kind::Pinned || item.kind == Kind::Running;
+    return !item.taskbarMirror && (item.kind == Kind::StartMenu || item.kind == Kind::Lume || item.kind == Kind::Pinned || item.kind == Kind::Running);
 }
 bool Removable(const Item& item) { return Movable(item); }
 std::string MotionKey(const Item& item) {

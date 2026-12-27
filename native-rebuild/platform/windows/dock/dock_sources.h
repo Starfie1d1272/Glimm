@@ -17,6 +17,9 @@ std::wstring InputLanguageLabel(HKL);
 // Files and folders on the user and public desktops, excluding hidden and
 // system entries such as desktop.ini. Paths are normalized UTF-8.
 std::vector<std::string> DesktopPaths();
+// Read-only legacy taskbar link inventory. No supported public API enumerates
+// every modern pin or its order; these links are presented by name.
+std::vector<std::string> TaskbarPinnedPaths();
 // The program a shortcut starts, or the path itself for anything else.
 dock::ProgramIdentity ShortcutIdentity(const std::string& path);
 std::string ShortcutTarget(const std::string& path);

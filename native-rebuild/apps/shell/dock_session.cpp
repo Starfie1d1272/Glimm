@@ -151,7 +151,7 @@ bool SameItems(const std::vector<dock::Item>& a, const std::vector<dock::Item>& 
         return x.kind == y.kind && x.path == y.path && x.name == y.name && x.running == y.running &&
                x.target == y.target && x.runningProgram == y.runningProgram &&
                x.appId == y.appId && x.iconPath == y.iconPath && x.fallbackIconPath == y.fallbackIconPath &&
-               x.orderIndex == y.orderIndex && x.previewPaths == y.previewPaths && x.window == y.window &&
+               x.taskbarMirror == y.taskbarMirror && x.orderIndex == y.orderIndex && x.previewPaths == y.previewPaths && x.window == y.window &&
                x.animationWindows == y.animationWindows && x.collectionPrograms == y.collectionPrograms;
     });
 }
@@ -205,6 +205,8 @@ struct DockSession::Impl {
     dock::TextKey pathKey = dock_sources::PathKey, searchKey = dock_sources::SearchKey;
     dock::Preferences prefs;
     std::vector<dock::ProgramIdentity> targets;
+    dock::NativePins nativePins;
+    ULONGLONG nativePinsReadAt = 0;
     std::set<std::string> defaultAppPaths, pendingRunningPaths;
     dock_sources::InstalledApps defaultApps;
     std::future<dock_sources::InstalledApps> resolvingDefaultApps;
@@ -312,7 +314,7 @@ struct DockSession::Impl {
             [this,slot](const dock::Item& item, const dock::Item& bin) {
                 // Running entries represent windows; only explicit pins are
                 // real references the user can drag to the Recycle Bin.
-                return item.kind == dock::Kind::Pinned && QueueRecycle(slot, {item.path}, bin.path);
+                return item.kind == dock::Kind::Pinned && !item.taskbarMirror && QueueRecycle(slot, {item.path}, bin.path);
             },
             [this] { if (helper) PostMessageW(helper, DockLayoutLost, 0, 0); }};
     }
@@ -730,6 +732,7 @@ struct DockSession::Impl {
             {"reflectionRatio", prefs.reflectionRatio}, {"reflectionTransparency", prefs.reflectionTransparency},
             {"systemTray", dock::SystemTrayAvailable && prefs.controlCenter},
             {"showNotificationArea", prefs.showNotificationArea},
+            {"mirrorTaskbarPins", prefs.mirrorTaskbarPins},
             {"statusBar",prefs.ShowStatusBar()},{"statusBarReserve",prefs.statusBarReserve},{"statusBarAllDisplays",prefs.statusBarAllDisplays},{"statusAutoDedup",prefs.statusAutoDedup},
             {"replaceTaskbar",prefs.replaceTaskbar}, {"reserveWorkArea",prefs.reserveWorkArea}, {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
@@ -907,6 +910,16 @@ struct DockSession::Impl {
         }
         return resolved;
     }
+    void RefreshNativePins(ULONGLONG now, bool force) {
+        if (!prefs.replaceTaskbar || !prefs.mirrorTaskbarPins || options.verification) {
+            nativePins.clear(); nativePinsReadAt = 0; return;
+        }
+        if (!force && nativePinsReadAt && now - nativePinsReadAt < 5000) return;
+        nativePinsReadAt = now;
+        nativePins.clear();
+        for (const auto& path : dock_sources::TaskbarPinnedPaths())
+            nativePins.emplace_back(path, dock_sources::ShortcutIdentity(path));
+    }
     std::size_t ResolveDockItem(std::size_t index) const {
         const auto displayed = ActiveDock().ItemAt(index);
         if (!displayed) return DockWindow::None;
@@ -960,7 +973,8 @@ struct DockSession::Impl {
             running.push_back({lumePath, "Glimm", false, reinterpret_cast<std::uint64_t>(options.managerWindow())});
         auto effectivePrefs = prefs;
         effectivePrefs.animation = AnimationEnabled();
-        auto next = dock::DockItemsFor(effectivePrefs, ResolveRunningTargets(running), running, pathKey, lumePath, managerOpen, collectionTargets);
+        RefreshNativePins(now, force);
+        auto next = dock::DockItemsFor(effectivePrefs, ResolveRunningTargets(running), running, pathKey, lumePath, managerOpen, collectionTargets, nativePins);
         for (auto& item : next)
             if (item.kind == dock::Kind::Lume) item.running = managerOpen;
         // Explorer can hide one of the two layered Dock windows while
@@ -1738,6 +1752,16 @@ struct DockSession::Impl {
         case dock::Kind::Separator: return;
         }
     }
+    // A user who unpins an explicit Dock shortcut must not immediately see
+    // the same application return as a Windows mirror.
+    void DismissMatchingMirrors(dock::Preferences& next, const dock::Item& item) {
+        const auto key = dock::ProgramKey(item.target.empty() ? item.path : item.target, item.appId, pathKey);
+        for (const auto& pin : nativePins) {
+            const auto otherKey = dock::ProgramKey(pin.second.path, pin.second.appId, pathKey);
+            if (pathKey(pin.first) == pathKey(item.path) || (!key.empty() && otherKey == key))
+                dock::HideTaskbarPin(next, pin.first, pathKey);
+        }
+    }
     // A Dock icon dropped on the Recycle Bin leaves the Dock, like Unpin.
     void Discard(const dock::Item& item) {
         if (stopped || !ready) return;
@@ -1745,7 +1769,7 @@ struct DockSession::Impl {
         if (item.kind == dock::Kind::StartMenu) { next.showStartMenu = false; Update(next); }
         else if (item.kind == dock::Kind::Lume) { next.lumeVisible = false; Update(next); }
         else if (item.kind == dock::Kind::Pinned && !item.path.empty() &&
-                 dock::Unpin(next, item.path, pathKey) == dock::Change::Changed) Update(next);
+                 dock::Unpin(next, item.path, pathKey) == dock::Change::Changed) { DismissMatchingMirrors(next, item); Update(next); }
         else if (item.kind == dock::Kind::Running && !item.path.empty() && !IsLumePath(item.path))
             dock_sources::CloseProgram(item.path, item.appId);
     }
@@ -1773,8 +1797,10 @@ struct DockSession::Impl {
         if (!owner) return false;
         std::vector<std::string> candidates;
         std::set<std::string> seen;
+        const auto shellPins = options.verification ? std::vector<std::string>{} : dock_sources::TaskbarPinnedPaths();
         for (const auto& path : paths) {
-            if (!IsLumePath(path) && dock_sources::CanRecycle(path) && seen.insert(pathKey(path)).second)
+            const bool native = std::any_of(shellPins.begin(), shellPins.end(), [&](const auto& pin){return pathKey(pin) == pathKey(path);});
+            if (!native && !IsLumePath(path) && dock_sources::CanRecycle(path) && seen.insert(pathKey(path)).second)
                 candidates.push_back(path);
         }
         if (candidates.empty()) return false;
@@ -1835,6 +1861,10 @@ struct DockSession::Impl {
     }
     using MenuAction = DockShellMenuAction;
     std::wstring ContextPath(const dock::Item& item) const {
+        // A mirror is a view of a Windows-managed file: no Explorer delete/rename verbs.
+        if (item.taskbarMirror) return {};
+        const auto shellPins = options.verification ? std::vector<std::string>{} : dock_sources::TaskbarPinnedPaths();
+        if (std::any_of(shellPins.begin(), shellPins.end(), [&](const auto& pin){return pathKey(pin) == pathKey(item.path);})) return {};
         using K = dock::Kind;
         if (item.kind != K::Pinned && item.kind != K::Running && item.kind != K::Window) return {};
         // A running hosted app has no relevant Explorer verbs on the host EXE.
@@ -2028,8 +2058,14 @@ struct DockSession::Impl {
             if (item && item->kind == dock::Kind::Lume) {
                 next.lumeVisible = false;
                 Update(next);
+            } else if (item && item->taskbarMirror) {
+                if (dock::HideTaskbarPin(next, item->path, pathKey) == dock::Change::Changed) {
+                    DismissMatchingMirrors(next, *item);
+                    Update(next);
+                }
             } else if (item && !item->path.empty() &&
                        dock::Unpin(next, item->path, pathKey) == dock::Change::Changed) {
+                DismissMatchingMirrors(next, *item);
                 Update(next);
             }
             break;
@@ -2208,7 +2244,7 @@ struct DockSession::Impl {
     // A Lume, pinned, or running Dock icon dropped into the primary sequence.
     // DockWindow has already resolved both persisted slots from that preview.
     void Place(std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
-        if (index >= items.size()) return;
+        if (index >= items.size() || items[index].taskbarMirror) return;
         auto next = prefs;
         if (items[index].kind == dock::Kind::Lume) {
             if (lumePosition == DockWindow::None) { Refresh(true); return; }
@@ -2397,6 +2433,8 @@ struct DockSession::Impl {
             case PageCommand::DockSystemTrayOff: next.controlCenter = false; break;
             case PageCommand::DockNotificationAreaOn: next.showNotificationArea = true; break;
             case PageCommand::DockNotificationAreaOff: next.showNotificationArea = false; break;
+            case PageCommand::DockMirrorTaskbarPinsOn: next.mirrorTaskbarPins = true; break;
+            case PageCommand::DockMirrorTaskbarPinsOff: next.mirrorTaskbarPins = false; break;
             case PageCommand::DockReplaceTaskbarOn: next.replaceTaskbar = true; break;
             case PageCommand::DockReplaceTaskbarOff: next.replaceTaskbar = false; break;
             case PageCommand::DockReserveWorkAreaOn: next.reserveWorkArea = true; break;
