@@ -108,7 +108,7 @@ try {
         $ready = Join-Path $root "ready-$Phase-$Arch"
         $release = Join-Path $root 'release-hooks'
         $system = if ($Arch -eq 32) { 'SysWOW64' } else { 'System32' }
-        $shell = Join-Path $env:SystemRoot "$system\WindowsPowerShell1.0\powershell.exe"
+        $shell = Join-Path $env:SystemRoot "$system\WindowsPowerShell\v1.0\powershell.exe"
         $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Hook "{1}" -Ready "{2}" -Release "{3}"' -f $loader,$path,$ready,$release
         $p = Start-Process -FilePath $shell -ArgumentList $args -PassThru
         $hookProcesses.Add($p)
