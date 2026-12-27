@@ -1,7 +1,8 @@
 #include "platform/windows/dock/status_bar.h"
 #include "platform/windows/dock/dock_appbar.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
-#include "platform/windows/diagnostics/runtime_log.h"
+#include "platform/windows/widget_ui/layered_surface.h"
+#include <cmath>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 #include <algorithm>
@@ -13,11 +14,11 @@ namespace lume::platform::windows {
 namespace {
 constexpr wchar_t kClass[] = L"GlimmStatusBar";
 constexpr UINT kLayout = WM_APP + 0x791;
-constexpr LONG kHeight = 30;
+constexpr LONG kHeight = 28;
 UINT ExplorerCreated() { static const auto msg = RegisterWindowMessageW(L"TaskbarCreated"); return msg; }
 std::wstring ClockText() {
     wchar_t date[80]{}, time[32]{};
-    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, nullptr, nullptr, date, ARRAYSIZE(date), nullptr);
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"ddd MMM d", date, ARRAYSIZE(date), nullptr);
     GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, time, ARRAYSIZE(time));
     return std::wstring(date) + L"  " + time;
 }
@@ -37,10 +38,13 @@ struct StatusBar::Impl {
     DockAppBar reservation;
     DisplayMonitor display;
     bool reserve = false, layingOut = false, queued = false, dark = true, en = false;
+    bool darkInk = false;
     bool regionReady = false, lastRegionReserve = false;
     LONG regionWidth = 0, regionHeight = 0;
     unsigned dpi = 96;
-    HFONT font = nullptr;
+    WidgetCanvas canvas;
+    WidgetBitmap bitmap;
+    LayeredSurface surface;
     control_center::State state{};
     std::wstring input, clock;
     struct Cell { StatusBarAction action; RECT bounds; };
@@ -50,7 +54,8 @@ struct StatusBar::Impl {
     void Stop() {
         reservation.Reset();
         if (window) { DestroyWindow(window); window = nullptr; }
-        if (font) { DeleteObject(font); font = nullptr; }
+        surface.Release();
+        bitmap = {};
         cells.clear();
         regionReady=false;
     }
@@ -60,7 +65,7 @@ struct StatusBar::Impl {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         restackMessage=window_layer::RestackMessage();
-        window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, kClass,
+        window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED, kClass,
             L"Glimm status bar", WS_POPUP, bounds.left, bounds.top, 1, 1, nullptr, nullptr, instance, this);
         if (!window) return false;
         // Dock's existing policy handles exclusive fullscreen and selected games.
@@ -86,13 +91,7 @@ struct StatusBar::Impl {
         }
         UINT x = 96, y = 96;
         if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y)) || !x) x = 96;
-        if (x != dpi || !font) {
-            dpi = x;
-            if (font) DeleteObject(font);
-            font = CreateFontW(-MulDiv(13, static_cast<int>(dpi), 96), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                              DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        }
+        dpi = x;
         const LONG height = MulDiv(kHeight, static_cast<int>(dpi), 96);
         RECT target = info.rcWork;
         if (reserve) {
@@ -128,7 +127,7 @@ struct StatusBar::Impl {
             if (!IsWindowVisible(window) && !window_layer::Suppressed(window)) ShowWindow(window, SW_SHOWNOACTIVATE);
             reservation.LayoutPresented();
         }
-        if (!EqualRect(&previous,&target)) InvalidateRect(window, nullptr, FALSE);
+        if (!EqualRect(&previous,&target)) Paint();
         return finish(true);
     }
     bool Configure(const DisplayMonitor& monitor, bool shouldReserve) {
@@ -152,57 +151,127 @@ struct StatusBar::Impl {
             state.audioAvailable != snapshot.audioAvailable || state.volume != snapshot.volume ||
             state.muted != snapshot.muted || state.batteryAvailable != snapshot.batteryAvailable ||
             state.battery != snapshot.battery || state.charging != snapshot.charging ||
-            state.wifiAdapter != snapshot.wifiAdapter;
+            state.wifiAdapter != snapshot.wifiAdapter || state.signal != snapshot.signal;
         state = snapshot; input = language; clock = nextClock; dark = nextDark; en = nextEn;
-        if (changed && window) InvalidateRect(window, nullptr, FALSE);
+        if (window && IsWindowVisible(window) && !window_layer::Suppressed(window)) {
+            const auto next = BackgroundInk();
+            if (changed || next != darkInk || cells.empty()) { darkInk = next; Paint(); }
+        }
+    }
+    // Sample only the clear top/bottom margin, never the rendered glyphs.
+    // Sixteen bounded screen reads on the existing one-second status refresh.
+    // This works for desktop/video wallpapers and real overlapping windows.
+    bool BackgroundInk() const {
+        RECT r{};
+        if (!window || !GetWindowRect(window, &r)) return !dark;
+        HDC dc = GetDC(nullptr);
+        if (!dc) return !dark;
+        unsigned sum=0, count=0;
+        for (int i=0; i<8; ++i) {
+            const LONG x = r.right - 2 - (r.right-r.left)*2*i/35;
+            for (const LONG y : {r.top+1, r.bottom-2}) {
+                const COLORREF pixel=GetPixel(dc,x,y);
+                if (pixel==CLR_INVALID) continue;
+                sum += 54*GetRValue(pixel)+183*GetGValue(pixel)+19*GetBValue(pixel);
+                ++count;
+            }
+        }
+        ReleaseDC(nullptr,dc);
+        return count ? sum >= count*256*(darkInk ? 117u : 143u) : !dark;
     }
     void Paint() {
-        PAINTSTRUCT ps{};
-        const HDC dc = BeginPaint(window, &ps);
-        if (!dc) return;
+        if (!window) return;
         RECT client{};
         GetClientRect(window, &client);
+        const float width=static_cast<float>(client.right)*96/dpi;
+        const float height=static_cast<float>(client.bottom)*96/dpi;
+        if (!canvas.Begin(width,height,dpi)) return;
         HIGHCONTRASTW contrast{sizeof(contrast)};
         const bool highContrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0) &&
             (contrast.dwFlags&HCF_HIGHCONTRASTON);
-        const auto background = highContrast ? GetSysColor(COLOR_WINDOW) : dark ? RGB(27, 29, 34) : RGB(239, 241, 245);
-        const auto foreground = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : dark ? RGB(245, 246, 248) : RGB(24, 25, 29);
-        const auto brush = CreateSolidBrush(background);
-        FillRect(dc, &client, brush);
-        DeleteObject(brush);
-        const auto old = font ? SelectObject(dc, font) : nullptr;
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, foreground);
-        cells.clear();
-        const int padding = MulDiv(9, static_cast<int>(dpi), 96);
-        LONG right = client.right - padding;
-        // Leave the center clear for the existing Dynamic Island, even if
-        // the remaining side is narrow. Status items collapse before overlap.
-        const LONG leftLimit = client.right * 3 / 5;
-        auto append = [&](StatusBarAction action, const std::wstring& value) {
-            if (value.empty()) return true;
-            SIZE size{};
-            if (!GetTextExtentPoint32W(dc, value.c_str(), static_cast<int>(value.size()), &size)) return false;
-            const LONG width = size.cx + 2*padding;
-            if (right - width < leftLimit) return false;
-            const RECT bounds{right-width, 0, right, client.bottom};
-            RECT text = bounds;
-            text.left += padding; text.right -= padding;
-            DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &text, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-            cells.push_back({action,bounds});
-            right -= width;
-            return true;
+        const auto rgb=[](COLORREF color) -> std::uint32_t {
+            return (GetRValue(color)<<16)|(GetGValue(color)<<8)|GetBValue(color);
         };
-        append(StatusBarAction::Clock, clock);
-        append(StatusBarAction::Tray, L"▾");
-        append(StatusBarAction::ControlCenter, English() ? L"Controls" : L"控制中心");
-        append(StatusBarAction::Input, input);
-        if (state.audioAvailable) append(StatusBarAction::Volume, state.muted ? (English()?L"Muted":L"静音") : L"♫ "+std::to_wstring(state.volume)+L"%");
-        if (state.batteryAvailable) append(StatusBarAction::Battery, (state.charging ? L"⚡ " : L"")+std::to_wstring(state.battery)+L"%");
-        if (state.wifiAdapter.has_value()) append(StatusBarAction::Network,
-            state.ethernet ? (English()?L"Ethernet":L"以太网") : state.wifiConnected ? L"Wi-Fi" : (English()?L"Network":L"网络"));
-        if (old) SelectObject(dc, old);
-        EndPaint(window, &ps);
+        const std::uint32_t foreground=highContrast ? rgb(GetSysColor(COLOR_WINDOWTEXT)) : darkInk ? 0x16181c : 0xfafafa;
+        const std::uint32_t edge=darkInk ? 0xffffff : 0x000000;
+        cells.clear();
+        float right=width-8;
+        const float limit=width*0.6f;
+        constexpr float fontSize=13;
+        auto append=[&](StatusBarAction action, const std::wstring& value, float iconWidth, auto drawIcon) {
+            const float textWidth=value.empty()?0:canvas.MeasureText(value,fontSize,WidgetTextWeight::Medium)+2;
+            const float cellWidth=std::max(28.f, textWidth+iconWidth+(textWidth&&iconWidth?5.f:0.f)+14.f);
+            if (right-cellWidth<limit) return;
+            const float left=right-cellWidth;
+            // Alpha zero everywhere except interactive cells; the reserved
+            // strip still reserves its work area without intercepting clicks.
+            canvas.Rounded({left,0,cellWidth,height},0,highContrast?rgb(GetSysColor(COLOR_WINDOW)):0,highContrast?1.f:1.f/255.f);
+            const float contentWidth=textWidth+iconWidth+(textWidth&&iconWidth?5.f:0.f);
+            const float x=left+(cellWidth-contentWidth)/2;
+            const float cy=height/2;
+            if (iconWidth) {
+                if (!highContrast) drawIcon(x+iconWidth/2,cy+0.75f,edge,0.72f,2.5f);
+                drawIcon(x+iconWidth/2,cy,foreground,1.f,1.5f);
+            }
+            if (!value.empty()) {
+                const float tx=x+iconWidth+(iconWidth?5.f:0.f);
+                if (!highContrast) {
+                    canvas.Text(value,{tx-.6f,2,textWidth,height-4},fontSize,edge,.55f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                    canvas.Text(value,{tx+.6f,2,textWidth,height-4},fontSize,edge,.55f,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+                }
+                canvas.Text(value,{tx,2,textWidth,height-4},fontSize,foreground,1,WidgetTextWeight::Medium,WidgetTextAlign::Center);
+            }
+            cells.push_back({action,{static_cast<LONG>(left*dpi/96),0,static_cast<LONG>(right*dpi/96),client.bottom}});
+            right=left;
+        };
+        const auto noIcon=[](float,float,std::uint32_t,float,float){};
+        append(StatusBarAction::Clock,clock,0,noIcon);
+        right-=4;
+        append(StatusBarAction::Tray,L"",12,[&](float x,float y,std::uint32_t c,float a,float t) {
+            canvas.Line(x-4,y-2,x,y+2,c,a,t); canvas.Line(x,y+2,x+4,y-2,c,a,t);
+        });
+        append(StatusBarAction::ControlCenter,L"",18,[&](float x,float y,std::uint32_t c,float a,float t) {
+            // Two independent switches, matching the control centre action.
+            for (int i=0;i<2;++i) {
+                float yy=y+(i?4.f:-4.f);
+                canvas.Line(x-6,yy,x+6,yy,c,a,t);
+                const float knob=x+(i?-3.f:3.f);
+                canvas.Ellipse({knob-2.5f,yy-2.5f,5,5},c,a);
+            }
+        });
+        right-=4;
+        append(StatusBarAction::Input,input,0,noIcon);
+        if (state.audioAvailable) append(StatusBarAction::Volume,L"",17,[&](float x,float y,std::uint32_t c,float a,float t) {
+            canvas.Polygon({x-7,y-2,x-4,y-2,x,y-6,x,y+6,x-4,y+2,x-7,y+2},c,a);
+            if (state.muted || state.volume==0) {
+                canvas.Line(x+3,y-2,x+7,y+2,c,a,t);canvas.Line(x+7,y-2,x+3,y+2,c,a,t);
+            } else {
+                canvas.AnnularSector(x-1,y,3,3+t,45,90,c,a);
+                if (state.volume>34) canvas.AnnularSector(x-1,y,6,6+t,45,90,c,a);
+            }
+        });
+        if (state.batteryAvailable) append(StatusBarAction::Battery,std::to_wstring(state.battery)+L"%",24,[&](float x,float y,std::uint32_t c,float a,float t) {
+            canvas.Line(x-10,y-5,x+8,y-5,c,a,t); canvas.Line(x-10,y+5,x+8,y+5,c,a,t);
+            canvas.Line(x-10,y-5,x-10,y+5,c,a,t); canvas.Line(x+8,y-5,x+8,y+5,c,a,t);
+            canvas.Rounded({x+10,y-2,2,4},1,c,a);
+            canvas.Rounded({x-8,y-3,16*std::clamp(state.battery,0,100)/100.f,6},1,c,a);
+            if (state.charging) canvas.Line(x-1,y-6,x+1,y+6,c,a,t);
+        });
+        if (state.wifiAdapter.has_value() || state.ethernet) append(StatusBarAction::Network,L"",18,[&](float x,float y,std::uint32_t c,float a,float t) {
+            if (state.ethernet) {
+                canvas.Line(x-6,y-5,x+6,y-5,c,a,t);canvas.Line(x-6,y-5,x-6,y+4,c,a,t);
+                canvas.Line(x+6,y-5,x+6,y+4,c,a,t);canvas.Line(x-6,y+4,x+6,y+4,c,a,t);
+                canvas.Line(x,y+4,x,y+7,c,a,t);
+            } else {
+                for (int i=0;i<3;++i) {
+                    const float radius=3.f+3*i;
+                    canvas.AnnularSector(x,y+5,radius,radius+t,-45,90,c,
+                        state.wifiConnected && state.signal>=i*30 ? a : a*.35f);
+                }
+                canvas.Ellipse({x-1,y+4,2,2},c,a);
+            }
+        });
+        if (canvas.Finish(bitmap)) surface.Present(window,bitmap);
     }
     void Click(POINT point) {
         const auto found = std::find_if(cells.begin(),cells.end(),[&](const auto& cell){return PtInRect(&cell.bounds,point);});
@@ -232,8 +301,10 @@ struct StatusBar::Impl {
         }
         switch(msg) {
         case WM_ERASEBKGND:return 1;
-        case WM_PAINT:self->Paint();return 0;
+        case WM_PAINT:{ PAINTSTRUCT ps{}; BeginPaint(hwnd,&ps); EndPaint(hwnd,&ps); self->Paint(); return 0; }
         case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
+        case WM_NCHITTEST:{ POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(hwnd,&p);
+            return std::any_of(self->cells.begin(),self->cells.end(),[&](const auto& c){return PtInRect(&c.bounds,p);})?HTCLIENT:HTTRANSPARENT; }
         case WM_LBUTTONUP:self->Click({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});return 0;
         case WM_DISPLAYCHANGE:case WM_DPICHANGED:case WM_SETTINGCHANGE:self->QueueLayout();InvalidateRect(hwnd,nullptr,FALSE);return 0;
         case WM_NCDESTROY:SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);break;
