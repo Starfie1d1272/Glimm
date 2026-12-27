@@ -225,6 +225,18 @@ try {
     $uninstallers = @(Get-ChildItem -LiteralPath $program -Filter 'unins*.exe')
     if ($uninstallers.Count -ne 1) { throw 'Setup did not maintain one uninstall registration.' }
     $uninstall = $uninstallers[0].FullName
+    $oldTray = Start-TrayFixture
+    $blockedUninstall = Start-Process -FilePath $uninstall -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+    if ($blockedUninstall.ExitCode -eq 0 -or $oldTray.HasExited -or !(Test-Path -LiteralPath $exe) -or
+        (Get-ItemProperty -LiteralPath $productKey).InstalledDirectory -ne $program -or
+        (Get-ItemProperty -LiteralPath $runKey -Name GlazeNook).GlazeNook -ne ('"' + $exe + '" --tray-only')) {
+        throw 'Running Glimm was not protected against uninstall.'
+    }
+    # The installer closes this actual tray gracefully. It is still running
+    # after the denied uninstall, and its files/registration remain intact.
+    Invoke-Setup -LogName 'after-uninstall-guard.log'
+    Assert-TrayExited $oldTray 'after-uninstall-guard.log'
+    Write-Output 'PASS: running tray blocks uninstall without changing files or registry.'
     # An unresolved native recovery journal must block uninstall, without
     # starting Explorer or altering the journal. Then remove this fixture
     # record to permit the ordinary uninstall path.
