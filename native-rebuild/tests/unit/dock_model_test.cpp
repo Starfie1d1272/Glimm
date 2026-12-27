@@ -268,17 +268,17 @@ int main() {
             {"C:\\WindowsPins\\Browser.lnk", {"C:\\Apps\\Browser.exe"}},
             {"C:\\WindowsPins\\Other.lnk", {"C:\\Apps\\Other.exe"}}
         };
-        const auto selected = [](const auto& items, std::string_view path) {
-            return std::find_if(items.begin(), items.end(), [&](const auto& item) { return item.path == path; });
+        const auto selected = [](const auto& mirroredItems, std::string_view path) {
+            return std::find_if(mirroredItems.begin(), mirroredItems.end(), [&](const auto& item) { return item.path == path; });
         };
-        auto items = DockItemsFor(prefs, own, {{"C:\\Apps\\Other.exe", "Other"}}, key, {}, false, {}, shell);
-        const auto editor = selected(items, prefs.pinned.front());
-        const auto other = selected(items, shell.back().first);
-        Check(editor != items.end() && editor->orderIndex == 0 && !editor->taskbarMirror &&
-              selected(items, shell.front().first) == items.end(), "explicit Dock pin wins over Windows shortcut identity");
-        Check(other != items.end() && other->running && other->taskbarMirror &&
+        auto mirroredItems = DockItemsFor(prefs, own, {{"C:\\Apps\\Other.exe", "Other"}}, key, {}, false, {}, shell);
+        const auto editor = selected(mirroredItems, prefs.pinned.front());
+        const auto other = selected(mirroredItems, shell.back().first);
+        Check(editor != mirroredItems.end() && editor->orderIndex == 0 && !editor->taskbarMirror &&
+              selected(mirroredItems, shell.front().first) == mirroredItems.end(), "explicit Dock pin wins over Windows shortcut identity");
+        Check(other != mirroredItems.end() && other->running && other->taskbarMirror &&
               other->orderIndex == static_cast<std::size_t>(-1) && !Movable(*other) &&
-              selected(items, shell[1].first) != items.end() && selected(items, shell[2].first) != items.end(),
+              selected(mirroredItems, shell[1].first) != mirroredItems.end() && selected(mirroredItems, shell[2].first) != mirroredItems.end(),
               "native pins remain read-only and distinguish hosted identities while claiming running windows");
         Check(HideTaskbarPin(prefs, shell.back().first, key) == Change::Changed,
               "dismiss the mirrored item without editing Windows");
@@ -287,18 +287,18 @@ int main() {
         Check(Encode(prefs, encoded) && Decode(encoded, reopened, key) &&
               reopened.pinned == prefs.pinned && reopened.hiddenTaskbarPins == prefs.hiddenTaskbarPins,
               "mirror dismiss persists separately from explicit Dock pins");
-        items = DockItemsFor(reopened, own, {}, key, {}, false, {}, shell);
-        Check(selected(items, shell.back().first) == items.end(), "dismissed mirror stays hidden after restart");
+        mirroredItems = DockItemsFor(reopened, own, {}, key, {}, false, {}, shell);
+        Check(selected(mirroredItems, shell.back().first) == mirroredItems.end(), "dismissed mirror stays hidden after restart");
         reopened.mirrorTaskbarPins = false;
         Check(Encode(reopened, encoded) && Decode(encoded, prefs, key) && !prefs.mirrorTaskbarPins,
               "mirror opt out survives restart");
-        items = DockItemsFor(prefs, own, {}, key, {}, false, {}, shell);
-        Check(std::none_of(items.begin(), items.end(), [](const auto& item) { return item.taskbarMirror; }),
+        mirroredItems = DockItemsFor(prefs, own, {}, key, {}, false, {}, shell);
+        Check(std::none_of(mirroredItems.begin(), mirroredItems.end(), [](const auto& item) { return item.taskbarMirror; }),
               "custom Dock-only pins remain unchanged with mirror disabled");
         prefs.mirrorTaskbarPins = true;
         prefs.replaceTaskbar = false;
-        items = DockItemsFor(prefs, own, {}, key, {}, false, {}, shell);
-        Check(std::none_of(items.begin(), items.end(), [](const auto& item) { return item.taskbarMirror; }),
+        mirroredItems = DockItemsFor(prefs, own, {}, key, {}, false, {}, shell);
+        Check(std::none_of(mirroredItems.begin(), mirroredItems.end(), [](const auto& item) { return item.taskbarMirror; }),
               "Windows native taskbar retains its own pins outside takeover");
     }
     {
