@@ -190,9 +190,9 @@ struct NativeWidgetWindow::State {
         if(clipped){canvas->Offset(0,0);canvas->PopClip();}
         if(ports.showCloseButton&&(hover||pressed)){
             const WidgetRect close{w-26,4,20,20};
-            if(closeHover||pressed)canvas->Rounded(close,4,0xffffff,pressed?.15f:.12f);
-            canvas->Line(w-20,10,w-12,18,0xffffff,.9f,1.2f);
-            canvas->Line(w-12,10,w-20,18,0xffffff,.9f,1.2f);
+            if(closeHover||pressed)canvas->Rounded(close,4,canvas->defaultInk,pressed?.15f:.12f);
+            canvas->Line(w-20,10,w-12,18,canvas->defaultInk,.9f,1.2f);
+            canvas->Line(w-12,10,w-20,18,canvas->defaultInk,.9f,1.2f);
         }
         const unsigned edges=snap.Edges()|remoteEdges;
         widget_snap::SetEdges(window,edges);
