@@ -23,7 +23,7 @@ namespace {
 char* checkpoint=nullptr;
 void Check(bool ok, const char* why) {
     if(checkpoint)strncpy_s(checkpoint,512,why,_TRUNCATE);
-    if (!ok) { std::fprintf(stderr, "FAIL: %s (Win32=%lu)\n", why, GetLastError()); std::fflush(stderr); std::exit(1); }
+    if (!ok) { std::printf("FAIL: %s (Win32=%lu)\n", why, GetLastError()); std::fflush(stdout); std::exit(1); }
 }
 LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_APP + 1 || message == WM_CLOSE) { DestroyWindow(window); PostQuitMessage(0); return 0; }
@@ -813,9 +813,11 @@ int StatusBarPreview() {
         }
         Check(foregroundPixels>10,"real composed status glyphs visibly contrast with background");
     }
+    std::puts("three captures and color checks passed");std::fflush(stdout);
     // Check transparent space and real independent clickable cell actions.
     Check(SendMessageW(bar.Handle(),WM_NCHITTEST,0,MAKELPARAM(bounds.left+10,bounds.top+height/2))==HTTRANSPARENT,
         "blank space passes input through");
+    std::printf("gap HWND=%p expected=%p\n",WindowFromPoint({bounds.left+width/2,bounds.top+height/2}),bg);std::fflush(stdout);
     Check(WindowFromPoint({bounds.left+width/2,bounds.top+height/2})==bg,"actual transparent gap resolves to underlying window");
     bool hit=false;
     for(LONG x=width-10;x>width*3/5;--x) {
