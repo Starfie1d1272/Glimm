@@ -150,7 +150,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: calendar-ink
-          path: ${{ runner.temp }}/calendar-ink/*.bmp
+          path: |
+            ${{ runner.temp }}/calendar-ink/*.bmp
+            ${{ runner.temp }}/calendar-ink/live-widget-ink.json
           retention-days: 3
       - name: Capture native status bar contrast and transparency
         shell: pwsh
