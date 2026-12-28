@@ -32,6 +32,7 @@ struct DockSessionOptions {
     std::function<UINT(UINT, INPUT*, int)> sendStartInput;
     std::function<void(POINT)> openNotificationAreaForTest;
     std::function<bool(HWND)> configuredGame;
+    std::function<bool()> revealNativeTray;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.

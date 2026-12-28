@@ -250,6 +250,8 @@ struct DockSession::Impl {
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
     lume::platform::windows::ControlCenterWindow controlCenter;
+    control_center::PromotedTrayBridge promotedTray;
+    std::shared_ptr<std::atomic_bool> nativeTrayFallback=std::make_shared<std::atomic_bool>(false);
     TopStatusBar topStatusBar;
     std::optional<window_layer::Context> pendingTopStatus;
     std::vector<unsigned> statusCoverage;
@@ -883,7 +885,8 @@ struct DockSession::Impl {
     }
     bool Refresh(bool force = false) {
         if (!ready) return false;
-        if (gameIdle && !force && !summoned) return true;
+        if (gameIdle && !force && !summoned) {nativeTrayFallback->store(false);return true;}
+        if(nativeTrayFallback->exchange(false)&&options.revealNativeTray){promotedTray.CancelActivation();options.revealNativeTray();}
         bool inventoryChanged = false;
         const auto now = GetTickCount64();
         if (force || now - checkedScreens >= 1000) {
@@ -1615,13 +1618,14 @@ struct DockSession::Impl {
         if (openingNotificationArea.exchange(true)) return;
         try {
             // Explorer may take time to create the overflow. Keep the Dock's UI thread free.
-            std::thread([anchor, placement, monitor] {
-                try { control_center::ToggleTrayOverflow(anchor, placement, monitor); }
-                catch (...) { diag::Log("dock-notification-area", "Explorer request failed"); }
+            std::thread([anchor, placement, monitor,fallback=nativeTrayFallback] {
+                try { if(!control_center::ToggleTrayOverflow(anchor, placement, monitor))fallback->store(true); }
+                catch (...) { fallback->store(true);diag::Log("dock-notification-area", "Explorer request failed"); }
                 openingNotificationArea = false;
             }).detach();
         } catch (...) {
             openingNotificationArea = false;
+            if(options.revealNativeTray)options.revealNativeTray();
             diag::Log("dock-notification-area", "Unable to start Explorer request");
         }
     }
@@ -1635,7 +1639,12 @@ struct DockSession::Impl {
                 if (action==TopStatusBar::Action::Controls) {
                     launchpad.Hide();
                     controlCenter.Toggle(instance,owner,anchor,ControlCenterLook(),dock::Edge::Top);
+                } else if (action==TopStatusBar::Action::NativeTray) {
+                    promotedTray.CancelActivation();
+                    launchpad.Hide();controlCenter.Close();
+                    if(options.revealNativeTray)options.revealNativeTray();
                 } else if (action==TopStatusBar::Action::Tray) {
+                    promotedTray.CancelActivation();
                     launchpad.Hide();controlCenter.Close();
                     RequestNotificationArea({(anchor.left+anchor.right)/2,anchor.bottom+MulDiv(6,GetDpiForWindow(owner),96)},
                         control_center::TrayPlacement::Below,MonitorFromWindow(owner,MONITOR_DEFAULTTONULL));
@@ -1654,7 +1663,8 @@ struct DockSession::Impl {
                 }
             },[this](HWND owner) {
                 return options.verification?TopStatusLabels{}:controlCenter.RefreshStatus(instance,owner,ControlCenterLook());
-            });
+            },[this](bool active){return promotedTray.Poll(active&&!options.verification);},
+              [this](const std::wstring& id,bool context){return !options.verification&&promotedTray.Activate(id,context);});
         if (!running) diag::Log("dock","top status bar unavailable");
     }
     void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}, std::size_t displayed = DockWindow::None) {

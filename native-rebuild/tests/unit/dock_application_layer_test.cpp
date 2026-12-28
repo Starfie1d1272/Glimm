@@ -475,13 +475,26 @@ int Scenario(bool toolbarOnly) {
     {
         TopStatusBar status;
         DisplayMonitor left,right;
-        left.bounds=info.rcWork;left.bounds.right=(left.bounds.left+left.bounds.right)/2;
+        left.bounds=info.rcWork;
+        // Private fixture geometry, not the runner's physical resolution. A
+        // narrow RDP display cannot fit two app cells beside the fixed status
+        // controls when its width is split into two synthetic displays.
+        const LONG fixtureWidth=std::max<LONG>((info.rcWork.right-info.rcWork.left)/2,MulDiv(1000,GetDpiForSystem(),96));
+        left.bounds.right=left.bounds.left+fixtureWidth;
         left.work=left.bounds;left.primary=true;left.device=L"fixture-left";
-        right.bounds=info.rcWork;right.bounds.left=left.bounds.right;
+        right.bounds=info.rcWork;right.bounds.left=left.bounds.right;right.bounds.right=right.bounds.left+fixtureWidth;
         right.work=right.bounds;right.device=L"fixture-right";
-        unsigned clicks=0;
+        unsigned clicks=0,nativeReveals=0;
+        const auto firstArtwork=std::make_shared<WidgetBitmap>(WidgetBitmap{1,1,{0xff336699}});
+        const auto secondArtwork=std::make_shared<WidgetBitmap>(WidgetBitmap{1,1,{0xff993366}});
+        std::vector<control_center::PromotedTrayIcon> trayRows{{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};
+        std::vector<std::pair<std::wstring,bool>> trayClicks;
+        bool acceptTray=true,trayDemand=false;
         Check(status.Apply(GetModuleHandleW(nullptr),{left,right},true,false,
-              [&](TopStatusBar::Action,HWND,RECT){++clicks;},{}),"create optional native top status bars");
+              [&](TopStatusBar::Action action,HWND,RECT){++clicks;if(action==TopStatusBar::Action::NativeTray)++nativeReveals;},{},
+              [&](bool active){trayDemand=active;return control_center::PromotedTraySnapshot{active?trayRows:std::vector<control_center::PromotedTrayIcon>{},false};},
+              [&](const std::wstring& id,bool context){trayClicks.emplace_back(id,context);return acceptTray;}),
+              "create optional native top status bars with isolated tray icon source");
         status.Observe({});
         Check(status.Covers(left,TopStatusBar::Action::Tray)&&status.Covers(right,TopStatusBar::Action::Controls),
               "visible status controls cover each corresponding Dock display");
@@ -508,6 +521,27 @@ int Scenario(bool toolbarOnly) {
         SendMessageW(bar,WM_LBUTTONDOWN,0,MAKELPARAM(hit.x,hit.y));
         SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(hit.x,hit.y));
         Check(clicks==1,"a press and release in the same control activate once");
+        Check(status.Covers(left,TopStatusBar::Action::PromotedTray)&&!status.Covers(right,TopStatusBar::Action::PromotedTray),
+            "promoted tray icons belong to only the primary native bar");
+        const POINT firstTray{occupied.left+MulDiv(14,GetDpiForWindow(bar),96),hit.y};
+        const POINT secondTray{firstTray.x+MulDiv(28,GetDpiForWindow(bar),96),hit.y};
+        Check(PtInRegion(region,firstTray.x,firstTray.y)&&PtInRegion(region,secondTray.x,secondTray.y),
+            "both promoted app icons have real native hit targets");
+        const auto press=[&](POINT point,bool context){SendMessageW(bar,context?WM_RBUTTONDOWN:WM_LBUTTONDOWN,0,MAKELPARAM(point.x,point.y));};
+        const auto release=[&](POINT point,bool context){SendMessageW(bar,context?WM_RBUTTONUP:WM_LBUTTONUP,0,MAKELPARAM(point.x,point.y));};
+        press(firstTray,false);release(firstTray,false);
+        press(secondTray,true);release(secondTray,true);
+        Check(trayClicks==std::vector<std::pair<std::wstring,bool>>{{L"fixture-a",false},{L"fixture-b",true}},
+            "each promoted icon sends its own identity and left/right action");
+        press(firstTray,false);release(secondTray,false);
+        Check(trayClicks.size()==2,"press and release on different promoted icons never dispatches");
+        acceptTray=false;press(firstTray,true);release(firstTray,true);acceptTray=true;
+        Check(nativeReveals==1,"unavailable native icon action exposes complete native tray");
+        press(firstTray,false);trayRows.erase(trayRows.begin());SendMessageW(bar,WM_TIMER,1,0);release(firstTray,false);
+        Check(trayClicks.size()==3,"removed or shifted icon cannot receive a stale press");
+        trayRows.clear();SendMessageW(bar,WM_TIMER,1,0);
+        Check(!status.Covers(left,TopStatusBar::Action::PromotedTray)&&status.Covers(left,TopStatusBar::Action::Tray),
+            "empty live projection removes app targets without losing native overflow");
         const auto island=Window(L"GlimmIslandLayoutFixture",screen0);
         island_layout::Publish(island,screen0);
         Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y)&&
@@ -522,19 +556,34 @@ int Scenario(bool toolbarOnly) {
         Check(GetWindowRgn(bar,region)!=ERROR&&PtInRegion(region,hit.x,hit.y),
               "shrinking the Island restores controls immediately");
         island_layout::Release(island);DestroyWindow(island);
-        DeleteObject(region);
+        trayRows={{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};SendMessageW(bar,WM_TIMER,1,0);
+        Check(trayDemand&&status.Covers(left,TopStatusBar::Action::PromotedTray),"fixture restores promoted projection before fullscreen");
         window_layer::Context full;full.fullscreen.push_back(left.bounds);
         status.Observe(full);
         Check(!IsWindowVisible(bar)&&IsWindowVisible(other)&&!status.Covers(left,TopStatusBar::Action::Tray)&&
-              status.Covers(right,TopStatusBar::Action::Tray),"fullscreen hides only the covered display's bar and restores its Dock fallback");
-        status.Observe({});
-        Check(IsWindowVisible(bar)&&IsWindowVisible(other),"top bars return after fullscreen");
+              status.Covers(right,TopStatusBar::Action::Tray)&&!trayDemand,"fullscreen hides only the covered display and immediately cancels primary tray demand");
+        trayRows.clear();status.Observe({});
+        Check(IsWindowVisible(bar)&&IsWindowVisible(other)&&trayDemand&&!status.Covers(left,TopStatusBar::Action::PromotedTray)&&
+            GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,firstTray.x,firstTray.y),"primary restore with empty source cannot display a stale native icon");
+        trayRows={{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};SendMessageW(bar,WM_TIMER,1,0);
+        Check(status.Covers(left,TopStatusBar::Action::PromotedTray),"restore projection before both displays hide");
+        window_layer::Context all;all.allDisplays=true;status.Observe(all);
+        Check(!IsWindowVisible(bar)&&!IsWindowVisible(other)&&!trayDemand,"all-hidden cancels native tray demand");
+        trayRows.clear();status.Observe({});
+        Check(IsWindowVisible(bar)&&IsWindowVisible(other)&&!status.Covers(left,TopStatusBar::Action::PromotedTray)&&
+            GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,firstTray.x,firstTray.y),"all-hidden restore clears stale native region even without label change");
+        DeleteObject(region);
         status.Stop();
         Check(!status.Running()&&!IsWindow(bar)&&!IsWindow(other),"disabling releases both native HWNDs");
-        Check(status.Apply(GetModuleHandleW(nullptr),{left},true,false,{},{}),"select primary status display");
+        DisplayMonitor narrow=left;narrow.bounds.right=narrow.bounds.left+MulDiv(240,GetDpiForSystem(),96);narrow.work=narrow.bounds;
+        trayRows={{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};
+        Check(status.Apply(GetModuleHandleW(nullptr),{narrow},true,false,{}, {},
+            [&](bool active){return control_center::PromotedTraySnapshot{active?trayRows:std::vector<control_center::PromotedTrayIcon>{},false};}),
+            "select narrow primary status display");
         status.Observe({});
-        Check(status.Covers(left,TopStatusBar::Action::Tray)&&!status.Covers(right,TopStatusBar::Action::Tray),
-              "primary-only status bar cannot deduplicate controls on a secondary display");
+        Check(status.Covers(narrow,TopStatusBar::Action::Tray)&&!status.Covers(right,TopStatusBar::Action::Tray)&&
+              !status.Covers(narrow,TopStatusBar::Action::PromotedTray),
+              "narrow primary keeps overflow access rather than displacing fixed controls or deduplicating a secondary display");
         status.Stop();
     }
     HWND settings=Window(L"LumeProbeWindowedSettings",{100,100,700,600},WS_OVERLAPPEDWINDOW);
