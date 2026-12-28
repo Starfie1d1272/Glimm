@@ -13,6 +13,8 @@
 #include <shobjidl.h>
 #include <propkey.h>
 #include <propvarutil.h>
+#include <winioctl.h>
+#include <cstring>
 #include <utility>
 #include <wrl/client.h>
 #include <filesystem>
@@ -248,6 +250,36 @@ int LiveMaterial() {
     std::printf("live Dock material layer passed: visible samples=%u\n", samples);
     return 0;
 }
+bool CreatePrivateProfileJunction(const std::filesystem::path& link, const std::filesystem::path& target) {
+    if (!std::filesystem::create_directory(link)) return false;
+    const HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    struct MountPoint {
+        DWORD tag;
+        WORD dataLength, reserved;
+        WORD substituteOffset, substituteLength, printOffset, printLength;
+        wchar_t path[2048];
+    } data{};
+    const auto substitute = std::wstring(L"\\??\\") + target.wstring();
+    const auto print = target.wstring();
+    if (substitute.size() + print.size() + 2 > ARRAYSIZE(data.path)) {
+        CloseHandle(handle);
+        return false;
+    }
+    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    data.substituteLength = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.printOffset = static_cast<WORD>(data.substituteLength + sizeof(wchar_t));
+    data.printLength = static_cast<WORD>(print.size() * sizeof(wchar_t));
+    data.dataLength = static_cast<WORD>(8 + data.printOffset + data.printLength + sizeof(wchar_t));
+    std::memcpy(data.path, substitute.c_str(), data.substituteLength + sizeof(wchar_t));
+    std::memcpy(reinterpret_cast<char*>(data.path) + data.printOffset, print.c_str(), data.printLength + sizeof(wchar_t));
+    DWORD returned = 0;
+    const bool created = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &data, 8 + data.dataLength,
+        nullptr, 0, &returned, nullptr) != FALSE;
+    CloseHandle(handle);
+    return created;
+}
 void NativeTaskbarMirrorProbe() {
     using Microsoft::WRL::ComPtr;
     wchar_t temp[MAX_PATH]{}, executable[32768]{};
@@ -355,6 +387,27 @@ void NativeTaskbarMirrorProbe() {
         R"(%GLIMM_FIXTURE_PROFILE_ROOT%\User Data\Profile 1\Google Profile.ico)");
     SetEnvironmentVariableW(L"GLIMM_FIXTURE_PROFILE_ROOT", nullptr);
     Check(expanded == first, "environment-expanded local shortcut resource proves the same profile");
+    const auto junctionTarget = root / L"junction-target";
+    const auto junctionExe = junctionTarget / L"chrome.exe";
+    const auto profileRelative = std::filesystem::path(L"User Data") / L"Profile 1" / L"Google Profile.ico";
+    const auto junctionIcon = junctionTarget / profileRelative;
+    Check(std::filesystem::create_directories(junctionIcon.parent_path()), "prepare local parent-junction target");
+    std::filesystem::copy_file(chrome, junctionExe);
+    std::filesystem::copy_file(one, junctionIcon);
+    Check(!dock_sources::ChromeProfileIdentity(OrganizerUtf8(junctionExe.wstring()), "Chrome", OrganizerUtf8(junctionIcon.wstring())).empty(),
+          "ordinary local target paths qualify before the alias check");
+    const auto junctionAlias = root / L"junction-alias";
+    const bool madeJunction = CreatePrivateProfileJunction(junctionAlias, junctionTarget);
+    const bool rejectsExe = madeJunction && dock_sources::ChromeProfileIdentity(OrganizerUtf8((junctionAlias / L"chrome.exe").wstring()),
+        "Chrome", OrganizerUtf8(junctionIcon.wstring())).empty();
+    const bool rejectsIcon = madeJunction && dock_sources::ChromeProfileIdentity(OrganizerUtf8(junctionExe.wstring()),
+        "Chrome", OrganizerUtf8((junctionAlias / profileRelative).wstring())).empty();
+    // Remove the private alias itself before any assertion or recursive cleanup.
+    const bool removedJunction = RemoveDirectoryW(junctionAlias.c_str()) != FALSE;
+    Check(madeJunction && removedJunction, "create and unlink a private local directory junction without touching its target");
+    Check(rejectsExe && rejectsIcon && std::filesystem::exists(junctionExe) && std::filesystem::exists(junctionIcon),
+          "higher parent junction cannot supply executable or profile resource identity");
+    std::puts("PASS: parent junction rejected before following local fixture path");
     Check(conflict.comparisonIdentity.empty() && conflict.requiresOriginalLaunch &&
           pwa.comparisonIdentity.empty() && !pwa.requiresOriginalLaunch,
           "ambiguous profile selectors launch the original shortcut and a proven PWA keeps its independent AUMID");

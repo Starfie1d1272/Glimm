@@ -110,6 +110,31 @@ std::wstring VersionField(const std::wstring& path, std::initializer_list<const 
 std::wstring Description(const std::wstring& path) {
     return VersionField(path, {L"FileDescription", L"ProductName"});
 }
+enum class LocalFileState { Accepted, Missing, Rejected };
+LocalFileState CheckFixedLocalFile(const std::wstring& path) {
+    const std::filesystem::path candidate(path);
+    auto current = candidate.root_path();
+    const auto relative = candidate.relative_path();
+    if (current.empty() || relative.empty() || GetDriveTypeW(current.c_str()) != DRIVE_FIXED)
+        return LocalFileState::Rejected;
+    // Query each entry itself before descending: the next attribute call must
+    // never follow an already detected junction, symlink or offline ancestor.
+    for (auto component = relative.begin(); component != relative.end(); ++component) {
+        current /= *component;
+        const DWORD attrs = GetFileAttributesW(current.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            const DWORD error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ?
+                LocalFileState::Missing : LocalFileState::Rejected;
+        }
+        if (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)) return LocalFileState::Rejected;
+        auto next = component;
+        const bool leaf = ++next == relative.end();
+        if (leaf == ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) return LocalFileState::Rejected;
+    }
+    return LocalFileState::Accepted;
+}
+std::optional<std::string> LongFixedFilePath(std::string_view input);
 // Browser hosts can publish several independent apps; only the ordinary
 // browser's exact generic AUMID may use its executable as fallback artwork.
 bool AllowsExecutableArtwork(std::string_view executable, std::string_view appId) {
@@ -134,14 +159,14 @@ std::string ResolveRelaunchExecutable(std::wstring path, const std::wstring& pro
     if (!normalized) return {};
     path = OrganizerWide(*normalized);
     const auto candidate = std::filesystem::path(path);
-    if (_wcsicmp(candidate.extension().c_str(), L".exe") != 0 || GetDriveTypeW(candidate.root_path().c_str()) != DRIVE_FIXED) return {};
-    const auto attributes = GetFileAttributesW(path.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
+    if (_wcsicmp(candidate.extension().c_str(), L".exe") != 0 || CheckFixedLocalFile(path) != LocalFileState::Accepted) return {};
     const auto folder = candidate.parent_path().wstring();
     if (folder.size() < 4 || process.size() <= folder.size() || process[folder.size()] != L'\\' ||
         _wcsnicmp(process.c_str(), folder.c_str(), folder.size()) != 0) return {};
+    const auto processPath = organizer::NormalizeLocalPath(OrganizerUtf8(process));
+    if (!processPath || CheckFixedLocalFile(OrganizerWide(*processPath)) != LocalFileState::Accepted) return {};
     const auto company = VersionField(path, {L"CompanyName"});
-    const auto processCompany = VersionField(process, {L"CompanyName"});
+    const auto processCompany = VersionField(OrganizerWide(*processPath), {L"CompanyName"});
     if (company.empty() || processCompany.empty() || _wcsicmp(company.c_str(), processCompany.c_str()) != 0) return {};
     return *normalized;
 }
@@ -199,16 +224,9 @@ std::string RelaunchIcon(IPropertyStore& store) {
     if (icon.size() > 2 && icon.compare(icon.size() - 2, 2, L",0") == 0) icon.resize(icon.size() - 2);
     if (icon.size() > 1 && icon.front() == L'"' && icon.back() == L'"') icon = icon.substr(1, icon.size() - 2);
     if (_wcsicmp(std::filesystem::path(icon).extension().c_str(), L".ico") != 0) return {};
-    wchar_t expanded[MAX_PATH * 4]{};
-    const auto size = ExpandEnvironmentStringsW(icon.c_str(), expanded, ARRAYSIZE(expanded));
-    if (!size || size > ARRAYSIZE(expanded)) return {};
-    icon = expanded;
-    const auto local = organizer::NormalizeLocalPath(OrganizerUtf8(icon));
-    if (!local) return {};
-    const wchar_t root[]{icon[0], L':', L'\\', L'\0'};
-    if (GetDriveTypeW(root) != DRIVE_FIXED) return {};
-    const auto attributes = GetFileAttributesW(icon.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY) ? *local : std::string{};
+    const auto local = LongFixedFilePath(OrganizerUtf8(icon));
+    return local && _wcsicmp(std::filesystem::path(OrganizerWide(*local)).extension().c_str(), L".ico") == 0 ?
+        *local : std::string{};
 }
 
 void ResolveExplorerLocations(std::vector<Window>& windows) {
@@ -329,27 +347,28 @@ std::optional<std::string> LongFixedFilePath(std::string_view input) {
     auto path = OrganizerWide(input);
     if (path.size() > 1 && path.front() == L'"' && path.back() == L'"') path = path.substr(1, path.size() - 2);
     auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(path));
-    if (normalized && GetDriveTypeW(std::filesystem::path(OrganizerWide(*normalized)).root_path().c_str()) != DRIVE_FIXED) return {};
-    if (!normalized || GetFileAttributesW(OrganizerWide(*normalized).c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const auto state = normalized ? CheckFixedLocalFile(OrganizerWide(*normalized)) : LocalFileState::Missing;
+    if (state == LocalFileState::Rejected) return {};
+    if (state == LocalFileState::Missing) {
         const DWORD expandedLength = ExpandEnvironmentStringsW(path.c_str(), nullptr, 0);
         if (!expandedLength || expandedLength > 32768) return {};
         std::wstring expanded(expandedLength, L'\0');
         if (ExpandEnvironmentStringsW(path.c_str(), expanded.data(), expandedLength) != expandedLength) return {};
         expanded.resize(expandedLength - 1);
         normalized = organizer::NormalizeLocalPath(OrganizerUtf8(expanded));
+        if (!normalized || CheckFixedLocalFile(OrganizerWide(*normalized)) != LocalFileState::Accepted) return {};
     }
     if (!normalized) return {};
     path = OrganizerWide(*normalized);
-    if (GetDriveTypeW(std::filesystem::path(path).root_path().c_str()) != DRIVE_FIXED) return {};
     const DWORD longLength = GetLongPathNameW(path.c_str(), nullptr, 0);
     if (!longLength || longLength > 32768) return {};
     std::wstring longPath(longLength, L'\0');
     const DWORD written = GetLongPathNameW(path.c_str(), longPath.data(), longLength);
     if (!written || written >= longLength) return {};
     longPath.resize(written);
-    const auto attributes = GetFileAttributesW(longPath.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
-    return organizer::NormalizeLocalPath(OrganizerUtf8(longPath));
+    const auto canonical = organizer::NormalizeLocalPath(OrganizerUtf8(longPath));
+    return canonical && CheckFixedLocalFile(OrganizerWide(*canonical)) == LocalFileState::Accepted ?
+        canonical : std::nullopt;
 }
 } // namespace
 
@@ -379,11 +398,6 @@ std::string ChromeProfileIdentity(std::string_view executable, std::string_view 
     }), profile.end());
     std::transform(profile.begin(), profile.end(), profile.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     if (profile.empty() || (!id.empty() && id != L"chrome" && id != L"chrome." + profile && id != L"chrome.userdata." + profile)) return {};
-    for (const auto& path : {folder, folder.parent_path()}) {
-        const auto attrs = GetFileAttributesW(path.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
-            (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
-    }
     // Scope the opaque key to the exact executable and resource, not a lossy
     // hash or AUMID. Length-prefix the install path so distinct pairs cannot collide.
     const auto installation = PathKey(*executablePath);
@@ -591,7 +605,8 @@ const DisplayDetails& ProgramDetails(const std::string& path, const std::string&
                 (args.vt == VT_EMPTY || (args.vt == VT_LPWSTR && args.pwszVal && !*args.pwszVal));
             PropVariantClear(&args);
             if (target && noArgs && PathKey(*target) == PathKey(path) &&
-                _wcsicmp(std::filesystem::path(OrganizerWide(path)).extension().c_str(), L".exe") == 0)
+                _wcsicmp(std::filesystem::path(OrganizerWide(path)).extension().c_str(), L".exe") == 0 &&
+                CheckFixedLocalFile(OrganizerWide(*target)) == LocalFileState::Accepted)
                 details.executableIcon = path;
         }
     }
