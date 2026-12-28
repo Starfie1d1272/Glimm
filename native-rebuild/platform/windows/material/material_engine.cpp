@@ -642,6 +642,9 @@ uint32_t SampleTexturePixel(ID3D11Device* device, ID3D11DeviceContext* context,
 }
 
 struct GlassCanvas {
+  explicit GlassCanvas(std::shared_ptr<GlassCaptureRegistry::Graphics> graphics)
+      : graphics(std::move(graphics)) {}
+  const std::shared_ptr<GlassCaptureRegistry::Graphics> graphics;
   HWND window = nullptr;
   ComPtr<IDXGISwapChain3> swapChain;
   ComPtr<IDCompositionTarget> target;
@@ -669,7 +672,7 @@ struct GlassCanvas {
 
   ~GlassCanvas() {
     if (window) {
-      g_glassCaptureRegistry.UnregisterSurface(window);
+      g_glassCaptureRegistry.UnregisterSurface(window, graphics);
       DestroyWindow(window);
     }
   }
@@ -680,11 +683,11 @@ struct GlassCanvas {
   }
   void Register(HWND owner) const {
     SetPropW(window, lume::window_ids::GlassSurfaceOwnerProp, owner);
-    g_glassCaptureRegistry.RegisterSurface(window, owner);
+    g_glassCaptureRegistry.RegisterSurface(window, owner, graphics);
   }
   void Unregister() const {
     RemovePropW(window, lume::window_ids::GlassSurfaceOwnerProp);
-    g_glassCaptureRegistry.UnregisterSurface(window);
+    g_glassCaptureRegistry.UnregisterSurface(window, graphics);
   }
 
   HRESULT PrepareBuffers(ID3D11Device* device, int w, int h) {
@@ -827,7 +830,7 @@ bool InitializeAndRun(GlassInstance* glass) {
   int bufferWidth = initialDockFixed ? bufferSize(0, surfaceCanvas.right - surfaceCanvas.left) : bufferSize(glass->lensWidth);
   int bufferHeight = initialDockFixed ? bufferSize(0, surfaceCanvas.bottom - surfaceCanvas.top) : bufferSize(glass->lensHeight);
   ComPtr<IDCompositionDevice> compositionDevice;
-  auto activeCanvas = std::make_unique<GlassCanvas>();
+  auto activeCanvas = std::make_unique<GlassCanvas>(graphics);
   std::unique_ptr<GlassCanvas> standbyCanvas;
   HRESULT compositionResult = DCompositionCreateDevice(dxgiDevice.Get(), IID_PPV_ARGS(compositionDevice.GetAddressOf()));
   if (SUCCEEDED(compositionResult)) compositionResult = activeCanvas->Initialize(glass, surfaceCanvas,
@@ -1117,7 +1120,7 @@ bool InitializeAndRun(GlassInstance* glass) {
     GlassCanvas* frameCanvas = activeCanvas.get();
     if (replacingCanvas) {
       if (!standbyCanvas) {
-        standbyCanvas = std::make_unique<GlassCanvas>();
+        standbyCanvas = std::make_unique<GlassCanvas>(graphics);
         const auto hr = standbyCanvas->Initialize(glass, nextCanvas, factory2.Get(), device.Get(), compositionDevice.Get(),
             bufferSize(dockFixed ? 0 : glass->lensWidth.load(), canvasWidth),
             bufferSize(dockFixed ? 0 : glass->lensHeight.load(), canvasHeight));
@@ -1616,7 +1619,9 @@ bool InitializeAndRun(GlassInstance* glass) {
           flags | SWP_HIDEWINDOW | SWP_NOZORDER);
       if (batch) batch = DeferWindowPos(batch, frameCanvas->window, anchor, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
       frameCanvas->Register(glass->owner);
+      lume::material::LockDispatching(contextLock, lume::window_ids::GlassRestackMessage);
       g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get(), graphics);
+      contextLock.unlock();
       if (!batch || !EndDeferWindowPos(batch)) { glass->lastError = E_FAIL; break; }
       activeCanvas->Unregister();
       glass->surface = frameCanvas->window;

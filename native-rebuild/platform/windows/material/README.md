@@ -6,8 +6,11 @@ joins the render worker on Detach, and unloads its DLL reference. The DLL shares
 D3D11 device between leases. The separate Windows Graphics Capture bridge and
 per-HWND session cache are created on demand when a scene needs an actual capture
 layer, and retired after the last capture consumer leaves, even if graphics-only
-scenes remain. Removing the final graphics lease releases textures, the device
-and worker threads. There is no
+scenes remain. Capture consumers revalidate their window identity throughout a
+stream's lifetime; obsolete leases cannot publish frames or change the replacement
+window's recovery state. Native surface feeds are scoped to their graphics-device
+generation and synchronized by its context lock. Removing the final graphics
+lease releases textures, the device and worker threads. There is no
 Electron, Node, helper process or cloud dependency.
 
 `State()` and `Status()` distinguish initialization, actual successfully presented

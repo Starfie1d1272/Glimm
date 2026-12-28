@@ -199,6 +199,22 @@ private:
         static_cast<std::uint32_t>(style & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED))};
   }
 
+  bool CurrentCaptureLocked(const std::shared_ptr<Capture>& capture) {
+    if (!capture || capture->failed) return false;
+    const auto found = captures_.find(capture->hwnd);
+    if (capture->graphics != graphics_ || capture->resources != captureResources_ ||
+        found == captures_.end() || found->second != capture) return false;
+    const auto target = Identify(capture->hwnd);
+    if (target.thread && target == capture->target) return true;
+    // The handle was destroyed, reused or changed its capture-relevant style.
+    // Retire only this lease; do not charge its failure to the new target.
+    capture->failed = true;
+    recovery_.Retired(capture->hwnd);
+    captures_.erase(found);
+    capture->notifications->Notify();
+    return false;
+  }
+
   void RetireCaptures() {
     // Registry lock held. Keep service/window failure history across ordinary
     // detaches, but release any in-flight recovery probe with its lease.
@@ -249,25 +265,20 @@ private:
       FailCapture(capture, "FirstFrame", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
   }
 
-  void FramePublished(const std::shared_ptr<Capture>& capture) {
-    if (capture->firstFrameDeadline.exchange(0)) {
-      std::lock_guard lock(mutex_);
-      const auto found = captures_.find(capture->hwnd);
-      if (capture->graphics == graphics_ && capture->resources == captureResources_ &&
-          found != captures_.end() && found->second == capture) {
-        if (Identify(capture->hwnd) == capture->target) {
-          recovery_.FrameReady(capture->hwnd);
-        } else {
-          capture->failed = true;
-          recovery_.Retired(capture->hwnd);
-          captures_.erase(found);
-        }
-      }
-    }
+  bool FramePublished(const std::shared_ptr<Capture>& capture) {
+    std::lock_guard lock(mutex_);
+    if (!CurrentCaptureLocked(capture)) return false;
+    if (capture->firstFrameDeadline.exchange(0)) recovery_.FrameReady(capture->hwnd);
     capture->notifications->Notify();
+    return true;
   }
 
 public:
+  bool CurrentCapture(const std::shared_ptr<Capture>& capture) {
+    std::lock_guard lock(mutex_);
+    return CurrentCaptureLocked(capture);
+  }
+
   void ResetRecovery() {
     std::lock_guard lock(mutex_);
     const auto now = GetTickCount64();
@@ -328,9 +339,10 @@ public:
     if (--resources->users == 0) RetireCaptures();
   }
 
-  void RegisterSurface(HWND surface, HWND owner) {
+  void RegisterSurface(HWND surface, HWND owner, const std::shared_ptr<Graphics>& graphics) {
     if (!surface) return;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!graphics || graphics != graphics_) return;
     auto& feed = surfaces_[surface];
     if (!feed) feed = std::make_shared<SurfaceFeed>();
     feed->surface = surface;
@@ -341,7 +353,7 @@ public:
       const std::shared_ptr<Graphics>& graphics) {
     if (!surface || !view) return;
     std::lock_guard lock(mutex_);
-    if (graphics != graphics_) return;
+    if (!graphics || graphics != graphics_) return;
     auto& feed = surfaces_[surface];
     if (!feed) feed = std::make_shared<SurfaceFeed>();
     feed->surface = surface;
@@ -351,15 +363,18 @@ public:
     feed->notifications->Notify();
   }
 
-  void UnregisterSurface(HWND surface) {
+  void UnregisterSurface(HWND surface, const std::shared_ptr<Graphics>& graphics) {
     if (!surface) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    surfaces_.erase(surface);
+    if (graphics && graphics == graphics_) surfaces_.erase(surface);
   }
 
-  std::shared_ptr<SurfaceFeed> Surface(HWND surface) const {
+  // Feed bounds and pixels are accessed under this exact device's context
+  // lock, so an old worker cannot borrow a feed published by a new device.
+  std::shared_ptr<SurfaceFeed> Surface(HWND surface, const std::shared_ptr<Graphics>& graphics) const {
     if (!surface) return nullptr;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!graphics || graphics != graphics_) return nullptr;
     const auto found = surfaces_.find(surface);
     return found == surfaces_.end() ? nullptr : found->second;
   }
@@ -370,14 +385,12 @@ public:
     lume_glass::RequireMaterialCaptureAccess();
     std::unique_lock lock(mutex_);
     if (!resources || resources != captureResources_ || graphics != graphics_) return nullptr;
-    const auto target = Identify(hwnd);
     const auto found = captures_.find(hwnd);
     if (found != captures_.end()) {
-      if (target.thread && found->second->target == target) return found->second;
-      found->second->failed = true;
-      recovery_.Retired(hwnd);
-      captures_.erase(found);
+      const auto capture = found->second;
+      if (CurrentCaptureLocked(capture)) return capture;
     }
+    const auto target = Identify(hwnd);
     const auto now = GetTickCount64();
     if (!target.thread || now < nextAdmission_ || !recovery_.CanStart(hwnd, target, now)) return nullptr;
     auto& retirement=Retirement();
@@ -454,7 +467,7 @@ public:
       // or its capture slot indefinitely.
       capture->lastUsed = GetTickCount64();
       capture->firstFrameDeadline = capture->lastUsed.load() + 5000;
-      return capture;
+      return CurrentCapture(capture) ? capture : nullptr;
     } catch (const lume_glass::CaptureCompatibilityFailure& error) {
       const bool serviceFailure = lume_glass::IsCaptureServiceFailure(static_cast<std::uint32_t>(error.error));
       FailCapture(capture, stage, error.error, serviceFailure);
@@ -467,9 +480,9 @@ public:
   }
 
   bool Update(const std::shared_ptr<Capture>& capture, const std::shared_ptr<Graphics>& graphics) {
-    if (!capture || capture->graphics != graphics || capture->failed) return false;
+    if (!capture || capture->graphics != graphics || !CurrentCapture(capture)) return false;
     std::unique_lock operation(capture->operationMutex,std::try_to_lock);
-    if (!operation.owns_lock() || capture->failed || !capture->pool) return false;
+    if (!operation.owns_lock() || !CurrentCapture(capture) || !capture->pool) return false;
     capture->lastUsed = GetTickCount64();
     try {
       auto frame = capture->pool.TryGetNextFrame();
@@ -501,6 +514,8 @@ public:
         Frame previousFrame{nullptr};
         {
           std::lock_guard contextLock(graphics->contextMutex);
+          std::lock_guard registryLock(mutex_);
+          if (!CurrentCaptureLocked(capture)) return false;
           capture->view = std::move(capturedView);
           capture->texture.Reset();
           previousFrame=std::move(capture->retainedFrame);
@@ -512,12 +527,13 @@ public:
         // before the revision above was published went back to sleep on the
         // old picture: after a change that happens once (the desktop icons
         // being hidden) it would keep showing them. Tell them again now.
-        FramePublished(capture);
-        return true;
+        return FramePublished(capture);
       }
       Frame previousFrame{nullptr};
       {
       std::lock_guard contextLock(graphics->contextMutex);
+      std::lock_guard registryLock(mutex_);
+      if (!CurrentCaptureLocked(capture)) return false;
       if (capture->retainedFrame) {
         capture->view.Reset();
         previousFrame=std::move(capture->retainedFrame);
@@ -544,8 +560,7 @@ public:
             winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2, size);
       }
-      FramePublished(capture);  // As above: the revision is published now.
-      return true;
+      return FramePublished(capture);  // As above: the revision is published now.
     } catch (...) {
       FailCapture(capture, "FrameUpdate", static_cast<HRESULT>(winrt::to_hresult()));
       return false;
