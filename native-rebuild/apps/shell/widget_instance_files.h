@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/windows/diagnostics/runtime_log.h"
+#include "core/widget/widget_preferences_store.h"
 #include <windows.h>
 #include <array>
 #include <filesystem>
@@ -24,6 +25,13 @@ inline bool ClearForReuse(const std::string& path, std::string_view sidecar = {}
         platform::windows::diag::Log("widget-instance", std::string(reason) + ": " + std::to_string(error));
         return false;
     };
+    // A closed widget with an interrupted preference transaction still owns
+    // its recovery images. Never reset that slot before recovery.
+    const auto marker=std::filesystem::u8path(path+widget::PreferencesTransactionSuffix);
+    if(GetFileAttributesW(marker.c_str())!=INVALID_FILE_ATTRIBUTES)
+        return failed("pending instance preference recovery",ERROR_BUSY);
+    const DWORD markerError=GetLastError();
+    if(!missing(markerError))return failed("cannot inspect instance recovery marker",markerError);
     // Check every exact path before clearing anything. Never remove a directory,
     // link or read-only file; try the next free slot instead.
     std::array<std::filesystem::path, 6> existing{};

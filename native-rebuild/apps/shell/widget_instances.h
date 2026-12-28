@@ -85,9 +85,8 @@ public:
         if (!loaded_) {
             loaded_ = true;
             LoadPaused();
-            std::error_code error;
             for (std::size_t index = 1; index < Limit; ++index) {
-                if (path_.empty() || !std::filesystem::exists(std::filesystem::u8path(Path(index)), error)) continue;
+                if (!Stored(index)) continue;
                 items_[index] = Created(index);
                 items_[index]->Restore();
                 // A closed widget's file stays until its slot is reused.
@@ -182,6 +181,15 @@ private:
     template<class S> static auto Page(S& session, ui::PageCommand command, HWND, long)
         -> decltype(session.HandlePage(command)) { return session.HandlePage(command); }
     std::string Path(std::size_t index) const { return widget_instance_files::Path(path_, index); }
+    bool Stored(std::size_t index) const {
+        if (path_.empty()) return false;
+        std::error_code error;
+        const auto path = Path(index);
+        // A first-save interruption may have left only the recovery marker.
+        // Construct that session too so it can finish recovery before reuse.
+        return std::filesystem::exists(std::filesystem::u8path(path), error) ||
+            std::filesystem::exists(std::filesystem::u8path(path + widget::PreferencesTransactionSuffix), error);
+    }
     bool Active(std::size_t index) const {
         return index < Limit && items_[index] && enabled_(*items_[index]);
     }
@@ -227,9 +235,8 @@ private:
         if (path_.empty()) return;
         std::ifstream in(PausedFile());
         // Slot numbers, one after another; a slot whose file is gone is not kept.
-        std::error_code error;
         for (std::size_t index = 0; in >> index;)
-            if (index >= 1 && index < Limit && std::filesystem::exists(std::filesystem::u8path(Path(index)), error)) paused_[index] = true;
+            if (index >= 1 && index < Limit && Stored(index)) paused_[index] = true;
     }
     void SavePaused() const {
         if (path_.empty()) return;
