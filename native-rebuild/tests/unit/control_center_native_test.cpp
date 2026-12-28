@@ -1,3 +1,4 @@
+#include "platform/windows/control_center/battery_status.h"
 #include "platform/windows/control_center/control_center_window.h"
 #include "platform/windows/control_center/panel_worker.h"
 #include "platform/windows/control_center/system_controls.h"
@@ -21,6 +22,13 @@ using namespace lume::platform::windows;
 namespace cc=lume::platform::windows::control_center;
 using Json=nlohmann::json;
 namespace {
+constexpr auto pluggedBattery = cc::BatteryFromPower({AC_LINE_ONLINE, BATTERY_FLAG_HIGH, 80, 0, 0, 0});
+constexpr auto chargingBattery = cc::BatteryFromPower({AC_LINE_ONLINE, BATTERY_FLAG_CHARGING, 80, 0, 0, 0});
+static_assert(pluggedBattery.percent == 80 && !pluggedBattery.charging && chargingBattery.charging);
+static_assert(!cc::BatteryFromPower({AC_LINE_ONLINE, BATTERY_FLAG_CHARGING, 100, 0, 0, 0}).charging);
+static_assert(cc::BatteryFromPower({AC_LINE_ONLINE, BATTERY_FLAG_UNKNOWN, 80, 0, 0, 0}).percent == -1);
+static_assert(cc::BatteryFromPower({AC_LINE_ONLINE, BATTERY_FLAG_NO_BATTERY, 80, 0, 0, 0}).percent == -1);
+static_assert(cc::BatteryFromPower({AC_LINE_ONLINE, BATTERY_FLAG_HIGH, 101, 0, 0, 0}).percent == -1);
 void Check(bool value,const char* text){if(!value){std::cerr<<"FAIL: "<<text<<'\n';std::exit(1);}}
 struct Apartment {HRESULT result=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);Apartment(){Check(SUCCEEDED(result),"match the production shell's UI COM apartment");}void Close(){if(SUCCEEDED(result))CoUninitialize();result=E_FAIL;}~Apartment(){Close();}};
 void Pump(unsigned duration=10){const auto end=GetTickCount64()+duration;do{MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}Sleep(2);}while(GetTickCount64()<end);}

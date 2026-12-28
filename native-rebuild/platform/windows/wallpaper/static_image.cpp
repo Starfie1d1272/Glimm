@@ -17,6 +17,7 @@ namespace lume::platform::windows::wallpaper {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr std::uint64_t MaximumPixels = 64ull * 1024 * 1024;
+constexpr std::uint64_t MaximumJpegPixels = 128ull * 1024 * 1024;
 constexpr std::size_t MaximumRead = 65536;
 
 bool Cancelled(const std::atomic<bool>* cancellation) {
@@ -27,6 +28,44 @@ bool ValidPixels(std::uint64_t width, std::uint64_t height) {
     return width && height && width <= static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) &&
         height <= static_cast<std::uint64_t>((std::numeric_limits<int>::max)()) &&
         width <= MaximumPixels / height;
+}
+
+// Decode at a native JPEG reduction before converting to BGRA and scaling to the
+// exact canvas. Keep the original geometry and EXIF path, and never upsample a
+// reduced frame just to reach the requested crop.
+ComPtr<IWICBitmap> DecodeReducedJpeg(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
+    UINT width, UINT height, UINT scaledWidth, UINT scaledHeight) {
+    ComPtr<IWICBitmapSourceTransform> transform;
+    BOOL supported = FALSE;
+    if (FAILED(frame->QueryInterface(IID_PPV_ARGS(&transform))) ||
+        FAILED(transform->DoesSupportTransform(WICBitmapTransformRotate0, &supported)) ||
+        !supported) return {};
+
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    if (FAILED(transform->GetClosestPixelFormat(&format)) ||
+        (format != GUID_WICPixelFormat24bppBGR && format != GUID_WICPixelFormat8bppGray &&
+         format != GUID_WICPixelFormat32bppBGR && format != GUID_WICPixelFormat32bppCMYK)) return {};
+
+    const auto halfWidth = (width + 1) / 2, halfHeight = (height + 1) / 2;
+    for (const UINT divisor : {8u, 4u, 2u}) {
+        UINT w = (width + divisor - 1) / divisor, h = (height + divisor - 1) / divisor;
+        if (w < scaledWidth || h < scaledHeight || FAILED(transform->GetClosestSize(&w, &h)) ||
+            w < scaledWidth || h < scaledHeight || w > halfWidth || h > halfHeight ||
+            !ValidPixels(w, h)) continue;
+
+        ComPtr<IWICBitmap> reduced;
+        ComPtr<IWICBitmapLock> lock;
+        UINT stride = 0, capacity = 0;
+        BYTE* pixels = nullptr;
+        if (SUCCEEDED(factory->CreateBitmap(w, h, format, WICBitmapCacheOnLoad, &reduced)) &&
+            SUCCEEDED(reduced->Lock(nullptr, WICBitmapLockWrite, &lock)) &&
+            SUCCEEDED(lock->GetStride(&stride)) &&
+            SUCCEEDED(lock->GetDataPointer(&capacity, &pixels)) &&
+            SUCCEEDED(transform->CopyPixels(nullptr, w, h, &format, WICBitmapTransformRotate0,
+                                            stride, capacity, pixels))) return reduced;
+        return {};
+    }
+    return {};
 }
 
 struct Apartment {
@@ -340,8 +379,12 @@ StaticImageLoad Decode(const std::wstring& localPath, const StaticImageSource* s
     if (FAILED(decoder->GetFrame(0, &frame)) ||
         FAILED(frame->GetSize(&sourceWidth, &sourceHeight)))
         return fail("Cannot read static image dimensions");
-    if (!ValidPixels(sourceWidth, sourceHeight))
-        return fail("Static image source exceeds the 64M pixel limit or has invalid dimensions");
+    const bool oversized = !ValidPixels(sourceWidth, sourceHeight);
+    GUID format{};
+    const bool jpeg = SUCCEEDED(decoder->GetContainerFormat(&format)) && format == GUID_ContainerFormatJpeg;
+    if (oversized && (!jpeg || !sourceWidth || !sourceHeight || sourceWidth > 65535 ||
+        sourceHeight > 65535 || sourceWidth > MaximumJpegPixels / sourceHeight))
+        return fail("Static image source exceeds the pixel limit or has invalid dimensions");
     const auto orientation = Orientation(frame.Get());
     const bool swapAxes = orientation >= 5;
     const auto orientedWidth = swapAxes ? sourceHeight : sourceWidth;
@@ -382,9 +425,19 @@ StaticImageLoad Decode(const std::wstring& localPath, const StaticImageSource* s
         originalTop = originalScaledHeight - originalCropHeight - originalTop;
     WICRect crop{static_cast<INT>(originalLeft), static_cast<INT>(originalTop),
                  static_cast<INT>(originalCropWidth), static_cast<INT>(originalCropHeight)};
+    ComPtr<IWICBitmap> reduced;
+    if (jpeg && (sourceWidth + 1) / 2 >= originalScaledWidth &&
+        (sourceHeight + 1) / 2 >= originalScaledHeight && !Cancelled(cancellation)) {
+        reduced = DecodeReducedJpeg(factory.Get(), frame.Get(), sourceWidth, sourceHeight,
+                                    originalScaledWidth, originalScaledHeight);
+    }
+    if (Cancelled(cancellation) || state->failed.load(std::memory_order_relaxed))
+        return fail("Cannot read static image source");
+    if (oversized && !reduced) return fail("Cannot decode large JPEG within the pixel limit");
+    IWICBitmapSource* input = reduced ? static_cast<IWICBitmapSource*>(reduced.Get()) : frame.Get();
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+        FAILED(converter->Initialize(input, GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
         return fail("Cannot convert static image pixels");
     StaticImage image;

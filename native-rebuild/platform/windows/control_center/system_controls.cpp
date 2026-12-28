@@ -2,6 +2,7 @@
 #include <ws2ipdef.h>
 #include <iptypes.h>
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/battery_status.h"
 #include "platform/windows/control_center/tray_chevron.h"
 #include "platform/windows/silent_privacy.h"
 #include "platform/windows/diagnostics/runtime_log.h"
@@ -559,11 +560,12 @@ bool PositionOverflow(const ExplorerTray& tray, HWND overflow, POINT anchor, Tra
 }
 void ReadBattery(State& state) {
     SYSTEM_POWER_STATUS power{};
-    if (GetSystemPowerStatus(&power) && power.BatteryLifePercent != 255 && !(power.BatteryFlag & 128)) {
-        state.batteryAvailable = true;
-        state.battery = power.BatteryLifePercent;
-        state.charging = (power.BatteryFlag & BATTERY_FLAG_CHARGING) || power.ACLineStatus == 1;
-    }
+    if (!GetSystemPowerStatus(&power)) return;
+    const auto battery = BatteryFromPower(power);
+    if (battery.percent < 0) return;
+    state.batteryAvailable = true;
+    state.battery = battery.percent;
+    state.charging = battery.charging;
 }
 }  // namespace
 
