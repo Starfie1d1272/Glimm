@@ -721,13 +721,13 @@ TopStatusLabels ControlCenterWindow::RefreshStatus(HINSTANCE instance, HWND owne
     const auto& snapshot=impl_->statusSnapshot;
     const auto wifi=snapshot.value("wifi",Json::object()), audio=snapshot.value("audio",Json::object()),
         battery=snapshot.value("battery",Json::object());
-    if (snapshot.value("ethernet",false)) labels.network=L"LAN";
-    else if (wifi.value("connected",false)) labels.network=L"Wi-Fi";
-    else if (wifi.value("on",false)) labels.network=L"Wi-Fi –";
-    if (audio.value("available",false))
-        labels.volume=audio.value("muted",false)?L"🔇":L"♪ "+std::to_wstring(audio.value("volume",0))+L"%";
-    if (battery.value("available",false))
-        labels.battery=(battery.value("charging",false)?L"⚡ ":L"▰ ")+std::to_wstring(battery.value("percent",0))+L"%";
+    labels.ethernet=snapshot.value("ethernet",false);
+    labels.wifiConnected=wifi.value("connected",false);
+    labels.networkAvailable=labels.ethernet||labels.wifiConnected||wifi.value("available",false)||wifi.value("on",false);
+    labels.audioAvailable=audio.value("available",false);labels.muted=audio.value("muted",false);
+    labels.volume=std::clamp(audio.value("volume",0),0,100);
+    labels.batteryAvailable=battery.value("available",false);labels.charging=battery.value("charging",false);
+    labels.batteryPercent=std::clamp(battery.value("percent",0),0,100);
     return labels;
 }
 void ControlCenterWindow::Close(){if(impl_)impl_->Close();}

@@ -20,6 +20,9 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <dwmapi.h>
 
 using namespace lume::platform::windows;
 using lume::dock::Item;
@@ -853,8 +856,124 @@ int Scenario(bool toolbarOnly) {
     if(checkpoint){UnmapViewOfFile(checkpoint);checkpoint=nullptr;}if(checkpointMap)CloseHandle(checkpointMap);
     return 0;
 }
+COLORREF StatusBackdropColor(int phase, int i) {
+    return phase==0?RGB(31+i*2,45+i*2,68+i*2):
+        phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
+}
+// Narrow tiles guarantee several transitions within both a percentage
+// label and the longer clock label, independent of locale/font metrics.
+int StatusBackdropTile(int phase,LONG x,LONG width) {
+    return phase==3?static_cast<int>(x/14):static_cast<int>(std::clamp(x*8/width,0L,7L));
+}
+LRESULT CALLBACK BackdropProcedure(HWND window,UINT msg,WPARAM w,LPARAM l) {
+    if (msg==WM_PAINT) {
+        PAINTSTRUCT ps{}; HDC dc=BeginPaint(window,&ps);
+        RECT client{};GetClientRect(window,&client);
+        const int phase=static_cast<int>(GetWindowLongPtrW(window,GWLP_USERDATA));
+        const int count=phase==3?(client.right+13)/14:8;
+        for(int i=0;i<count;++i) {
+            RECT tile{phase==3?i*14:client.right*i/8,0,
+                phase==3?std::min(client.right,LONG((i+1)*14)):client.right*(i+1)/8,client.bottom};
+            const HBRUSH brush=CreateSolidBrush(StatusBackdropColor(phase,i));
+            FillRect(dc,&tile,brush);DeleteObject(brush);
+        }
+        EndPaint(window,&ps);
+        return 0;
+    }
+    return DefWindowProcW(window,msg,w,l);
+}
+std::vector<std::uint32_t> SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
+    HDC screen=GetDC(nullptr);
+    HDC dc=CreateCompatibleDC(screen);
+    const LONG w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth=w; bmi.bmiHeader.biHeight=-h;
+    bmi.bmiHeader.biPlanes=1; bmi.bmiHeader.biBitCount=32;
+    void* data=nullptr;
+    HBITMAP dib=CreateDIBSection(dc,&bmi,DIB_RGB_COLORS,&data,nullptr,0);
+    Check(dib && data,"create status capture DIB");
+    const auto old=SelectObject(dc,dib);
+    Check(BitBlt(dc,0,0,w,h,screen,bounds.left,bounds.top,SRCCOPY|CAPTUREBLT),"capture actual composed status bar");
+    BITMAPFILEHEADER file{};
+    file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(BITMAPINFOHEADER);
+    file.bfSize=file.bfOffBits+w*h*4;
+    std::ofstream output(path,std::ios::binary);
+    output.write(reinterpret_cast<const char*>(&file),sizeof(file));
+    output.write(reinterpret_cast<const char*>(&bmi.bmiHeader),sizeof(BITMAPINFOHEADER));
+    output.write(static_cast<const char*>(data),w*h*4);
+    Check(output.good(),"save actual composition screenshot");
+    const auto* pixels=static_cast<const std::uint32_t*>(data);
+    std::vector<std::uint32_t> result(pixels,pixels+w*h);
+    SelectObject(dc,old);DeleteObject(dib);DeleteDC(dc);ReleaseDC(nullptr,screen);
+    return result;
+}
+int StatusBarPreview() {
+    if(!std::getenv("GITHUB_ACTIONS"))return 1;
+    wchar_t runner[32768]{};
+    const DWORD length=GetEnvironmentVariableW(L"LUME_STATUS_BAR_PREVIEW",runner,ARRAYSIZE(runner));
+    Check(length&&length<ARRAYSIZE(runner),"explicit runner screenshot output");
+    Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize status preview COM");
+    std::filesystem::create_directories(runner);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    MONITORINFO info{sizeof(info)};Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status monitor");
+    const auto bg=Window(L"GlimmStatusBackdropFixture",info.rcWork);
+    SetWindowLongPtrW(bg,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(BackdropProcedure));
+    ShowWindow(bg,SW_SHOWNOACTIVATE);UpdateWindow(bg);Pump(100);
+    {
+        TopStatusBar status;
+        DisplayMonitor monitor;monitor.bounds=monitor.work=info.rcWork;monitor.primary=true;monitor.device=L"fixture-light-dark";
+        TopStatusLabels sample;sample.networkAvailable=sample.wifiConnected=true;sample.audioAvailable=true;sample.volume=65;
+        sample.batteryAvailable=true;sample.batteryPercent=83;
+        std::vector<TopStatusBar::Action> clicks;
+        Check(status.Apply(GetModuleHandleW(nullptr),{monitor},false,false,
+            [&](TopStatusBar::Action action,HWND,RECT){clicks.push_back(action);},[&](HWND){return sample;}),"show current native status presentation");
+        status.Observe({});
+        HWND bar=nullptr;
+        EnumThreadWindows(GetCurrentThreadId(),[](HWND hwnd,LPARAM data)->BOOL{
+            wchar_t name[64]{};GetClassNameW(hwnd,name,64);
+            if(!wcscmp(name,L"GlimmTopStatusBar")){*reinterpret_cast<HWND*>(data)=hwnd;return FALSE;}return TRUE;
+        },reinterpret_cast<LPARAM>(&bar));
+        Check(bar&&IsWindowVisible(bar),"current bar visible");
+        RECT bounds{};GetWindowRect(bar,&bounds);
+        const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+        Check(width*96/GetDpiForWindow(bar)>=700&&height>=20,"status bar fits runner monitor");
+        for(int phase=0;phase<4;++phase){
+            SetWindowLongPtrW(bg,GWLP_USERDATA,phase);InvalidateRect(bg,nullptr,TRUE);UpdateWindow(bg);Pump(150);DwmFlush();
+            SendMessageW(bar,WM_TIMER,1,0);Pump(200);DwmFlush();SendMessageW(bar,WM_TIMER,1,0);Pump(120);DwmFlush();
+            const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":phase==2?L"mixed.bmp":L"cross-boundary.bmp"),bounds);
+            const auto pixelAt=[&](LONG x,LONG y){const auto p=pixels[(y-bounds.top)*width+x-bounds.left];return RGB((p>>16)&255,(p>>8)&255,p&255);};
+            const POINT gap{bounds.left+width*3/4,bounds.top+1};
+            const auto expected=StatusBackdropColor(phase,StatusBackdropTile(phase,gap.x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+            const auto actual=pixelAt(gap.x,gap.y);
+            Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2&&abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2&&
+                abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"clear margin preserves real backdrop pixels");
+            unsigned contrastPixels=0,inkPixels=0;
+            for(LONG y=bounds.top+5;y<bounds.bottom-4;y+=2)for(LONG x=bounds.right-180;x<bounds.right-16;x+=2){
+                const auto pixel=pixelAt(x,y);const auto background=StatusBackdropColor(phase,StatusBackdropTile(phase,x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+                if(abs(int(GetRValue(pixel))-int(GetRValue(background)))>40)++contrastPixels;
+                const auto near=[&](int r,int g,int b){return abs(int(GetRValue(pixel))-r)<=10&&abs(int(GetGValue(pixel))-g)<=10&&abs(int(GetBValue(pixel))-b)<=10;};
+                if(near(22,24,28)||near(250,250,250))++inkPixels;
+            }
+            Check(contrastPixels>10&& (phase!=3||inkPixels>10),"real native status ink contrasts with background");
+        }
+        const auto region=CreateRectRgn(0,0,0,0);Check(region&&GetWindowRgn(bar,region)!=ERROR,"native hit region readback");
+        Check(!PtInRegion(region,width/2,height/2),"central region stays genuinely pass-through");
+        for(LONG x=width-10;x>width/2;x-=2){
+            if(!PtInRegion(region,x,height/2))continue;
+            SendMessageW(bar,WM_LBUTTONDOWN,0,MAKELPARAM(x,height/2));SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(x,height/2));
+        }
+        DeleteObject(region);
+        for(const auto action:{TopStatusBar::Action::Clock,TopStatusBar::Action::Tray,TopStatusBar::Action::Controls,TopStatusBar::Action::Input,
+                               TopStatusBar::Action::Volume,TopStatusBar::Action::Battery,TopStatusBar::Action::Network})
+            Check(std::find(clicks.begin(),clicks.end(),action)!=clicks.end(),"each status control has its own action");
+        status.Stop();
+    }
+    DestroyWindow(bg);CoUninitialize();std::puts("Current top status bar contrast and transparency verified");return 0;
+}
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
+    if(argc>1&&wcscmp(argv[1],L"--status-preview")==0)return StatusBarPreview();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && wcscmp(argv[1], L"--live-material") == 0) return LiveMaterial();
     if (argc > 1 && wcscmp(argv[1], L"--live-idle") == 0) return LiveIdle(false);

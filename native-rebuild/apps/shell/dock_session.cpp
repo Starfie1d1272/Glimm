@@ -1623,7 +1623,13 @@ struct DockSession::Impl {
                         // Native language settings are the safe initial
                         // entry; do not inject Win+Space and cycle layouts.
                         ShellExecuteW(owner,L"open",L"ms-settings:regionlanguage",nullptr,nullptr,SW_SHOWNORMAL);
-                    } else ShellExecuteW(owner,L"open",L"ms-settings:dateandtime",nullptr,nullptr,SW_SHOWNORMAL);
+                    } else {
+                        const wchar_t* page=L"ms-settings:dateandtime";
+                        if(action==TopStatusBar::Action::Network)page=L"ms-settings:network-status";
+                        if(action==TopStatusBar::Action::Volume)page=L"ms-settings:sound";
+                        if(action==TopStatusBar::Action::Battery)page=L"ms-settings:powersleep";
+                        ShellExecuteW(owner,L"open",page,nullptr,nullptr,SW_SHOWNORMAL);
+                    }
                 }
             },[this](HWND owner) {
                 return options.verification?TopStatusLabels{}:controlCenter.RefreshStatus(instance,owner,ControlCenterLook());
