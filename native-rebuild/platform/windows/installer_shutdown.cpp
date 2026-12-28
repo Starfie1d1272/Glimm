@@ -217,6 +217,14 @@ bool PortablePreview(const fs::path& directory) {
         fs::is_regular_file(directory / L"LumeGlass.dll", error) && !error;
 }
 }
+bool SafeGlimmPayloadDestination(const fs::path& requested) {
+    auto directory = requested.lexically_normal();
+    if (directory.filename().empty() && directory != directory.root_path()) directory = directory.parent_path();
+    if (!directory.is_absolute() || directory == directory.root_path()) return false;
+    const auto attributes = GetFileAttributesW(directory.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT) && SafePayloadDestination(directory);
+}
 InstallDirectoryCheck CheckGlimmInstallDirectory(const fs::path& requested) {
     using Result = InstallDirectoryCheck;
     auto directory = requested.lexically_normal();
@@ -240,7 +248,7 @@ InstallDirectoryCheck CheckGlimmInstallDirectory(const fs::path& requested) {
         if (first != fs::directory_iterator{} &&
             (!GlimmExecutable(directory / L"Glimm.exe") ||
              (registration != PathRegistration::Valid && !PortablePreview(directory)))) return Result::InvalidDirectory;
-        if (!SafePayloadDestination(directory)) return Result::InvalidDirectory;
+        if (!SafeGlimmPayloadDestination(directory)) return Result::InvalidDirectory;
     }
     fs::path data;
     const auto profile = ReadRegisteredPath(L"DataDirectory", data);

@@ -67,6 +67,8 @@ english.WrongFolder=Choose an empty dedicated Glimm folder or the verified exist
 chinesesimp.WrongFolder=请选择空的 Glimm 专用文件夹，或已验证的 Glimm 原安装目录。
 english.ProfileUnavailable=Setup could not verify the recorded Glimm data directory. Restore access to your data and retry.
 chinesesimp.ProfileUnavailable=无法核实 Glimm 已记录的数据目录。请恢复对数据的访问后重试。
+english.UninstallPayloadLinked=Glimm program files point outside the installation directory. Restore the original program folders before uninstalling.
+chinesesimp.UninstallPayloadLinked=Glimm 程序文件指向安装目录之外。请恢复原程序文件夹后再卸载。
 english.UninstallRecovery=Open Glimm and exit from its tray after restoring the Windows taskbar; then try uninstalling again. Your data has been kept.
 chinesesimp.UninstallRecovery=请打开 Glimm 并恢复 Windows 任务栏，然后从系统托盘退出，再重试卸载。你的数据已保留。
 english.UninstallStartup=Could not clear Glimm startup registration. Open Glimm, turn off startup in Settings, exit, and try again.
@@ -344,6 +346,8 @@ begin
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then Exit;
   if Code = 4 then
     SuppressibleMsgBox(CustomMessage('UninstallRecovery'), mbError, MB_OK, IDOK)
+  else if Code = 6 then
+    SuppressibleMsgBox(CustomMessage('UninstallPayloadLinked'), mbError, MB_OK, IDOK)
   else
     SuppressibleMsgBox(CustomMessage('UninstallStartup'), mbError, MB_OK, IDOK);
   Abort;

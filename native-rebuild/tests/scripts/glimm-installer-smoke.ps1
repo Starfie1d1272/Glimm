@@ -110,6 +110,16 @@ try {
         throw 'Legacy notification bookkeeping was not replaced with Glimm identity.'
     }
     Assert-Payload
+    if ((Get-ItemProperty -LiteralPath $productKey).DataDirectory -ne $profile) {
+        throw 'Existing profile path was not preserved.'
+    }
+    if (Get-ItemProperty -LiteralPath $runKey -Name GlazeNook -ErrorAction SilentlyContinue) {
+        throw 'Installer enabled startup without consent.'
+    }
+    $exe = Join-Path $program 'Glimm.exe'
+    $marker = Join-Path $program 'user-owned.txt'
+    Set-Content -LiteralPath $marker -Value 'must survive upgrade and uninstall'
+    New-ItemProperty -Path $runKey -Name GlazeNook -Value ('"' + $exe + '" --tray-only') -PropertyType String -Force | Out-Null
     # A real installed root is owned, but its payload subtrees must not redirect
     # setup into an unrelated directory.
     $ui = Join-Path $program 'ui'
@@ -124,21 +134,21 @@ try {
         New-Item -ItemType Junction -Path $ui -Target $outsideUi | Out-Null
         Invoke-Setup -ExpectedExit 7 -LogName 'nested-ui-junction.log'
         if ((Get-FileHash -LiteralPath $outsideSentinel).Hash -ne $outsideHash) { throw 'Setup followed a nested UI junction.' }
+        $unsafePreparation = Start-Process -FilePath $exe -ArgumentList '--prepare-uninstall' -PassThru -Wait
+        if ($unsafePreparation.ExitCode -ne 6 -or !(Get-ItemProperty -LiteralPath $runKey -Name GlazeNook)) {
+            throw 'Uninstall preparation accepted a linked payload or removed startup.'
+        }
+        $unsafeUninstaller = (Get-ChildItem -LiteralPath $program -Filter 'unins*.exe' | Select-Object -First 1).FullName
+        $unsafeRemoval = Start-Process -FilePath $unsafeUninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+        if ($unsafeRemoval.ExitCode -eq 0 -or !(Test-Path -LiteralPath $exe) -or
+            !(Get-ItemProperty -LiteralPath $runKey -Name GlazeNook) -or
+            (Get-FileHash -LiteralPath $outsideSentinel).Hash -ne $outsideHash) { throw 'Uninstall followed a linked payload.' }
     } finally {
         if (Test-Path -LiteralPath $ui) { [IO.Directory]::Delete($ui) }
         Move-Item -LiteralPath $heldUi -Destination $ui
     }
     Assert-Payload
-    if ((Get-ItemProperty -LiteralPath $productKey).DataDirectory -ne $profile) {
-        throw 'Existing profile path was not preserved.'
-    }
-    if (Get-ItemProperty -LiteralPath $runKey -Name GlazeNook -ErrorAction SilentlyContinue) {
-        throw 'Installer enabled startup without consent.'
-    }
-    $exe = Join-Path $program 'Glimm.exe'
-    $marker = Join-Path $program 'user-owned.txt'
-    Set-Content -LiteralPath $marker -Value 'must survive upgrade and uninstall'
-    New-ItemProperty -Path $runKey -Name GlazeNook -Value ('"' + $exe + '" --tray-only') -PropertyType String -Force | Out-Null
+
     New-Item -Path $oldNotifyKey -Force | Out-Null
     New-ItemProperty -Path $oldNotifyKey -Name Enabled -Value 0 -PropertyType DWord | Out-Null
     # Windows may keep real hook images mapped in applications after Glimm

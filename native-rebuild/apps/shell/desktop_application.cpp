@@ -38,6 +38,7 @@
 #include "core/taskbar/taskbar_store.h"
 #include "platform/windows/application_settings/application_settings_ports.h"
 #include "platform/windows/application_settings/startup_task.h"
+#include "platform/windows/installer_shutdown.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "apps/shell/island_adapter.h"
 #include "apps/shell/island_media_adapter.h"
@@ -1641,6 +1642,11 @@ int RunDesktopApplication(HINSTANCE instance){
     }
     if (launch.kind == ShellLaunchKind::PrepareUninstall) {
         const auto finish = [&](int code) { ReleaseMutex(singleton); CloseHandle(singleton); return code; };
+        // Inno's registered-file removal must not follow a payload directory
+        // that was redirected after installation. Check before any startup
+        // mutation, using the same boundary as the installer preflight.
+        const auto executable = ApplicationSettingsExecutablePath();
+        if (executable.empty() || !SafeGlimmPayloadDestination(std::filesystem::path(executable).parent_path())) return finish(6);
         // Do not destroy the only recovery path after an abnormal shutdown.
         // Reuse the same journal codec as the normal taskbar controller; it
         // resolves ownership, including stale HWNDs, on launch and normal exit.
