@@ -246,13 +246,13 @@ int main() {
         RunningApp second{chrome, "Profile 2", false, 30, {30}, "Chrome"};
         second.comparisonIdentity = "resource-two";
         RunningApp pwa{chrome, "PWA", false, 40, {40}, "Chrome._crx_example"};
-        const auto items = DockItems({shortcut, chrome}, {profile, {chrome, "Chrome"}},
+        const auto profileItems = DockItems({shortcut, chrome}, {profile, {chrome, "Chrome"}},
                                     {ordinary, first, second, pwa}, key);
-        const auto pin = std::find_if(items.begin(), items.end(), [&](const auto& item) { return item.path == shortcut; });
-        Check(pin != items.end() && pin->running && pin->appId == "Chrome" && pin->comparisonIdentity == "resource-one",
+        const auto pin = std::find_if(profileItems.begin(), profileItems.end(), [&](const auto& item) { return item.path == shortcut; });
+        Check(pin != profileItems.end() && pin->running && pin->appId == "Chrome" && pin->comparisonIdentity == "resource-one",
               "profile shortcut groups only the exact resource and keeps its real launch AUMID");
-        Check(std::count_if(items.begin(), items.end(), [](const auto& item) { return item.kind == Kind::Running; }) == 2 &&
-              std::any_of(items.begin(), items.end(), [](const auto& item) { return item.comparisonIdentity == "resource-two"; }),
+        Check(std::count_if(profileItems.begin(), profileItems.end(), [](const auto& item) { return item.kind == Kind::Running; }) == 2 &&
+              std::any_of(profileItems.begin(), profileItems.end(), [](const auto& item) { return item.comparisonIdentity == "resource-two"; }),
               "other profile and PWA retain separate running identities");
         Check(ProgramKey(chrome, "Chrome", key, "resource-one") != ProgramKey(chrome, "Chrome", key, "resource-two") &&
               ProgramKey(chrome, "Chrome", key) != ProgramKey(chrome, "Chrome", key, "resource-one"),
