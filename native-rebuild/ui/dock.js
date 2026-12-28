@@ -41,12 +41,12 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animationAvailable','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarRunning','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animationAvailable','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','mirrorTaskbarPins','hiddenTaskbarPinsCount','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarRunning','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
     ['enabled','running','saved','reflection','systemTray'].every(key=>typeof message[key]==='boolean')&&
-    ['showNotificationArea','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarRunning'].every(key=>!Object.hasOwn(message,key)||typeof message[key]==='boolean')&&
+    ['showNotificationArea','mirrorTaskbarPins','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarRunning'].every(key=>!Object.hasOwn(message,key)||typeof message[key]==='boolean')&&
     (message.screen===undefined||inRange(message.screen,0,64))&&
     (message.screenCount===undefined||inRange(message.screenCount,0,64))&&
     (!Object.hasOwn(message,'screenNames')||validScreenNames(message.screenNames,message.screenCount))&&
@@ -71,6 +71,7 @@ export function validDockState(message) {
     (message.launchpadRemoved===undefined||count(message.launchpadRemoved))&&
     inRange(message.position,0,100)&&inRange(message.bottomOffset,0,160)&&inRange(message.iconSpacing,4,24)&&
     count(message.pinned)&&count(message.added)&&
+    (message.hiddenTaskbarPinsCount===undefined||inRange(message.hiddenTaskbarPinsCount,0,1000))&&
     (message.visibleItems===undefined||count(message.visibleItems)) &&
     (message.layersVisible===undefined||typeof message.layersVisible==='boolean') &&
     (message.missingIcons===undefined||count(message.missingIcons)) &&
@@ -263,6 +264,8 @@ export function dockPage(state,tab='dock') {
     (systemTrayAvailable?`<div class="setting-row"><label>${t('控制中心','Control center')}</label>${toggle(state.dock.systemTray,t('控制中心','Control center'),'dock-system-tray',disabled)}</div>`:'')+
     `<div class="setting-row"><label>${t('系统托盘','System tray')}</label>${toggle(state.dock.showNotificationArea??true,t('系统托盘','System tray'),'dock-show-notification-area',disabled)}</div>`+
     `<div class="setting-row"><label>${t('接管系统任务栏','Replace Windows taskbar')}</label>${toggle(state.dock.replaceTaskbar??false,t('接管系统任务栏','Replace Windows taskbar'),'dock-replace-taskbar',disabled)}</div>`+
+    `<div class="setting-row" data-dock-native-pins${state.dock.replaceTaskbar?'':' hidden'}><label>${t('显示系统任务栏固定项','Show Windows taskbar pins')}</label>${toggle(state.dock.mirrorTaskbarPins??true,t('显示系统任务栏固定项','Show Windows taskbar pins'),'dock-mirror-taskbar-pins',disabled)}</div>`+
+    `<div class="setting-row" data-dock-restore-pins${state.dock.replaceTaskbar&&state.dock.mirrorTaskbarPins&&(state.dock.hiddenTaskbarPinsCount??0)>0?'':' hidden'}><label>${t('隐藏的系统固定项','Hidden Windows pins')}</label><button type="button" class="btn" data-action="dock-restore-taskbar-pins" ${disabled?'disabled':''}>${t('恢复全部','Restore all')}</button></div>`+
     `<div class="setting-row"><label>${t('为 Dock 预留空间','Reserve space for the Dock')}</label>${toggle(state.dock.reserveWorkArea??false,t('为 Dock 预留空间','Reserve space for the Dock'),'dock-reserve-work-area',disabled)}</div>`,t('显示','Display'))+
     settingsGroup(`<div class="setting-row"><label>${t('顶部状态栏','Top status bar')}</label>${toggle(state.dock.topStatusBar??false,t('顶部状态栏','Top status bar'),'dock-top-status-bar',disabled)}</div>`+
     `<div class="setting-row" data-dock-top-reserve${state.dock.topStatusBar?'':' hidden'}><label>${t('为顶部栏预留空间','Reserve space for the top bar')}</label>${toggle(state.dock.topStatusBarReserve??true,t('为顶部栏预留空间','Reserve space for the top bar'),'dock-top-status-bar-reserve',disabled)}</div>`+
@@ -376,6 +379,14 @@ export function syncDockControls(root,state) {
       button.setAttribute('aria-checked',String(!!value));syncSettingsControlBusy(button,disabled);
     });
   }
+  const nativePins=root.querySelector('[data-dock-native-pins]');if(nativePins)nativePins.hidden=!state.dock.replaceTaskbar;
+  root.querySelectorAll('[data-action="dock-mirror-taskbar-pins"]').forEach(button=>{
+    const shown=state.dock.mirrorTaskbarPins??true;
+    button.classList.toggle('checked',shown);button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
+  });
+  const restorePins=root.querySelector('[data-dock-restore-pins]');
+  if(restorePins)restorePins.hidden=!state.dock.replaceTaskbar||!(state.dock.mirrorTaskbarPins??true)||!(state.dock.hiddenTaskbarPinsCount??0);
+  const restorePinButton=root.querySelector('[data-action="dock-restore-taskbar-pins"]');if(restorePinButton)syncSettingsControlBusy(restorePinButton,disabled);
   const topReserve=root.querySelector('[data-dock-top-reserve]');if(topReserve)topReserve.hidden=!state.dock.topStatusBar;
   const reset=root.querySelector('[data-action="dock-reset"]');if(reset)syncSettingsControlBusy(reset,disabled);
   root.querySelectorAll('[data-action="dock-summon-enabled"]').forEach(button=>{

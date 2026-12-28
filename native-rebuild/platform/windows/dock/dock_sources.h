@@ -15,6 +15,20 @@ bool IsWindowsSettings(const std::string& path);
 // Files and folders on the user and public desktops, excluding hidden and
 // system entries such as desktop.ini. Paths are normalized UTF-8.
 std::vector<std::string> DesktopPaths();
+// Readable legacy TaskBar links, sorted by path; never edit Windows pins.
+std::vector<std::string> TaskbarPinnedPathsIn(std::wstring_view folder);
+bool IsNativeTaskbarPath(const std::string& path);
+struct NativePinSnapshot {
+    dock::NativePins pins;
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> revisions;
+};
+std::optional<NativePinSnapshot> ReadNativeTaskbarPins(const NativePinSnapshot& previous = {});
+std::optional<NativePinSnapshot> ReadNativeTaskbarPinsIn(std::wstring_view folder,
+                                                        const NativePinSnapshot& previous = {});
+// Copy an explicitly selected shortcut into Glimm's own storage, without
+// resolving away its original app identity, icon or launch arguments.
+std::optional<std::string> CopyTaskbarPin(const std::string& source, std::wstring_view destinationFolder);
+
 // The program a shortcut starts, or the path itself for anything else.
 dock::ProgramIdentity ShortcutIdentity(const std::string& path);
 std::string ShortcutTarget(const std::string& path);

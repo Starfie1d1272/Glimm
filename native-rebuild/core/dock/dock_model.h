@@ -142,6 +142,8 @@ enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Windo
 struct ProgramIdentity {
     std::string path, appId;  // Exact Windows AppUserModelID in UTF-8.
     std::string name, iconPath;  // Display metadata only. Launch the original pin, including any arguments.
+    std::string launchVariant; // Meaningful shortcut arguments, not Shell bookkeeping.
+    bool launchVariantKnown = true;
 };
 std::string ProgramKey(std::string_view path, std::string_view appId, const TextKey& pathKey);
 struct RunningApp {
@@ -183,6 +185,8 @@ struct Item {
     std::vector<std::uint64_t> animationWindows;
     std::vector<std::string> collectionPrograms;  // resolved targets, including apps that have not started yet
     std::string appId, iconPath, fallbackIconPath;
+    bool taskbarMirror = false; // Projection only, not in Preferences::pinned.
+    bool launchOnly = false;   // Shared window identity cannot identify a specific launch variant.
 };
 // Items the user can drag to a new place, and drag off the Dock to remove.
 bool Movable(const Item&);
@@ -202,14 +206,22 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
                             bool lumeVisible = true, int lumePosition = 0,
                             std::string_view lumePath = {}, bool systemTray = false, bool showRunning = true,
                             bool runningPreview = false);
+using NativePins = std::vector<std::pair<std::string, ProgramIdentity>>;
+using DefaultRegistrations = std::map<std::string, ProgramIdentity>;
+// Stable launch equivalence for manual and mirrored pins. Never infer app
+// identity from shared executable paths or collapse different launch variants.
+bool SamePinLaunch(std::string_view leftPath, const ProgramIdentity& left, std::string_view rightPath,
+                   const ProgramIdentity& right, const DefaultRegistrations&, const TextKey& pathKey);
 std::vector<Item> DockItemsFor(const Preferences&, const std::vector<ProgramIdentity>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             std::string_view lumePath = {}, bool managerOpen = false,
-                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets = {});
+                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets = {},
+                            const NativePins& nativePins = {}, const DefaultRegistrations& registered = {});
 
 enum class Change { Invalid, Unchanged, Changed, Limit };
 Change Pin(Preferences&, std::string_view path, const TextKey& pathKey);
 Change Unpin(Preferences&, std::string_view path, const TextKey& pathKey);
+Change HideTaskbarPin(Preferences&, std::string_view path, const TextKey& pathKey);
 bool IsPinned(const Preferences&, std::string_view path, const TextKey& pathKey);
 Change Add(Preferences&, const std::vector<std::string>& paths, const TextKey& pathKey);
 Change RemoveAdded(Preferences&, std::string_view path, const TextKey& pathKey);
