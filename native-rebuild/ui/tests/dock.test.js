@@ -90,7 +90,7 @@ test('dock state reducer tracks saving, results and errors',()=>{
   let state=reduce(initialState(),{type:'request',scope:'dock',key:'enabled',value:true});
   assert.equal(state.dockStatus,'saving');
   state=reduce(state,{type:'host',message:snapshot({enabled:true,running:true,pinned:2,result:'applied',saved:true,loadStatus:'loaded'})});
-  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animationAvailable:true,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,replaceTaskbar:false,reserveWorkArea:false,topStatusBar:false,topStatusBarReserve:true,topStatusBarRunning:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
+  assert.equal(state.dockStatus,'saved');assert.deepEqual(state.dock,{screen:1,screenCount:1,enabled:true,running:true,material:'liquid-glass',reflection:false,reflectionRatio:50,reflectionTransparency:50,showRunning:true,runningPreview:false,animationAvailable:true,animation:false,animateRestore:true,animateLaunch:true,animateClose:true,animationDuration:400,showStartMenu:true,launchpadEnabled:true,edge:'bottom',systemTray:false,showNotificationArea:true,mirrorTaskbarPins:true,hiddenTaskbarPinsCount:0,replaceTaskbar:false,reserveWorkArea:false,topStatusBar:false,topStatusBarReserve:true,topStatusBarRunning:false,summonEnabled:false,summonMode:'shortcut',summonShortcutCode:0,summonHotkeyRegistered:false,iconScale:100,position:50,positionMode:'center',positionOffset:0,bottomOffset:0,iconSpacing:10,launchpadScale:100,launchpadIconScale:100,pinned:2,added:0});
   state=reduce(state,{type:'host',message:snapshot({error:'limit'})});
   assert.equal(state.dockStatus,'error');assert.match(dockStatus(state),/上限/);
   assert.equal(reduce(initialState(),{type:'unavailable',scope:'all'}).dockStatus,'unavailable');
@@ -144,6 +144,27 @@ test('Dock system tray uses independent confirmed settings and a boolean wire co
   assert.equal(bridge.send('dock','showNotificationArea',false),true);
   assert.equal(bridge.send('dock','showNotificationArea','false'),false);
   assert.deepEqual(sent,['v1|dock|showNotificationArea|true','v1|dock|showNotificationArea|false']);
+});
+
+test('Windows taskbar pin projection has an independent confirmed switch and restore action',()=>{
+  const old=reduce(initialState(),{type:'host',message:snapshot()});
+  assert.equal(old.dock.mirrorTaskbarPins,true);
+  assert.equal(old.dock.hiddenTaskbarPinsCount,0);
+  const received=snapshot({replaceTaskbar:true,mirrorTaskbarPins:true,hiddenTaskbarPinsCount:2});
+  assert.equal(validHostMessage(received),true);
+  assert.equal(validHostMessage(snapshot({mirrorTaskbarPins:'true'})),false);
+  assert.equal(validHostMessage(snapshot({hiddenTaskbarPinsCount:-1})),false);
+  const active=reduce(old,{type:'host',message:received});
+  assert.match(dockPage(active,'settings'),/data-dock-native-pins>/);
+  assert.match(dockPage(active,'settings'),/data-dock-restore-pins>/);
+  const off=reduce(active,{type:'host',message:snapshot({replaceTaskbar:false,mirrorTaskbarPins:true,hiddenTaskbarPinsCount:2})});
+  assert.match(dockPage(off,'settings'),/data-dock-native-pins hidden>/);
+  assert.match(dockPage(off,'settings'),/data-dock-restore-pins hidden>/);
+  const sent=[],bridge=createBridge({postMessage:value=>sent.push(value)});
+  assert.equal(bridge.send('dock','mirrorTaskbarPins',false),true);
+  assert.equal(bridge.send('dock','mirrorTaskbarPins','false'),false);
+  assert.equal(bridge.send('dock','restoreTaskbarPins'),true);
+  assert.deepEqual(sent,['v1|dock|mirrorTaskbarPins|false','v1|dock|restoreTaskbarPins']);
 });
 
 test('Dock running-area changes wait for acknowledgement, preserve failures and reset on confirmation',()=>{

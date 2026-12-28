@@ -525,6 +525,30 @@ std::string ProgramKey(std::string_view path, std::string_view appId, const Text
     return appId.empty() ? pathKey(path) : "app:" + std::string(appId);
 }
 
+namespace {
+std::string StablePinKey(std::string_view path, const ProgramIdentity& identity,
+                         const DefaultRegistrations& registered, const TextKey& pathKey) {
+    const auto target = identity.path.empty() ? path : std::string_view(identity.path);
+    if (!identity.appId.empty()) return ProgramKey(target, identity.appId, pathKey);
+    if (identity.launchVariantKnown && identity.launchVariant.empty()) {
+        const auto found = registered.find(pathKey(target));
+        if (found != registered.end() && !found->second.appId.empty())
+            return ProgramKey(target, found->second.appId, pathKey);
+    }
+    return pathKey(target);
+}
+}  // namespace
+
+bool SamePinLaunch(std::string_view leftPath, const ProgramIdentity& left, std::string_view rightPath,
+                   const ProgramIdentity& right, const DefaultRegistrations& registered, const TextKey& pathKey) {
+    if (!pathKey) return false;
+    const auto path = pathKey(leftPath);
+    if (!path.empty() && path == pathKey(rightPath)) return true;
+    if (!left.launchVariantKnown || !right.launchVariantKnown || left.launchVariant != right.launchVariant) return false;
+    const auto key = StablePinKey(leftPath, left, registered, pathKey);
+    return !key.empty() && key == StablePinKey(rightPath, right, registered, pathKey);
+}
+
 bool HasUnregisteredRunningPin(const std::set<std::string>& rawPins,
                                const std::map<std::string, ProgramIdentity>& registered,
                                const std::vector<RunningApp>& running, const TextKey& pathKey) {
@@ -544,7 +568,18 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         if (lumeVisible) items.push_back({Kind::Lume, std::string(lumePath), "Glimm", false, static_cast<std::size_t>(lumeSlot)});
     };
     std::map<std::string, const RunningApp*> runningByKey;
-    std::set<std::string> claimed, pairedLaunchers;
+    std::set<std::string> claimed, pairedLaunchers, ambiguousLaunches;
+    // Two deliberately different shortcuts using the same window identity
+    // are launchers, not reliable handles to a specific running profile.
+    std::map<std::string, ProgramIdentity> launches;
+    for (std::size_t i = 0; i < pinned.size(); ++i) {
+        const auto identity = i < targets.size() ? targets[i] : ProgramIdentity{};
+        const auto key = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey);
+        if (key.empty()) continue;
+        const auto [first, inserted] = launches.emplace(key, identity);
+        if (!inserted && (!first->second.launchVariantKnown || !identity.launchVariantKnown ||
+                          first->second.launchVariant != identity.launchVariant)) ambiguousLaunches.insert(key);
+    }
     for (const auto& app : running) runningByKey.emplace(ProgramKey(app.executable, app.appId, pathKey), &app);
     if (lumeVisible && !lumePath.empty()) claimed.insert(pathKey(lumePath));
     for (std::size_t i = 0; i < pinned.size(); ++i) {
@@ -552,12 +587,15 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         const auto identity = i < targets.size() ? targets[i] : ProgramIdentity{};
         const auto target = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey);
         const auto app = runningByKey.find(target);
-        const bool live = !target.empty() && app != runningByKey.end();
+        const bool launchOnly = identity.requiresOriginalLaunch || !identity.launchVariantKnown ||
+            (identity.appId.empty() && !identity.launchVariant.empty()) || ambiguousLaunches.count(target) != 0;
+        const bool live = !launchOnly && !target.empty() && app != runningByKey.end();
         if (live) claimed.insert(target);
         const auto& label = identity.name.empty() && live ? app->second->name : identity.name;
         items.push_back({Kind::Pinned, pinned[i], ProgramName(pinned[i], label), live, i});
         auto& item = items.back();
         item.target = identity.path;
+        item.launchOnly = launchOnly;
         item.appId = identity.appId;
         item.iconPath = identity.iconPath;
         if (live && !item.appId.empty()) {
@@ -569,7 +607,7 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
     // Match launchers to their UI process for activation and the running dot.
     // This match does not remove the app from the separate running section.
     for (auto& item : items) {
-        if (item.kind != Kind::Pinned || item.running || !item.appId.empty()) continue;
+        if (item.kind != Kind::Pinned || item.running || item.launchOnly || !item.appId.empty()) continue;
         const auto target = pathKey(item.target.empty() ? item.path : item.target);
         for (const auto& app : running) {
             if (!app.appId.empty()) continue;
@@ -633,7 +671,8 @@ void AppendWindows(std::vector<Item>& items, const std::vector<ProgramWindow>& w
 std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<ProgramIdentity>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             std::string_view lumePath, bool managerOpen,
-                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets) {
+                            const std::map<std::string, std::vector<ProgramIdentity>>& collectionTargets,
+                            const NativePins& nativePins, const DefaultRegistrations& registered) {
     auto openApps = running;
     // Window enumeration excludes our own process so resident widgets never
     // become running apps. Add only the open manager, even if its pin is hidden.
@@ -641,11 +680,54 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<Progr
         std::none_of(openApps.begin(), openApps.end(), [&](const auto& app) {
             return app.appId.empty() && pathKey(app.executable) == pathKey(lumePath);
         })) openApps.push_back({std::string(lumePath), "Glimm"});
-    auto items = DockItems(prefs.pinned, targets, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
+    auto pins = prefs.pinned;
+    auto identities = targets;
+    identities.resize(pins.size());
+    if (prefs.replaceTaskbar && prefs.mirrorTaskbarPins && pathKey) {
+        std::set<std::string> hidden;
+        for (const auto& path : prefs.hiddenTaskbarPins) hidden.insert(pathKey(path));
+        for (const auto& [path, identity] : nativePins) {
+            if (pins.size() >= MaxPinned) break;
+            const auto key = pathKey(path);
+            if (key.empty() || hidden.count(key)) continue;
+            if (prefs.lumeVisible && SamePinLaunch(lumePath, {std::string(lumePath)}, path, identity, registered, pathKey)) continue;
+            bool duplicate = false;
+            for (std::size_t i = 0; i < pins.size(); ++i)
+                if (SamePinLaunch(pins[i], identities[i], path, identity, registered, pathKey)) {
+                    duplicate = true;
+                    break;
+                }
+            if (duplicate) continue;
+            pins.push_back(path);
+            auto resolved = identity;
+            // No-ID ordinary shortcuts may use the same proven default
+            // registration; an argument-bearing variant never inherits it.
+            if (resolved.appId.empty() && resolved.launchVariantKnown && resolved.launchVariant.empty()) {
+                const auto found = registered.find(pathKey(resolved.path));
+                if (found != registered.end()) resolved.appId = found->second.appId;
+            }
+            identities.push_back(std::move(resolved));
+        }
+    }
+    // A non-default launch with the registered ordinary app's ID cannot
+    // select that profile/window reliably, even when it is the only pin.
+    for (auto& identity : identities) {
+        if (identity.launchVariant.empty() || identity.appId.empty()) continue;
+        const auto known = registered.find(pathKey(identity.path));
+        if (known != registered.end() && known->second.appId == identity.appId)
+            identity.requiresOriginalLaunch = true;
+    }
+    auto items = DockItems(pins, identities, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
                            SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview);
+    for (auto& item : items) {
+        if (item.kind == Kind::Pinned && item.orderIndex >= prefs.pinned.size()) {
+            item.taskbarMirror = true;
+            item.orderIndex = static_cast<std::size_t>(-1);
+        }
+    }
     if (prefs.animation) {
         for (auto& item : items) {
-            if (item.kind != Kind::Pinned && item.kind != Kind::Running && item.kind != Kind::Lume) continue;
+            if (item.launchOnly || (item.kind != Kind::Pinned && item.kind != Kind::Running && item.kind != Kind::Lume)) continue;
             const auto key = ProgramKey(!item.runningProgram.empty() ? item.runningProgram :
                                         !item.target.empty() ? item.target : item.path, item.appId, pathKey);
             const auto found = std::find_if(openApps.begin(), openApps.end(),
@@ -704,6 +786,15 @@ void KeepControlCenterLast(std::vector<Item>& items) {
     items.erase(found);
     if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}, false});
     items.push_back(center);
+}
+
+Change HideTaskbarPin(Preferences& value, std::string_view path, const TextKey& pathKey) {
+    const auto normalized = organizer::NormalizeLocalPath(path);
+    if (!normalized || !pathKey || pathKey(*normalized).empty()) return Change::Invalid;
+    if (FindPath(value.hiddenTaskbarPins, *normalized, pathKey) != value.hiddenTaskbarPins.end()) return Change::Unchanged;
+    if (value.hiddenTaskbarPins.size() >= MaxOrder) return Change::Limit;
+    value.hiddenTaskbarPins.push_back(*normalized);
+    return Change::Changed;
 }
 
 Change Unpin(Preferences& value, std::string_view path, const TextKey& pathKey) {
@@ -956,7 +1047,7 @@ Change MoveFromDockCollection(Preferences& value, std::string_view id, std::stri
     return Change::Changed;
 }
 bool Movable(const Item& item) {
-    return item.kind == Kind::StartMenu || item.kind == Kind::Lume || item.kind == Kind::Pinned || item.kind == Kind::Running;
+    return !item.taskbarMirror && (item.kind == Kind::StartMenu || item.kind == Kind::Lume || item.kind == Kind::Pinned || item.kind == Kind::Running);
 }
 bool Removable(const Item& item) { return Movable(item); }
 std::string MotionKey(const Item& item) {

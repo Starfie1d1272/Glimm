@@ -130,7 +130,7 @@ std::size_t DockWindow::DropSlot(const std::vector<dock::Item>& items, float x, 
     // first pinned item (over the launchpad or Lume) the slot is 0.
     std::size_t slot = 0;
     for (std::size_t i = 0; i < items.size(); ++i) {
-        if (i == skip || items[i].kind != dock::Kind::Pinned) continue;
+        if (i == skip || items[i].kind != dock::Kind::Pinned || items[i].taskbarMirror) continue;
         const auto r = Slot(items, i, spacing);
         if (r.x + r.width / 2 < x) ++slot;
     }
@@ -388,7 +388,7 @@ struct DockWindow::Impl {
         for (const auto i : order) {
             if (i == skip) continue;
             if (movingRunning ? items[i].kind == dock::Kind::Running :
-                items[i].kind == dock::Kind::Lume || items[i].kind == dock::Kind::Pinned)
+                items[i].kind == dock::Kind::Lume || (items[i].kind == dock::Kind::Pinned && !items[i].taskbarMirror))
                 result.push_back(i);
         }
         return result;
@@ -414,7 +414,7 @@ struct DockWindow::Impl {
         if (pinningRunning) {
             result.erase(std::find(result.begin(), result.end(), dragged));
             const auto before = dropSlot < primary.size() ? std::find(result.begin(), result.end(), primary[dropSlot]) :
-                std::find_if(result.begin(), result.end(), [&](auto index) { return items[index].kind == dock::Kind::Separator; });
+                std::find_if(result.begin(), result.end(), [&](auto index) { return items[index].taskbarMirror || items[index].kind == dock::Kind::Separator; });
             result.insert(before, dragged);
             return result;
         }
@@ -423,7 +423,7 @@ struct DockWindow::Impl {
         std::size_t n = 0;
         for (auto& i : result) {
             const auto kind = items[i].kind;
-            if (running ? kind == dock::Kind::Running : kind == dock::Kind::Pinned || kind == dock::Kind::Lume)
+            if (running ? kind == dock::Kind::Running : (kind == dock::Kind::Pinned && !items[i].taskbarMirror) || kind == dock::Kind::Lume)
                 i = primary[n++];
         }
         return result;
@@ -440,7 +440,7 @@ struct DockWindow::Impl {
         for (std::size_t n = 0; n < order.size(); ++n) {
             const auto i = order[n];
             const auto kind = items[i].kind;
-            const bool pastPinned = kind == dock::Kind::Separator || kind == dock::Kind::Running ||
+            const bool pastPinned = items[i].taskbarMirror || kind == dock::Kind::Separator || kind == dock::Kind::Running ||
                                     kind == dock::Kind::Window || kind == dock::Kind::SystemTray ||
                                     kind == dock::Kind::NotificationArea;
             const bool gapAtLume = kind == dock::Kind::Lume && items[i].orderIndex == lastGapSlot;
@@ -448,7 +448,7 @@ struct DockWindow::Impl {
                 x += GapWidth();
                 gapPlaced = true;
             }
-            if (kind == dock::Kind::Pinned) ++pinned;
+            if (kind == dock::Kind::Pinned && !items[i].taskbarMirror) ++pinned;
             const float scale = motion[Key(items[i])].scale.value;
             const float width = ItemWidth(items[i], scale);
             layoutX[i] = x;

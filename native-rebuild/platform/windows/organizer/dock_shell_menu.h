@@ -30,7 +30,7 @@ inline constexpr bool ValidDockShellMenuOptions(DockShellMenuOptions options) {
          (DockShellMenuBit(options.material)&DockShellMenuMaterialBits));
 }
 
-inline bool AppendDockShellMenu(HMENU root,DockShellMenuOptions options,UINT commandBase) {
+inline bool AppendDockShellMenu(HMENU root,DockShellMenuOptions options,UINT commandBase,bool taskbarMirror=false) {
     using A=DockShellMenuAction;
     if(!ValidDockShellMenuOptions(options))return false;
     const auto menu=CreatePopupMenu();
@@ -42,8 +42,8 @@ inline bool AppendDockShellMenu(HMENU root,DockShellMenuOptions options,UINT com
     };
     bool ok=add(menu,A::Open,L"打开",L"Open")&&
         add(menu,A::Reveal,L"打开文件所在位置",L"Open file location")&&
-        add(menu,A::Pin,L"固定到 Dock",L"Pin to Dock")&&
-        add(menu,A::Unpin,L"从 Dock 移除",L"Remove from Dock")&&
+        add(menu,A::Pin,taskbarMirror?L"保留到 Dock":L"固定到 Dock",taskbarMirror?L"Keep in Dock":L"Pin to Dock")&&
+        add(menu,A::Unpin,taskbarMirror?L"从 Dock 隐藏":L"从 Dock 移除",taskbarMirror?L"Hide from Dock":L"Remove from Dock")&&
         add(menu,A::CloseWindow,L"关闭窗口",L"Close window")&&
         add(menu,A::RenameCollection,L"重命名集合",L"Rename collection")&&
         add(menu,A::DeleteCollection,L"删除集合",L"Delete collection")&&

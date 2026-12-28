@@ -2,12 +2,19 @@
 // isolated desktop. No input-desktop switch or running Lume is involved.
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/widget_ui/island_layout_registry.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include <objbase.h>
+#include <shobjidl.h>
+#include <propkey.h>
+#include <wrl/client.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <commctrl.h>
 #include <cstdio>
 #include <cstdlib>
@@ -234,12 +241,79 @@ int LiveMaterial() {
     std::printf("live Dock material layer passed: visible samples=%u\n", samples);
     return 0;
 }
+void NativeTaskbarMirrorProbe() {
+    using Microsoft::WRL::ComPtr;
+    wchar_t temp[MAX_PATH]{}, executable[32768]{};
+    Check(GetTempPathW(MAX_PATH, temp) != 0 && GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable)) != 0,
+          "resolve private TaskBar fixture paths");
+    const auto root = std::filesystem::path(temp) / (L"GlimmTaskbarMirrorProbe-" + std::to_wstring(GetCurrentProcessId()));
+    const auto pins = root / L"pins";
+    Check(std::filesystem::create_directories(pins), "create private TaskBar fixture");
+    const auto browser = root / L"msedge.exe";
+    std::ofstream(browser) << "fixture only; never executed";
+    const auto link = [&](const wchar_t* name, const wchar_t* target, const wchar_t* appId, const wchar_t* arguments) {
+        ComPtr<IShellLinkW> shortcut;
+        ComPtr<IPersistFile> file;
+        ComPtr<IPropertyStore> properties;
+        PROPVARIANT id{}; id.vt = VT_LPWSTR; id.pwszVal = const_cast<wchar_t*>(appId);
+        Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shortcut))) &&
+              SUCCEEDED(shortcut->SetPath(target)) && SUCCEEDED(shortcut->SetArguments(arguments)) &&
+              SUCCEEDED(shortcut->SetIconLocation(executable, 0)) && SUCCEEDED(shortcut.As(&properties)) &&
+              SUCCEEDED(properties->SetValue(PKEY_AppUserModel_ID, id)) && SUCCEEDED(properties->Commit()) &&
+              SUCCEEDED(shortcut.As(&file)) && SUCCEEDED(file->Save((pins / name).c_str(), TRUE)),
+              "write private Shell shortcut with identity and launch arguments");
+    };
+    link(L"Arke.lnk", executable, L"Koimsurai.Arke", L"");
+    link(L"Edge.lnk", browser.c_str(), L"MSEdge", L"--profile-directory=Default --source-shortcut-location=taskbar");
+    link(L"Profile.LNK", browser.c_str(), L"MSEdge", L"--profile-directory=\"Profile 1\" --source-shortcut-location=taskbar");
+    link(L"Zashboard.lnk", browser.c_str(), L"MSEdge._crx_abcdefghijklmnopabcdefghijklmnop", L"--app-id=abcdefghijklmnopabcdefghijklmnop --profile-directory=Default");
+    std::ofstream(pins / L"not-a-pin.txt") << "not a shortcut";
+    std::ofstream(pins / L"Unreadable.lnk") << "invalid shortcut";
+    Check(std::filesystem::create_directory(pins / L"Folder.lnk"), "create invalid directory entry");
+    const auto snapshot = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring());
+    Check(snapshot && snapshot->pins.size() == 4 &&
+          snapshot->pins[0].second.appId == "Koimsurai.Arke" &&
+          snapshot->pins[1].second.appId == "MSEdge" && snapshot->pins[1].second.launchVariant.empty() && !snapshot->pins[1].second.requiresOriginalLaunch &&
+          snapshot->pins[2].second.appId == "MSEdge" && !snapshot->pins[2].second.launchVariant.empty() && snapshot->pins[2].second.requiresOriginalLaunch &&
+          snapshot->pins[3].second.appId == "MSEdge._crx_abcdefghijklmnopabcdefghijklmnop" && !snapshot->pins[3].second.launchVariant.empty() && !snapshot->pins[3].second.requiresOriginalLaunch,
+          "read only valid native shortcuts, with default and nondefault profile launch identities");
+    const auto& original = snapshot->pins[2];
+    const auto retained = dock_sources::CopyTaskbarPin(original.first, (root / L"kept").wstring());
+    Check(retained.has_value() && *retained != original.first, "retaining a native pin creates a separate shortcut");
+    const auto retainedIdentity = dock_sources::ShortcutIdentity(*retained);
+    Check(retainedIdentity.appId == original.second.appId && retainedIdentity.launchVariant == original.second.launchVariant &&
+          dock_sources::PathKey(retainedIdentity.path) == dock_sources::PathKey(original.second.path),
+          "retained shortcut preserves the actual identity and launch arguments");
+    const auto bytes = [](const std::filesystem::path& path) {
+        std::ifstream stream(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    Check(!bytes(OrganizerWide(original.first)).empty() &&
+          bytes(OrganizerWide(original.first)) == bytes(OrganizerWide(*retained)), "native file is copied intact without editing it");
+    Sleep(5);
+    link(L"Profile.LNK", browser.c_str(), L"MSEdge", L"--profile-directory=\"A longer changed profile\" --source-shortcut-location=taskbar");
+    const auto refreshed = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *snapshot);
+    Check(refreshed && refreshed->pins.size() == 4 &&
+          refreshed->pins[2].second.launchVariant != original.second.launchVariant &&
+          dock_sources::ShortcutIdentity(*retained).launchVariant == original.second.launchVariant,
+          "modified native link refreshes while retained Dock shortcut stays independent");
+    std::ofstream(pins / L"Profile.LNK", std::ios::trunc) << "temporarily unreadable";
+    const auto unreadable = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *refreshed, true);
+    Check(unreadable && unreadable->pins.size() == 4 &&
+          unreadable->pins[2].second.launchVariant == refreshed->pins[2].second.launchVariant,
+          "present but temporarily unreadable link keeps its last complete identity during a full refresh");
+    std::filesystem::remove(pins / L"Profile.LNK");
+    const auto deleted = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *unreadable);
+    Check(deleted && deleted->pins.size() == 3, "deleted native link leaves the projection");
+    std::filesystem::remove_all(root);
+}
 int Scenario(bool toolbarOnly) {
     wchar_t checkpointName[100]{};
     GetEnvironmentVariableW(L"LUME_TEST_LAYER_CHECKPOINT",checkpointName,100);
     HANDLE checkpointMap=*checkpointName?OpenFileMappingW(FILE_MAP_WRITE,FALSE,checkpointName):nullptr;
     if(checkpointMap)checkpoint=static_cast<char*>(MapViewOfFile(checkpointMap,FILE_MAP_WRITE,0,0,512));
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize isolated COM");
+    NativeTaskbarMirrorProbe();
     MONITORINFO info{}; info.cbSize = sizeof(info);
     Check(GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &info), "read monitor");
     const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;

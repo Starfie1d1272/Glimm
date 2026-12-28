@@ -39,6 +39,7 @@ const toggles={
   'dock-system-tray':['dock','systemTray','systemTray'],
   'dock-show-notification-area':['dock','showNotificationArea','showNotificationArea'],
   'dock-replace-taskbar':['dock','replaceTaskbar','replaceTaskbar'],
+  'dock-mirror-taskbar-pins':['dock','mirrorTaskbarPins','mirrorTaskbarPins'],
   'dock-reserve-work-area':['dock','reserveWorkArea','reserveWorkArea'],
   'dock-top-status-bar':['dock','topStatusBar','topStatusBar'],
   'dock-top-status-bar-reserve':['dock','topStatusBarReserve','topStatusBarReserve'],
@@ -98,6 +99,7 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
         if (isGeoWeatherCity(city) && state.weatherStatus !== 'saving' && city !== state.weather.city) request('weather','city',city);
         return true;
       }
+      if(action==='dock-restore-taskbar-pins'){request('dock','restoreTaskbarPins');return true;}
       if(action==='dock-summon-clear'){request('dock','summonShortcut',0);return true;}
       if(typeof action==='string'&&action.startsWith('dynamicIsland-')) {
         const key=action.slice('dynamicIsland-'.length);

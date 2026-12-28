@@ -233,6 +233,87 @@ int main() {
               resolved[2].animationWindows == std::vector<std::uint64_t>{11} && resolved[4].appId == "edge.other",
               "a legacy browser pin with a registered default ID uses only the ordinary browser window");
     }
+    {   // Real #69 layout: Glimm has raw Arke/Edge pins; Windows also pins
+        // Chrome and Hermes. Registration proves default identity while idle.
+        const std::string arke = R"(C:\Program Files\Arke\arke.exe)";
+        const std::string edge = R"(C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe)";
+        const std::string chrome = R"(C:\Program Files\Google\Chrome\Application\chrome.exe)";
+        const std::string hermes = R"(C:\Apps\Hermes.exe)";
+        const std::string root = R"(C:\User Pinned\TaskBar\)";
+        const NativePins native{{root + "Arke.lnk", {arke, "Koimsurai.Arke"}},
+            {root + "Microsoft Edge.lnk", {edge, "MSEdge"}},
+            {root + "Google Chrome.lnk", {chrome, "Chrome"}},
+            {root + "Hermes.lnk", {hermes, "com.nousresearch.hermes"}},
+            {root + "Edge Profile 1.lnk", {edge, "MSEdge", "", "", "profile:1"}},
+            {root + "Zashboard.lnk", {edge, "edge.zashboard", "", "", "app:zashboard"}}};
+        const DefaultRegistrations registrations{{key(arke), {arke, "Koimsurai.Arke"}},
+                                                  {key(edge), {edge, "MSEdge"}}};
+        Preferences prefs;
+        prefs.pinned = {arke, edge};
+        prefs.replaceTaskbar = true;
+        prefs.lumeVisible = prefs.showStartMenu = prefs.showNotificationArea = prefs.controlCenter = false;
+        const auto idle = DockItemsFor(prefs, {{arke}, {edge}}, {}, key, {}, false, {}, native, registrations);
+        const auto count = [](const std::vector<Item>& items, const std::string& path) {
+            return std::count_if(items.begin(), items.end(), [&](const auto& item) { return item.path == path; });
+        };
+        const auto mirrors = [](const std::vector<Item>& items) {
+            return std::count_if(items.begin(), items.end(), [](const auto& item) { return item.taskbarMirror; });
+        };
+        Check(count(idle, arke) == 1 && count(idle, edge) == 1 &&
+              !count(idle, native[0].first) && !count(idle, native[1].first) && mirrors(idle) == 4,
+              "stable idle registration suppresses duplicated ordinary native pins, not other profiles or PWAs");
+        Check(prefs.pinned == std::vector<std::string>{arke, edge} &&
+              std::all_of(idle.begin(), idle.end(), [](const auto& item) {
+                  return !item.taskbarMirror || (!Movable(item) && item.orderIndex == static_cast<std::size_t>(-1));
+              }), "native mirrors remain outside persisted ordering and drag operations");
+        const std::vector<RunningApp> running{{arke, "Arke", false, 10, {10}, "Koimsurai.Arke"},
+            {edge, "Edge", false, 20, {20}, "MSEdge"}, {edge, "Zashboard", false, 30, {30}, "edge.zashboard"}};
+        const NativePins actualNative(native.begin(), native.begin() + 4);
+        const auto actualLive = DockItemsFor(prefs, {{arke, "Koimsurai.Arke"}, {edge, "MSEdge"}},
+            running, key, {}, false, {}, actualNative, registrations);
+        Check(mirrors(actualLive) == 2 && std::any_of(actualLive.begin(), actualLive.end(), [&](const auto& item) {
+            return item.path == edge && item.kind == Kind::Pinned && item.running && !item.launchOnly;
+        }), "actual Edge default pin and its live browser identity remain one item");
+        const auto live = DockItemsFor(prefs, {{arke, "Koimsurai.Arke"}, {edge, "MSEdge"}},
+            running, key, {}, false, {}, native, registrations);
+        Check(mirrors(live) == mirrors(idle) && std::any_of(live.begin(), live.end(), [&](const auto& item) {
+            return item.path == arke && item.kind == Kind::Pinned && item.running;
+        }), "ordinary pin stays merged when the exact registered window opens");
+        Check(std::any_of(live.begin(), live.end(), [&](const auto& item) {
+            return item.path == native[4].first && item.launchOnly && !item.running;
+        }) && std::any_of(live.begin(), live.end(), [&](const auto& item) {
+            return item.path == native[5].first && item.running && !item.launchOnly;
+        }), "same-AUMID profile launcher stays distinct while identifiable PWA retains its own window");
+        Preferences onlyProfile;
+        onlyProfile.pinned = {native[4].first};
+        const auto single = DockItemsFor(onlyProfile, {native[4].second}, running, key, {}, false, {}, {}, registrations);
+        Check(std::any_of(single.begin(), single.end(), [&](const auto& item) {
+            return item.path == native[4].first && item.launchOnly && !item.running;
+        }), "a single profile link cannot toggle the registered ordinary browser window");
+        const auto noId = DockItems({native[4].first}, {{edge, "", "", "", "profile:1"}}, {{edge, "Edge"}}, key);
+        Check(std::any_of(noId.begin(), noId.end(), [&](const auto& item) {
+            return item.path == native[4].first && item.launchOnly && !item.running;
+        }), "argument-bearing no-ID link always launches its original shortcut");
+        Check(HideTaskbarPin(prefs, native[2].first, key) == Change::Changed &&
+              HideTaskbarPin(prefs, native[2].first, key) == Change::Unchanged,
+              "individual native hide is persistent and idempotent");
+        const auto hidden = DockItemsFor(prefs, {{arke}, {edge}}, {}, key, {}, false, {}, native, registrations);
+        Check(!count(hidden, native[2].first) && count(hidden, native[3].first) == 1 &&
+              count(hidden, native[4].first) == 1, "hide affects only the selected mirror");
+        const auto kept = R"(C:\GlimmData\taskbar-kept\Hermes.lnk)";
+        Check(Pin(prefs, kept, key) == Change::Changed, "keeping a native link creates an ordinary explicit preference");
+        const auto keptItems = DockItemsFor(prefs, {{arke}, {edge}, native[3].second}, {}, key, {}, false, {}, native, registrations);
+        Check(count(keptItems, kept) == 1 && !count(keptItems, native[3].first),
+              "an independently retained shortcut replaces its read-only projection");
+        prefs.replaceTaskbar = false;
+        const auto manual = DockItemsFor(prefs, {{arke}, {edge}, native[3].second}, {}, key, {}, false, {}, native, registrations);
+        Check(mirrors(manual) == 0 && count(manual, kept) == 1 && count(manual, arke) == 1,
+              "returning to Windows taskbar leaves explicit Glimm pins intact");
+        prefs.replaceTaskbar = true;
+        prefs.mirrorTaskbarPins = false;
+        Check(mirrors(DockItemsFor(prefs, {{arke}, {edge}, native[3].second}, {}, key, {}, false, {}, native, registrations)) == 0,
+              "mirror choice is independent of taskbar takeover");
+    }
     {   // A launcher whose UI runs from a subfolder under another name keeps one icon.
         const std::vector<std::string> launcher{"C:\\Users\\a\\Desktop\\WeGame.lnk"};
         const std::vector<ProgramIdentity> launcherTarget{{"C:\\Program Files (x86)\\WeGame\\wegame.exe"}};
