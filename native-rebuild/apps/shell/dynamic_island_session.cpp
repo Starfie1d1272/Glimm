@@ -192,7 +192,7 @@ struct DynamicIslandSession::Impl {
         const auto path=std::filesystem::u8path(options.preferencesPath);
         tools=std::make_shared<IslandToolsData>(!f&&path.is_absolute()?std::filesystem::path(path.wstring()+L".tools"):std::filesystem::path{});
         const auto& toolSettings=toolsPreferences.Snapshot();
-        tools->ApplyPreferences(toolSettings.clipboardEnabled,toolSettings.stashEnabled,static_cast<std::size_t>(toolSettings.clipboardLimit));
+        tools->ApplyPreferences(toolSettings.clipboardEnabled,toolSettings.stashEnabled,static_cast<std::size_t>(toolSettings.clipboardLimit),toolSettings.policy);
         toolsError=toolsPreferences.Error();
         tools->onChanged=[this]{ToolsChanged();};
         LoadHistory();
@@ -204,6 +204,7 @@ struct DynamicIslandSession::Impl {
         screens=ReadScreens();
         LoadDisplay();
         BindLegacyScreen();
+        ScheduleToolsExpiry();
     }
     std::vector<IslandMonitor> ReadScreens() const {
         return options.monitors?options.monitors():ConnectedIslandMonitors();
@@ -646,7 +647,7 @@ struct DynamicIslandSession::Impl {
     std::wstring ToolsState(const char* result="snapshot",bool saved=false,bool includeItems=true) const {
         using Json=nlohmann::json;
         Json items=Json::array();
-        if(includeItems)for(const auto& clip:tools->history){
+        if(includeItems)for(const auto& clip:tools->VisibleHistory()){
             if(!clip)continue;
             const char* kind=clip->kind==IslandClip::Kind::Files?"files":clip->kind==IslandClip::Kind::Image?"image":"text";
             std::wstring detail;
@@ -666,7 +667,7 @@ struct DynamicIslandSession::Impl {
         }
         const auto& p=toolsPreferences.Snapshot();
         const Json state{{"version",1},{"type","island-tools-state"},
-            {"preferences",{{"clipboardEnabled",p.clipboardEnabled},{"stashEnabled",p.stashEnabled},{"clipboardLimit",p.clipboardLimit}}},
+            {"preferences",EncodeIslandToolsSettings(p)},
             {"revision",toolsRevision},{"items",std::move(items)},{"stashCount",tools->files.size()},
             {"result",result},{"saved",saved},{"error",toolsError}};
         const auto encoded=state.dump(-1,' ',true);return {encoded.begin(),encoded.end()};
@@ -686,6 +687,14 @@ struct DynamicIslandSession::Impl {
             }
             return 0;
         }
+        if(message==WM_TIMER&&wparam==2){
+            KillTimer(hwnd,2);
+            if(self&&!self->stopped){
+                if(self->tools->ExpireHistory())self->EachWindow([](auto& target){target.RefreshTools();});
+                self->ScheduleToolsExpiry();
+            }
+            return 0;
+        }
         if(message==WM_NCDESTROY)SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);
         return DefWindowProcW(hwnd,message,wparam,lparam);
     }
@@ -697,13 +706,27 @@ struct DynamicIslandSession::Impl {
         toolsWakeWindow=CreateWindowExW(0,type.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,instance,this);
         return toolsWakeWindow!=nullptr;
     }
-    void ClearToolsWake(){
-        if(toolsWakeWindow)DestroyWindow(toolsWakeWindow);
-        toolsWakeWindow=nullptr;toolsUpdatePending=false;
+    void ClearToolsWake(bool force=false){
+        if(toolsWakeWindow){
+            KillTimer(toolsWakeWindow,1);
+            if(force||!tools->ExpiryDelay()){DestroyWindow(toolsWakeWindow);toolsWakeWindow=nullptr;}
+        }
+        toolsUpdatePending=false;
+    }
+    void ScheduleToolsExpiry(){
+        if(stopped)return;
+        const auto delay=tools->ExpiryDelay();
+        if(delay&&EnsureToolsWake())SetTimer(toolsWakeWindow,2,delay,nullptr);
+        else if(toolsWakeWindow){
+            KillTimer(toolsWakeWindow,2);
+            if(!toolsVisible||!toolsWatching)ClearToolsWake();
+        }
     }
     void ToolsChanged(){
         ++toolsRevision;
-        if(stopped||toolsApplying||!toolsWatching||!toolsVisible||toolsUpdatePending||!EnsureToolsWake())return;
+        if(stopped||toolsApplying)return;
+        ScheduleToolsExpiry();
+        if(!toolsWatching||!toolsVisible||toolsUpdatePending||!EnsureToolsWake())return;
         // The native model reports UI-thread mutations. A single timer folds
         // bursts of clipboard changes into one snapshot only while requested.
         toolsUpdatePending=SetTimer(toolsWakeWindow,1,80,nullptr)!=0;
@@ -723,6 +746,7 @@ struct DynamicIslandSession::Impl {
         const auto result=action=="set"?"applied":action=="copy"?"copied":action=="remove"?"removed":"snapshot";
         const auto invalid=[&]{++toolsRevision;toolsError="invalid";return ToolsState(result,false);};
         if(!common)return invalid();
+        if(tools->ExpireHistory())EachWindow([](auto& target){target.RefreshTools();});
         if(action=="snapshot"&&message.size()==3)return ToolsState();
         if(action=="watch"&&message.size()==4&&message.contains("value")&&message["value"].is_boolean()){
             toolsWatching=message["value"].get<bool>();
@@ -732,15 +756,12 @@ struct DynamicIslandSession::Impl {
         if(action=="set"&&message.size()==5&&message.contains("key")&&message["key"].is_string()&&message.contains("value")){
             auto next=toolsPreferences.Snapshot();
             const auto key=message["key"].get<std::string>();const auto& value=message["value"];
-            if(key=="clipboardEnabled"&&value.is_boolean())next.clipboardEnabled=value.get<bool>();
-            else if(key=="stashEnabled"&&value.is_boolean())next.stashEnabled=value.get<bool>();
-            else if(key=="clipboardLimit"&&value.is_number_integer()&&value>=1&&value<=1000)next.clipboardLimit=value.get<int>();
-            else return invalid();
+            if(!SetIslandToolsSetting(next,key,value))return invalid();
             ++toolsRevision;
             if(!toolsPreferences.Commit(next)){toolsError=toolsPreferences.Error();return ToolsState(result,false);}
             toolsError.clear();toolsApplying=true;
-            tools->ApplyPreferences(next.clipboardEnabled,next.stashEnabled,static_cast<std::size_t>(next.clipboardLimit));
-            EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
+            tools->ApplyPreferences(next.clipboardEnabled,next.stashEnabled,static_cast<std::size_t>(next.clipboardLimit),next.policy);
+            EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;ScheduleToolsExpiry();
             return ToolsState(result,true);
         }
         if((action!="copy"&&action!="remove")||message.size()!=4||!message.contains("id")||!message["id"].is_string())return invalid();
@@ -759,12 +780,16 @@ struct DynamicIslandSession::Impl {
             const bool temporary=!toolsWakeWindow;
             const auto owner=window.Handle()?window.Handle():EnsureToolsWake()?toolsWakeWindow:nullptr;
             const bool copied=owner&&WriteIslandClipboard(owner,*clip);
-            if(copied)tools->selfCopySequence=GetClipboardSequenceNumber();else toolsError="clipboard";
+            if(copied){
+                tools->selfCopySequence=GetClipboardSequenceNumber();
+                toolsApplying=true;tools->RecordUse(id);toolsApplying=false;
+                EachWindow([](auto& target){target.RefreshTools();});ScheduleToolsExpiry();
+            }else toolsError="clipboard";
             if(temporary&&(!toolsWatching||!toolsVisible))ClearToolsWake();
             return ToolsState(result,false);
         }
         toolsApplying=true;const bool removed=tools->RemoveClip(id);
-        EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;
+        EachWindow([](auto& target){target.RefreshTools();});toolsApplying=false;ScheduleToolsExpiry();
         if(!removed)toolsError="missing";
         return ToolsState(result,removed);
     }
@@ -1279,7 +1304,7 @@ struct DynamicIslandSession::Impl {
     }
     void Open() {if(stopped)return;auto next=prefs;next.enabled=true;if(Commit(next))EachWindow([](auto& target){target.Expand(true);});Notify();}
     void ReleasePreview(){previewRenderer.reset();window.ReleasePreview();previewActive=false;SyncWeatherConsumer(prefs.enabled);}
-    void Shutdown() {if(stopped)return;tools->onChanged={};SetToolsVisible(false);ClearNotifications();notificationReceiver.SetWakeTarget(nullptr,0,0);notificationReceiver.Shutdown();SyncNotificationWake(false);notificationsEnabled=false;ReleasePreview();EachWindow([](auto& target){target.SetTodoSource({});});StopWindows();SyncWeatherConsumer(false);stopped=true;model.CancelFocus();options.notify={};options.control={};options.openSettings={};options.editWidget={};options.weatherActive={};}
+    void Shutdown() {if(stopped)return;tools->onChanged={};SetToolsVisible(false);ClearToolsWake(true);ClearNotifications();notificationReceiver.SetWakeTarget(nullptr,0,0);notificationReceiver.Shutdown();SyncNotificationWake(false);notificationsEnabled=false;ReleasePreview();EachWindow([](auto& target){target.SetTodoSource({});});StopWindows();tools->PrepareExit();SyncWeatherConsumer(false);stopped=true;model.CancelFocus();options.notify={};options.control={};options.openSettings={};options.editWidget={};options.weatherActive={};}
     ~Impl(){Shutdown();}
 };
 DynamicIslandSession::DynamicIslandSession(HINSTANCE instance,DynamicIslandSessionOptions options,settings::IFileStore* files)

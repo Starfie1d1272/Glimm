@@ -180,6 +180,32 @@ void ToolsPreferencesScenario(){
     tools.ApplyPreferences(true,true,0);
     Check(tools.clipboardLimit==1&&tools.history.size()==1,"reducing capacity trims immediately and clamps to one");
 
+    // Policy order/filter are projections; one native clipboard sequence is
+    // counted once across mirrors, and expiry does not evict unrelated items.
+    using Policy=lume::dynamic_island::ClipboardPolicy;
+    IslandToolsData policyTools;
+    IslandClip text; text.text=L"plain note";
+    IslandClip link; link.text=L"https://example.test";
+    Check(policyTools.Remember(text,101)&&policyTools.Remember(link,102),"clipboard policy fixtures record");
+    const auto linkId=policyTools.history.front()->id,textId=policyTools.history.back()->id;
+    Check(!policyTools.Remember(link,102)&&policyTools.FindClip(linkId)->copyCount==1,"same sequence from another monitor is not another use");
+    Check(policyTools.RecordUse(textId),"copy from history records successful reuse");
+    Policy policy;policy.order=Policy::Order::MostUsed;
+    policyTools.ApplyPreferences(true,true,20,policy);
+    Check(policyTools.VisibleHistory().front()->id==textId&&policyTools.history.front()->id==linkId,"frequency changes view order without overwriting manual order");
+    policy.order=Policy::Order::FirstCopy;
+    policyTools.ApplyPreferences(true,true,20,policy);
+    Check(policyTools.VisibleHistory().front()->id==textId,"first copy order follows original capture");
+    policy.filter=Policy::Filter::Links;
+    policyTools.ApplyPreferences(true,true,20,policy);
+    Check(policyTools.VisibleHistory().size()==1&&policyTools.VisibleHistory().front()->id==linkId&&policyTools.history.size()==2,"filter is non-destructive and recognizes standalone HTTP links");
+    // Simulate activity over one day without sleeping or touching the clock.
+    auto old=std::make_shared<IslandClip>(*policyTools.history.back());
+    old->firstCopyAt=old->lastCopyAt=1;policyTools.history.back()=old;policyTools.Changed();
+    policy.days=1;
+    policyTools.ApplyPreferences(true,true,20,policy);
+    Check(policyTools.history.size()==1&&policyTools.FindClip(linkId)&&policyTools.ExpiryDelay()>0,"expiration drops only aged records and schedules the next check");
+
     // A schema-1 fixture deliberately omits IDs and repeats an assigned ID.
     // It also exceeds the old limit of 20 before preferences are loaded.
     const auto folder=std::filesystem::temp_directory_path()/(L"LumeToolsMigration-"+std::to_wstring(GetCurrentProcessId()));
@@ -198,7 +224,7 @@ void ToolsPreferencesScenario(){
      migrated.ApplyPreferences(true,true,64);std::unordered_set<std::uint64_t> unique;
      for(const auto& clip:migrated.history){Check(clip->id&&unique.insert(clip->id).second,"legacy and duplicate IDs migrate to unique stable IDs");ids.push_back(clip->id);}migrated.Flush();}
     {IslandToolsData restored(file);Check(restored.history.size()==ids.size(),"migrated higher-capacity history survives restart");
-     for(std::size_t i=0;i<ids.size();++i)Check(restored.history[i]->id==ids[i],"assigned IDs persist across restart");}
+     for(std::size_t i=0;i<ids.size();++i)Check(restored.history[i]->id==ids[i]&&restored.history[i]->firstCopyAt&&restored.history[i]->lastCopyAt,"assigned IDs and migrated retention timestamps persist across restart");}
     // An older file embeds whole images. Loading moves them into their own
     // encrypted files, and later starts keep only the thumbnail in memory.
     {const bool com=SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
@@ -384,9 +410,12 @@ void Scenario(){
         WriteText(owner,L"A useful text snippet");WriteText(owner,L"Plan for tomorrow\r\nReview the design");island.Settle();
         const auto beforeDuplicate=tools->history;
         WriteText(owner,L"Plan for tomorrow\r\nReview the design");island.Settle();
-        Check(beforeDuplicate==tools->history,"consecutive identical clipboard updates do not duplicate history");
+        Check(beforeDuplicate.size()==tools->history.size()&&beforeDuplicate.front()->id==tools->history.front()->id&&
+            beforeDuplicate.front()->Same(*tools->history.front())&&beforeDuplicate.front()->copyCount+1==tools->history.front()->copyCount,
+            "consecutive identical clipboard updates record reuse without duplicating history");
+        const auto afterDuplicate=tools->history;
         WriteText(owner,std::wstring(IslandTextLimit+1,L'x'));island.Settle();
-        Check(beforeDuplicate==tools->history,"oversize text is ignored without displacing the bounded history");
+        Check(afterDuplicate==tools->history,"oversize text is ignored without displacing the bounded history");
         Save(island,L"clipboard-populated.png");
         WheelAt(owner,-WHEEL_DELTA,70,80);island.Settle();
         Check(island.Page()==IslandPage::Files,"a short populated clipboard does not trap the wheel when there is nothing to scroll");

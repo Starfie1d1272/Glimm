@@ -291,6 +291,8 @@ struct IslandWindow::Impl {
     unsigned stagedCount=0;
     bool clipboardListening = false,fileDropAttached=false;
     std::size_t clipboardOffset=0,fileOffset=0;
+    std::vector<std::uint64_t> renderedClipIds;
+    std::uint64_t pressedClipId=0;
     organizer::Interaction toolInteraction;
     OrganizerMotion toolMotion;
     std::optional<OrganizerPoint> toolPointer;
@@ -1082,7 +1084,7 @@ struct IslandWindow::Impl {
     std::size_t FileColumns(float w) const {return static_cast<std::size_t>(std::max(1.f,std::floor((w-36)/68))); }
     std::vector<std::string> ToolIds(bool clipboard) const {
         std::vector<std::string> ids;
-        if(clipboard)for(const auto& entry:tools->history)ids.push_back(std::to_string(entry->id));
+        if(clipboard)for(const auto& entry:tools->VisibleHistory())ids.push_back(std::to_string(entry->id));
         else for(const auto& path:tools->files)ids.push_back(text::Utf8(path));
         return ids;
     }
@@ -1120,10 +1122,19 @@ struct IslandWindow::Impl {
         pressed=-1;hoverHit=-1;
         if(hwnd&&GetCapture()==hwnd)ReleaseCapture();
     }
+    std::uint64_t ClipIdForAction(int hit) const {
+        const int index=hit>=ClipboardDeleteFirst?hit-ClipboardDeleteFirst:hit-ClipboardItemFirst;
+        return index>=0&&static_cast<std::size_t>(index)<renderedClipIds.size()?renderedClipIds[static_cast<std::size_t>(index)]:0;
+    }
     bool BeginToolDrag(LPARAM l) {
         const bool clipboard=page==IslandPage::Clipboard;
         const int first=clipboard?ClipboardItemFirst:3100;
-        if(!ToolPage()||pressed<first||pressed>=first+static_cast<int>(clipboard?tools->history.size():tools->files.size()))return false;
+        if(!ToolPage()||(clipboard&&!tools->clipboardPolicy.Manual())||pressed<first||
+           pressed>=first+static_cast<int>(clipboard?tools->VisibleHistory().size():tools->files.size()))return false;
+        if(clipboard){
+            const auto index=static_cast<std::size_t>(pressed-first);
+            if(index>=renderedClipIds.size()||pressedClipId!=renderedClipIds[index]||renderedClipIds[index]!=tools->history[index]->id)return false;
+        }
         const auto found=std::find_if(toolHits.begin(),toolHits.end(),[&](const auto& hit){return hit.action==pressed;});
         if(found==toolHits.end())return false;
         toolDragOrigin=ToolIds(clipboard);toolPrimary=toolDragOrigin[static_cast<std::size_t>(pressed-first)];
@@ -1173,7 +1184,7 @@ struct IslandWindow::Impl {
     int ToolScrollDirection() const {
         if(!toolInteraction.Dragging()||!toolPointer||page!=toolDragPage)return 0;
         const bool clipboard=page==IslandPage::Clipboard;
-        const auto count=clipboard?tools->history.size():tools->files.size(),shown=clipboard?5:FileColumns(width.x);
+        const auto count=clipboard?tools->VisibleHistory().size():tools->files.size(),shown=clipboard?5:FileColumns(width.x);
         const auto offset=clipboard?clipboardOffset:fileOffset;
         const auto p=*toolPointer;
         if(clipboard){
@@ -1234,7 +1245,7 @@ struct IslandWindow::Impl {
         if(alpha<=.01f)return;
         auto& c=*canvas;
         const bool clipboard=page==IslandPage::Clipboard;
-        clipboardOffset=std::min(clipboardOffset,tools->history.size()>5?tools->history.size()-5:0);
+        clipboardOffset=std::min(clipboardOffset,tools->VisibleHistory().size()>5?tools->VisibleHistory().size()-5:0);
         const auto columns=FileColumns(w);
         fileOffset=std::min(fileOffset,tools->files.size()>columns?tools->files.size()-columns:0);
         if(toolInteraction.Dragging()&&(page!=toolDragPage||ToolIds(clipboard)!=toolDragOrigin))CancelToolDrag();
@@ -1272,8 +1283,15 @@ struct IslandWindow::Impl {
         if(clipboard){
             constexpr std::size_t rows=5;
             constexpr float top=35,rowHeight=24;
-            if(tools->history.empty())empty(view.english?L"No clipboard history":L"还没有剪贴板记录",
-                view.english?L"Text, images and files appear here":L"复制的文字、图片和文件会显示在这里");
+            const auto& visibleHistory=tools->VisibleHistory();
+            renderedClipIds.clear();
+            for(const auto& entry:visibleHistory)renderedClipIds.push_back(entry->id);
+            if(visibleHistory.empty()){
+                if(tools->history.empty())empty(view.english?L"No clipboard history":L"还没有剪贴板记录",
+                    view.english?L"Text, images and files appear here":L"复制的文字、图片和文件会显示在这里");
+                else empty(view.english?L"No matching history":L"没有匹配的记录",
+                    view.english?L"Change the filter in Tools settings":L"可在工具设置中切换类型");
+            }
             c.PushClip({14,32,w-28,h-62});
             for(const auto& cell:motion.cells){
                 const auto index=cell.index;
@@ -1282,7 +1300,7 @@ struct IslandWindow::Impl {
                 const bool held=toolInteraction.Dragging()&&collection.items[index].id==toolPrimary;
                 if(held)c.Rounded(r,5,0x1c1c1e,.96f*alpha);
                 else if(hoverHit==action)c.Rounded(r,5,0xffffff,.055f*alpha);
-                const auto& entry=*tools->history[index];
+                const auto& entry=*visibleHistory[index];
                 const bool copied=copiedHit==action;
                 if(copied){c.Line(x+7,y+11,x+10,y+14,Green,alpha,1.4f);c.Line(x+10,y+14,x+16,y+6,Green,alpha,1.4f);}
                 else if(entry.kind==IslandClip::Kind::Image&&entry.thumbnail){
@@ -1306,7 +1324,7 @@ struct IslandWindow::Impl {
                 }
             }
             c.PopClip();
-            scrollBar(tools->history.size(),rows,clipboardOffset,top,rows*rowHeight-3);
+            scrollBar(visibleHistory.size(),rows,clipboardOffset,top,rows*rowHeight-3);
             c.Text(view.english?L"Clipboard history":L"剪贴板历史",{18,h-22,w-90,16},9,0xffffff,.36f*alpha);
         }else{
             c.PushClip({14,32,w-28,h-62});
@@ -1352,7 +1370,7 @@ struct IslandWindow::Impl {
             }
         }
         const int clear=clipboard?202:203;
-        c.Text(view.english?L"Clear":L"清除",{w-61,h-23,39,18},10,0xffffff,(hoverHit==clear?.9f:.48f)*alpha,WidgetTextWeight::Normal,WidgetTextAlign::Right);
+        c.Text(clipboard&&!tools->clipboardPolicy.Manual()?(view.english?L"Clear all":L"全部清除"):(view.english?L"Clear":L"清除"),{w-68,h-23,46,18},10,0xffffff,(hoverHit==clear?.9f:.48f)*alpha,WidgetTextWeight::Normal,WidgetTextAlign::Right);
         toolHits.push_back({{w-66,h-27,50,24},clear,{}});
         for(auto& hit:toolHits)hit.rect.x+=viewSlide;
     }
@@ -2537,7 +2555,7 @@ struct IslandWindow::Impl {
         if(expanded&&ToolPage()&&!horizontal&&(overToolContents||toolInteraction.Dragging())){
             const bool files=page==IslandPage::Files;
             auto& offset=files?fileOffset:clipboardOffset;
-            const auto size=files?tools->files.size():tools->history.size();
+            const auto size=files?tools->files.size():tools->VisibleHistory().size();
             const auto shown=files?FileColumns(width.target):5;
             const auto limit=size>shown?size-shown:0;
             if(limit||toolInteraction.Dragging()){
@@ -2957,9 +2975,9 @@ struct IslandWindow::Impl {
         return localY < 104 ? 0 : -1;
     }
     void RefreshTools(bool repaint=true) {
-        CancelToolDrag();toolMotion.Reset();pressed=hoverHit=-1;
+        CancelToolDrag();toolMotion.Reset();pressed=hoverHit=-1;renderedClipIds.clear();
         compactData.files=tools->stashEnabled?static_cast<unsigned>(tools->files.size()):0;
-        clipboardOffset=std::min(clipboardOffset,tools->history.size()>5?tools->history.size()-5:0);
+        clipboardOffset=std::min(clipboardOffset,tools->VisibleHistory().size()>5?tools->VisibleHistory().size()-5:0);
         if((page==IslandPage::Clipboard&&!tools->clipboardEnabled)||(page==IslandPage::Files&&!tools->stashEnabled)){
             page=IslandPage::Music;homeSelectedExplicitly=false;pageFade.Snap(1);SyncPerformance();
         }
@@ -3084,7 +3102,7 @@ struct IslandWindow::Impl {
         KillTimer(hwnd,ClipboardRetryTimer);clipboardRetries=0;lastClipboardSequence=sequence;
         if(read==IslandClipboardRead::Excluded)return;
         const bool supported=read==IslandClipboardRead::Ready;
-        if(supported&&tools->Remember(std::move(clip))){
+        if(supported&&tools->Remember(std::move(clip),sequence)){
             clipboardOffset=0;NotifyTools(false,sequence);
             // A fresh copy is immediately actionable at the first row. Keep
             // reorder animation for user drags, without overlapping new rows.
@@ -3097,7 +3115,14 @@ struct IslandWindow::Impl {
     }
     void CopyEntry(const IslandClip& clip,int hit=-1){
         if(!WriteIslandClipboard(hwnd,clip))return;
-        selfCopySequence=tools->selfCopySequence=GetClipboardSequenceNumber();ShowCopyFeedback(hit);
+        selfCopySequence=tools->selfCopySequence=GetClipboardSequenceNumber();
+        if(clip.id&&tools->RecordUse(clip.id)){
+            NotifyTools(false);
+            const auto& visibleHistory=tools->VisibleHistory();
+            const auto entry=std::find_if(visibleHistory.begin(),visibleHistory.end(),[&](const auto& item){return item->id==clip.id;});
+            if(entry!=visibleHistory.end())hit=ClipboardItemFirst+static_cast<int>(entry-visibleHistory.begin());
+        }
+        ShowCopyFeedback(hit);
     }
     void CopyFiles(const std::vector<std::wstring>& chosen,int hit=-1,DWORD effect=DROPEFFECT_COPY){
         IslandClip clip;clip.kind=IslandClip::Kind::Files;clip.files=chosen;clip.effect=effect;CopyEntry(clip,hit);
@@ -3173,21 +3198,22 @@ struct IslandWindow::Impl {
             }
             return;
         }
-        if(hit==202){tools->history.clear();clipboardOffset=0;copiedHit=-1;NotifyTools();Place();return;}
+        if(hit==202){tools->ClearHistory();clipboardOffset=0;copiedHit=-1;NotifyTools(false);Place();return;}
         if(hit==203){tools->files.clear();fileOffset=0;compactData.files=0;stagedCount=0;SyncFileIcons();NotifyTools();Place();return;}
         if(hit==204){CopyFiles(tools->files,hit);return;}
         if(hit>=3200&&hit<3232){RemoveStaged(static_cast<std::size_t>(hit-3200));return;}
         if(hit>=ClipboardDeleteFirst&&hit<ClipboardDeleteFirst+static_cast<int>(IslandClipboardMaxLimit)){
             const auto index=static_cast<std::size_t>(hit-ClipboardDeleteFirst);
-            if(index<tools->history.size()){
-                tools->history.erase(tools->history.begin()+static_cast<std::ptrdiff_t>(index));
-                copiedHit=-1;NotifyTools();Activity();Place();
+            if(index<renderedClipIds.size()&&tools->RemoveClip(renderedClipIds[index])){
+                copiedHit=-1;NotifyTools(false);Activity();Place();
             }
             return;
         }
         if(hit>=ClipboardItemFirst&&hit<ClipboardItemFirst+static_cast<int>(IslandClipboardMaxLimit)){
             const auto index=static_cast<std::size_t>(hit-ClipboardItemFirst);
-            if(index<tools->history.size())CopyEntry(*tools->history[index],hit);
+            const auto id=index<renderedClipIds.size()?renderedClipIds[index]:0;
+            if(tools->ExpireHistory())NotifyTools(false);
+            if(const auto clip=tools->FindClip(id))CopyEntry(*clip,hit);
             return;
         }
         if(hit>=3100&&hit<3100+32){
@@ -3486,6 +3512,7 @@ struct IslandWindow::Impl {
             break;
         case WM_LBUTTONDOWN:
             self->pressed = self->Hit(l);
+            self->pressedClipId=self->page==IslandPage::Clipboard?self->ClipIdForAction(self->pressed):0;
             self->pressPoint={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
             if (self->pressed >= 0) SetCapture(hwnd);
             return 0;
@@ -3535,7 +3562,8 @@ struct IslandWindow::Impl {
                 return 0;
             }
             const auto hit = self->pressed;
-            const bool clicked = GetCapture() == hwnd && hit >= 0 && self->Hit(l) == hit;
+            const bool clicked = GetCapture() == hwnd && hit >= 0 && self->Hit(l) == hit &&
+                (!self->pressedClipId||self->pressedClipId==self->ClipIdForAction(hit));
             self->pressed = -1;
             if (GetCapture() == hwnd) ReleaseCapture();
             if (clicked) self->Click(hit);

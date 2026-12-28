@@ -10,6 +10,7 @@ const pageOf=root=>root.matches?.('[data-island-tools]')?root:root.querySelector
 const svg=body=>'<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">'+body+'</svg>';
 const icons={text:svg('<path d="M7 4h7l4 4v12H7zM14 4v5h4M10 12h5m-5 4h5"/>'),files:svg('<path d="M3 7V5h7l2 3h9v11H3z"/>'),image:svg('<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1.5"/><path d="m4 17 5-5 4 4 3-3 5 5"/>'),copy:svg('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>'),remove:svg('<path d="M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6m4-6v6"/>')};
 const toolSwitch=(key,label,p,disabled)=>toggle(p[key],label,key,disabled,true).replace('data-action=','data-island-tool-key=');
+const toolSelect=(key,label,options,p,disabled)=>'<div class="setting-row"><label for="island-tools-'+key+'">'+h(label)+'</label><select id="island-tools-'+key+'" data-island-tool-key="'+key+'" aria-label="'+h(label)+'"'+(disabled?' disabled':'')+'>'+options.map(([value,name])=>'<option value="'+value+'"'+(value===p[key]?' selected':'')+'>'+h(name)+'</option>').join('')+'</select></div>';
 const typeLabel=kind=>kind==='files'?t('文件','Files'):kind==='image'?t('图片','Image'):t('文本','Text');
 function itemMarkup(item,disabled) {
   const preview=validPreview(item.previewDataUrl)?'<img src="'+h(item.previewDataUrl)+'" alt="" loading="lazy">':icons[item.kind]||icons.text;
@@ -22,14 +23,18 @@ function statusText(state) {
   if(feedback)return feedback;
   if(status==='loading')return t('正在读取工具设置…','Loading tool settings…');
   if(status==='unavailable')return t('桌面宿主暂不可用，请重试','The desktop host is unavailable. Please retry.');
-  const errors={load:t('工具设置读取失败，请重试','Could not load tool settings. Please retry.'),save:t('设置未保存，原有配置已保留','Settings were not saved. Your previous preferences were kept.'),invalid:t('请输入 1 到 1000 之间的整数','Enter a whole number from 1 to 1000.'),missing:t('这条历史记录已不存在','This history item is no longer available.'),clipboard:t('拷贝失败，请重试','Could not copy this item. Please retry.')};
+  const errors={load:t('工具设置读取失败，请重试','Could not load tool settings. Please retry.'),save:t('设置未保存，原有配置已保留','Settings were not saved. Your previous preferences were kept.'),invalid:t('请选择有效的工具设置','Choose a valid tool setting.'),missing:t('这条历史记录已不存在','This history item is no longer available.'),clipboard:t('拷贝失败，请重试','Could not copy this item. Please retry.')};
   return errors[data.error]||'';
 }
 export function islandToolsPage(state) {
   const {data,status}=model(state),p=data.preferences,disabled=locked(status),message=statusText(state);
   const clipboard='<div class="setting-row"><label>'+t('启用剪切板历史','Enable clipboard history')+'</label>'+toolSwitch('clipboardEnabled',t('启用剪切板历史','Enable clipboard history'),p,disabled)+'</div>'+'<div class="island-tools__advanced" data-island-tool-clipboard-settings'+(p.clipboardEnabled?'':' hidden')+'>'+
     '<div class="setting-row"><label for="island-tools-limit">'+t('历史容量','History capacity')+'</label><div class="island-tools__capacity"><input class="setting-number" id="island-tools-limit" data-island-tool-key="clipboardLimit" type="number" min="1" max="1000" step="1" inputmode="numeric" value="'+p.clipboardLimit+'"'+(disabled?' disabled':'')+'><span>'+t('条','items')+'</span></div></div>'+
-    '<div class="island-tools__history-head"><h3>'+t('历史记录','History')+'</h3><span data-island-tool-count>'+data.items.length+'</span></div><ul class="island-tools__history" data-island-tool-history>'+data.items.map(item=>itemMarkup(item,disabled)).join('')+'</ul><p class="island-tools__empty" data-island-tool-empty'+(data.items.length?' hidden':'')+'>'+t('暂无剪切板历史','No clipboard history yet')+'</p></div>';
+    toolSelect('clipboardDays',t('最近复制后保留','Keep after last copy'),[[0,t('不限时间','Unlimited')],[1,t('1 天','1 day')],[7,t('7 天','7 days')],[30,t('30 天','30 days')]],p,disabled)+
+    '<div class="setting-row"><label>'+t('退出应用时清除历史','Clear history on exit')+'</label>'+toolSwitch('clipboardClearOnExit',t('退出应用时清除历史','Clear history on exit'),p,disabled)+'</div>'+
+    toolSelect('clipboardOrder',t('历史排序','History order'),[[0,t('手动（可拖动）','Manual (drag)')],[1,t('最近复制','Most recent')],[2,t('最早复制','First copied')],[3,t('使用频率','Most used')]],p,disabled)+
+    toolSelect('clipboardFilter',t('显示类型','Show types'),[[0,t('全部','All')],[1,t('文本','Text')],[2,t('链接','Links')],[3,t('图片','Images')],[4,t('文件','Files')]],p,disabled)+
+    '<div class="island-tools__history-head"><h3>'+t('历史记录','History')+'</h3><span data-island-tool-count>'+data.items.length+'</span></div><ul class="island-tools__history" data-island-tool-history>'+data.items.map(item=>itemMarkup(item,disabled)).join('')+'</ul><p class="island-tools__empty" data-island-tool-empty'+(data.items.length?' hidden':'')+'>'+(p.clipboardFilter?t('没有匹配的记录','No matching history'):t('暂无剪切板历史','No clipboard history yet'))+'</p></div>';
   const stash='<div class="setting-row"><label>'+t('启用文件暂存','Enable file stash')+'</label>'+toolSwitch('stashEnabled',t('启用文件暂存','Enable file stash'),p,disabled)+'</div>'+'<div class="island-tools__advanced" data-island-tool-stash-settings'+(p.stashEnabled?'':' hidden')+'><div class="setting-row"><span>'+t('已暂存文件','Stashed files')+'</span><span class="island-tools__count" data-island-tool-stash-count>'+data.stashCount+'</span></div></div>';
   return '<section class="island-tools" data-island-tools><h1 class="settings-component-title">'+t('工具','Tools')+'</h1><div class="island-tools__layout"><div>'+settingsGroup(clipboard,t('剪切板','Clipboard'))+'</div><div>'+settingsGroup(stash,t('文件暂存','File stash'))+'</div></div><div class="island-tools__status"><p data-island-tool-status role="status" aria-live="polite"'+(message?'':' hidden')+'>'+h(message)+'</p><button type="button" class="island-tools__retry" data-island-tool-action="snapshot"'+(['error','unavailable'].includes(status)||data.error?'':' hidden')+'>'+t('重试','Retry')+'</button></div></section>';
 }
@@ -43,7 +48,7 @@ export function syncIslandTools(root,state) {
   page.querySelectorAll('[data-island-tool-key]').forEach(control=>{
     const key=control.dataset.islandToolKey;
     if(control.getAttribute('role')==='switch') {control.setAttribute('aria-checked',String(p[key]));control.classList.toggle('checked',p[key]);}
-    else if(!control.hasAttribute('data-island-tool-editing')||status==='saving')control.value=String(p[key]);
+    else if(!control.hasAttribute('data-island-tool-editing')||status==='saving') {control.value=String(p[key]);if(control.tagName==='SELECT')for(const option of control.options)option.toggleAttribute('selected',option.selected);}
     syncSettingsControlBusy(control,disabled);
   });
   const list=page.querySelector('[data-island-tool-history]'),signature=JSON.stringify(data.items);
@@ -54,7 +59,7 @@ export function syncIslandTools(root,state) {
   }
   page.querySelectorAll('[data-island-tool-id]').forEach(control=>syncSettingsControlBusy(control,disabled));
   page.querySelector('[data-island-tool-count]').textContent=String(data.items.length);
-  page.querySelector('[data-island-tool-empty]').hidden=data.items.length>0;
+  const empty=page.querySelector('[data-island-tool-empty]');empty.hidden=data.items.length>0;empty.textContent=p.clipboardFilter?t('没有匹配的记录','No matching history'):t('暂无剪切板历史','No clipboard history yet');
   page.querySelector('[data-island-tool-stash-count]').textContent=String(data.stashCount);
   const text=statusText(state),statusNode=page.querySelector('[data-island-tool-status]');
   statusNode.textContent=text;statusNode.hidden=!text;statusNode.classList.toggle('is-error',status==='error'||status==='unavailable'||!!data.error);
@@ -83,7 +88,7 @@ export function mountIslandTools(root,{send}) {
   };
   const input=event=>{const control=event.target.closest('input[data-island-tool-key]');if(enabled(control))control.setAttribute('data-island-tool-editing','');};
   const change=event=>{
-    const control=event.target.closest('input[data-island-tool-key]');if(!enabled(control))return;
+    const control=event.target.closest('input[data-island-tool-key],select[data-island-tool-key]');if(!enabled(control))return;
     control.removeAttribute('data-island-tool-editing');const value=Number(control.value),key=control.dataset.islandToolKey;
     if(!control.value.trim()||!validCommand('set',{key,value})) {status='error';feedback=t('请输入 1 到 1000 之间的整数','Enter a whole number from 1 to 1000.');sync();return;}
     if(value!==data.preferences[key])request('set',{key,value});else sync();

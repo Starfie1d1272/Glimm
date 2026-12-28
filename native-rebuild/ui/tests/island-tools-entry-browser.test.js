@@ -88,6 +88,23 @@ test('production app watches live tools history and renders matte catalog cards'
         const limit=page.locator('#island-tools-limit');await limit.fill('50');await limit.blur();
         await page.waitForFunction(()=>toolsEntry.getState().preferences.clipboardLimit===50&&document.querySelector('[data-island-tools]').getAttribute('aria-busy')==='false');
         assert.equal(await limit.inputValue(),'50');
+        for(const [key,value] of [['clipboardDays',7],['clipboardOrder',3],['clipboardFilter',2]]) {
+          const source=page.locator('[data-island-tool-key="'+key+'"]');
+          const trigger=source.locator('..').locator('[data-settings-choice-trigger]');
+          await trigger.click();
+          const popup=page.locator('#'+await trigger.getAttribute('aria-controls'));
+          await popup.locator('[data-settings-choice-option="'+value+'"]').click();
+          await popup.waitFor({state:'detached'});
+          await page.waitForFunction(([key,value])=>toolsEntry.getState().preferences[key]===value&&document.querySelector('[data-island-tools]').getAttribute('aria-busy')==='false',[key,value]);
+          assert.equal(await source.inputValue(),String(value));
+        }
+        const filter=page.locator('[data-island-tool-key="clipboardFilter"]');
+        const filterTrigger=filter.locator('..').locator('[data-settings-choice-trigger]');
+        await filterTrigger.click();
+        await page.locator('#'+await filterTrigger.getAttribute('aria-controls')).locator('[data-settings-choice-option="0"]').click();
+        await page.waitForFunction(()=>toolsEntry.getState().preferences.clipboardFilter===0);
+        await page.locator('[data-island-tool-key="clipboardClearOnExit"]').click();
+        await page.waitForFunction(()=>toolsEntry.getState().preferences.clipboardClearOnExit===true&&document.querySelector('[data-island-tools]').getAttribute('aria-busy')==='false');
         await page.locator('[data-island-tool-action="copy"][data-island-tool-id="2"]').click();
         await page.waitForFunction(()=>document.querySelector('[data-island-tool-status]').textContent==='已拷贝');
         await page.locator('[data-island-tool-action="remove"][data-island-tool-id="1"]').click();
