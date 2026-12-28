@@ -757,8 +757,10 @@ struct DockSession::Impl {
         }
         if (resolvingDefaultApps.valid() &&
             resolvingDefaultApps.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            try { defaultApps = resolvingDefaultApps.get(); }
-            catch (...) { defaultApps.clear(); }
+            // A retry queries only previously unknown paths. Keep established
+            // registrations even if the follow-up Shell lookup fails.
+            try { defaultApps.merge(resolvingDefaultApps.get()); }
+            catch (...) { /* Retain established registrations. */ }
             defaultAppsCheckedAt = GetTickCount64();
         }
         if (rawPins.empty() && !resolvingDefaultApps.valid()) {
@@ -775,9 +777,11 @@ struct DockSession::Impl {
             if (rawPins != defaultAppPaths) defaultApps.clear();
             defaultAppPaths = rawPins;
             defaultAppsCheckedAt = now;
+            auto lookupPaths = rawPins;
+            for (const auto& entry : defaultApps) lookupPaths.erase(entry.first);
             try {
                 std::packaged_task<dock_sources::InstalledApps()> task(
-                    [rawPins] { return dock_sources::DefaultInstalledApps(rawPins); });
+                    [lookupPaths] { return dock_sources::DefaultInstalledApps(lookupPaths); });
                 auto completion = task.get_future();
                 std::thread(std::move(task)).detach();
                 resolvingDefaultApps = std::move(completion);
@@ -792,7 +796,7 @@ struct DockSession::Impl {
             const dock::RunningApp* match = nullptr;
             for (const auto& app : running) {
                 if (app.appId.empty() || pathKey(app.executable) != key) continue;
-                if (resolvingDefaultApps.valid()) pendingRunningPaths.insert(key);
+                if (resolvingDefaultApps.valid() && found == defaultApps.end()) pendingRunningPaths.insert(key);
                 const bool registered = found != defaultApps.end() && app.appId == found->second.appId;
                 if (!app.nativePackage && !registered) continue;
                 if (match && match->appId != app.appId) { match = nullptr; break; }
