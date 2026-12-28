@@ -345,6 +345,9 @@ struct NativeWidgetWindow::State {
             static const UINT dragImageMessage=RegisterWindowMessageW(L"ShellGetDragImage");
             if(dragImageMessage&&message==dragImageMessage)
                 if(const auto result=s->ports.event(hwnd,message,w,l))return *result;
+            if(message>=WM_APP&&message<0xc000&&message!=NativeWidgetWindow::UpdateMessage&&
+                message!=LumeMaterialStatusChangedMessage&&message==s->ports.featureMessage)
+                if(const auto result=s->ports.event(hwnd,message,w,l))return *result;
             switch(message){
                 case WM_TIMER:case WM_TIMECHANGE:case WM_SETTINGCHANGE:case WM_POWERBROADCAST:
                 case WM_MOUSEWHEEL:case WM_MOUSEHWHEEL:case WM_KEYDOWN:case WM_SYSKEYDOWN:

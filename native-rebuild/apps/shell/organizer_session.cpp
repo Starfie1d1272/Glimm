@@ -124,6 +124,7 @@ std::string CreateUuid(){
 WidgetWindowPorts Shelf(WidgetWindowPorts ports,std::function<float(float,float)> radius,
     std::function<std::optional<WidgetRect>(float,float)> reveal,std::function<void(bool)> visibility){
     ports.contentVisibilityChanged=std::move(visibility);
+    ports.featureMessage=organizer_icon_ipc::ContextMenuFinishedMessage;
     ports.shelf=true;ports.glassScope=lume::platform::windows::glass_scope::Organizer;ports.cornerRadius=std::move(radius);ports.revealBounds=std::move(reveal);return ports;
 }
 }

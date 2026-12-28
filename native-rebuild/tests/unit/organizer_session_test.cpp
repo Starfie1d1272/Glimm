@@ -1262,7 +1262,7 @@ int main(int argc,char** argv){
         const auto finished=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         Expect(finished!=nullptr,"create isolated organizer fixture watchdog");
         std::thread watchdog([&]{Expect(WaitForSingleObject(finished,60000)==WAIT_OBJECT_0,
-            "isolated organizer drag and rename fixture exceeded 60 seconds");});
+            "isolated organizer drag and rename fixture completes within 60 seconds");});
         const auto name=L"LumeOrganizerReturnDrop-"+std::to_wstring(GetCurrentProcessId());
         const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Expect(desktop!=nullptr,"create isolated return-drop desktop");
         int result=1;std::thread run([&]{Expect(SetThreadDesktop(desktop)!=FALSE,"bind isolated return-drop desktop");
