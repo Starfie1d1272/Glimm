@@ -367,6 +367,8 @@ int Scenario(bool toolbarOnly) {
         Check(status.Apply(GetModuleHandleW(nullptr),{left,right},true,false,
               [&](TopStatusBar::Action,HWND,RECT){++clicks;},{}),"create optional native top status bars");
         status.Observe({});
+        Check(status.Covers(left,TopStatusBar::Action::Tray)&&status.Covers(right,TopStatusBar::Action::Controls),
+              "visible status controls cover each corresponding Dock display");
         std::vector<HWND> bars;
         EnumThreadWindows(GetCurrentThreadId(),[](HWND window,LPARAM data)->BOOL {
             wchar_t name[64]{};GetClassNameW(window,name,64);
@@ -392,8 +394,10 @@ int Scenario(bool toolbarOnly) {
         Check(clicks==1,"a press and release in the same control activate once");
         const auto island=Window(L"GlimmIslandLayoutFixture",screen0);
         island_layout::Publish(island,screen0);
-        Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y),
-              "an expanded Island withdraws intersecting controls");
+        Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y)&&
+              !status.Covers(left,TopStatusBar::Action::Tray)&&!status.Covers(left,TopStatusBar::Action::Controls)&&
+              status.Covers(right,TopStatusBar::Action::Tray),
+              "an expanded Island withdraws intersecting controls and dedup coverage only on that display");
         RECT otherRegion{};
         Check(GetWindowRgn(other,region)!=ERROR&&GetRgnBox(region,&otherRegion)!=ERROR&&!IsRectEmpty(&otherRegion),
               "the Island cannot hide controls on the unaffected display");
@@ -405,11 +409,17 @@ int Scenario(bool toolbarOnly) {
         DeleteObject(region);
         window_layer::Context full;full.fullscreen.push_back(left.bounds);
         status.Observe(full);
-        Check(!IsWindowVisible(bar)&&IsWindowVisible(other),"fullscreen hides only the covered display's bar");
+        Check(!IsWindowVisible(bar)&&IsWindowVisible(other)&&!status.Covers(left,TopStatusBar::Action::Tray)&&
+              status.Covers(right,TopStatusBar::Action::Tray),"fullscreen hides only the covered display's bar and restores its Dock fallback");
         status.Observe({});
         Check(IsWindowVisible(bar)&&IsWindowVisible(other),"top bars return after fullscreen");
         status.Stop();
         Check(!status.Running()&&!IsWindow(bar)&&!IsWindow(other),"disabling releases both native HWNDs");
+        Check(status.Apply(GetModuleHandleW(nullptr),{left},true,false,{},{}),"select primary status display");
+        status.Observe({});
+        Check(status.Covers(left,TopStatusBar::Action::Tray)&&!status.Covers(right,TopStatusBar::Action::Tray),
+              "primary-only status bar cannot deduplicate controls on a secondary display");
+        status.Stop();
     }
     HWND settings=Window(L"LumeProbeWindowedSettings",{100,100,700,600},WS_OVERLAPPEDWINDOW);
     ShowWindow(settings,SW_SHOW);SetForegroundWindow(settings);

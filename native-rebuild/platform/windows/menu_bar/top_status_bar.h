@@ -33,6 +33,7 @@ public:
     void Stop();
     bool Running() const;
     bool Owns(HWND) const;
+    bool Covers(const DisplayMonitor&, Action) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

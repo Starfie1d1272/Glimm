@@ -453,4 +453,14 @@ bool TopStatusBar::Running() const{return !impl_->bars.empty();}
 bool TopStatusBar::Owns(HWND window) const {
     return window && std::any_of(impl_->bars.begin(),impl_->bars.end(),[&](const auto& bar){return bar->window==window;});
 }
+bool TopStatusBar::Covers(const DisplayMonitor& monitor, Action action) const {
+    for (const auto& bar:impl_->bars) {
+        if (!SameDisplay(bar->monitor,monitor) || bar->hidden || !bar->regionReady ||
+            !IsWindowVisible(bar->window)) continue;
+        for (const auto& cell:bar->hits)
+            if (cell.first==action && !IsRectEmpty(&cell.second)) return true;
+    }
+    return false;
+}
+
 }

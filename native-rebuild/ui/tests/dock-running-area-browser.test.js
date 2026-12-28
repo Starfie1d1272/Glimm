@@ -29,7 +29,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
             if(!this.pending)throw new Error('No Dock request is pending');
             const [,,key,value]=this.pending.split('|');this.pending=null;
             if(!fail){
-              if(['showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','summonEnabled','reflection'].includes(key))state[key]=value==='true';
+              if(['showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarAllDisplays','topStatusBarAutoDedup','summonEnabled','reflection'].includes(key))state[key]=value==='true';
               else if(['screen','animationDuration','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
               else if(['material','edge','summonMode'].includes(key))state[key]=value;
               else if(key==='summonShortcut')Object.assign(state,{summonShortcutCode:Number(value),summonHotkeyRegistered:!!Number(value)});
@@ -102,6 +102,18 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBarReserve|false');
           await page.evaluate(()=>runningAreaFixture.reply());
           assert.equal(await topReserve.getAttribute('aria-checked'),'false');
+          const allDisplays=page.locator('[data-action="dock-top-status-bar-all-displays"]');
+          const dedup=page.locator('[data-action="dock-top-status-bar-auto-dedup"]');
+          assert.equal(await allDisplays.getAttribute('aria-checked'),'false');
+          assert.equal(await dedup.getAttribute('aria-checked'),'true');
+          await allDisplays.click();
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBarAllDisplays|true');
+          await page.evaluate(()=>runningAreaFixture.reply());
+          assert.equal(await allDisplays.getAttribute('aria-checked'),'true');
+          await dedup.click();
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBarAutoDedup|false');
+          await page.evaluate(()=>runningAreaFixture.reply());
+          assert.equal(await dedup.getAttribute('aria-checked'),'false');
           await topBar.click();
           assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBar|false');
           await page.evaluate(()=>runningAreaFixture.reply());
@@ -191,7 +203,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           [...box.querySelectorAll('[data-action],[data-dock-material],[data-dock-summon-shortcut]')].map(control=>
             control.dataset.action||control.dataset.dockMaterial||'shortcut')));
         assert.deepEqual(groups,[['liquid-glass','frosted-glass','acrylic','none'],['dock-animation','dock-animateRestore','dock-animateLaunch','dock-animateClose'],['dock-launchpad-enabled'],['dock-show-start-menu','dock-show-running','dock-system-tray','dock-show-notification-area','dock-replace-taskbar','dock-reserve-work-area'],
-          ['dock-top-status-bar','dock-top-status-bar-reserve'],['dock-summon-enabled','shortcut','dock-summon-clear']]);
+          ['dock-top-status-bar','dock-top-status-bar-reserve','dock-top-status-bar-all-displays','dock-top-status-bar-auto-dedup'],['dock-summon-enabled','shortcut','dock-summon-clear']]);
         const motion=page.locator('[data-action="dock-animation"]');
         const options=page.locator('[data-dock-animation-options]');
         assert.equal(await options.isVisible(),false);
