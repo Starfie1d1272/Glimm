@@ -1,5 +1,7 @@
 #include "platform/windows/application_settings/application_settings_ports.h"
+#include "platform/windows/product_identity.h"
 #include <windows.h>
+#include <sddl.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -52,12 +54,9 @@ public:
         };
         const auto foreign = EnabledStartupEntry(L"\"C:\\Other\\Other.exe\"");
         seed(L"OtherProgram", foreign);
-        // The logon task is faked: tests must never add a real scheduled task.
-        int ensured = 0, removed = 0; bool userDisabled = false; std::wstring taskExecutable, taskArguments;
-        StartupTaskHooks hooks{[&](const std::wstring& path, const std::wstring& arguments) {
-                                   ++ensured; taskExecutable = path; taskArguments = arguments; return true; },
-                               [&] { ++removed; return true; }, [&] { return userDisabled; }};
-        const auto port = CreateApplicationStartupRegistration(false, hooks);
+        // Only a fake retirement hook; never touch the user's actual Task Scheduler.
+        int retired = 0;
+        const auto port = CreateApplicationStartupRegistration(false, [&] { ++retired; return true; });
         const auto executable = ApplicationSettingsExecutablePath();
         const auto command = StartupCommand(executable);
         Require(command.has_value(), "测试可执行路径可构造命令");
@@ -65,16 +64,40 @@ public:
         StartupEntry actual;
         Require(port->Read(actual) && !actual.exists && port->Write(enabled) &&
                 port->Read(actual) && SameStartupEntry(actual, enabled), "生产适配器在隔离注册表真实写入并读回");
-        Require(ensured >= 2 && taskExecutable == executable && taskArguments == L"--tray-only",
-                "开启开机启动时同步登录计划任务，参数与 Run 入口一致");
-        userDisabled = true; removed = 0;
-        Require(port->Read(actual) && removed == 1, "任务管理器禁用 Run 入口后移除登录计划任务");
-        userDisabled = false; removed = 0;
-        Require(port->Write({}) && port->Read(actual) && !actual.exists, "生产适配器删除本实例入口");
-        Require(removed >= 1, "关闭开机启动时移除登录计划任务");
+        Require(retired == 1, "old duplicate task is retired once");
+        RegistryKey approval;
+        Require(RegCreateKeyExW(isolated_.value,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+                0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &approval.value, nullptr) == ERROR_SUCCESS,
+                "create isolated Windows Startup Apps approval");
+        BYTE disabled[12]{3};
+        Require(RegSetValueExW(approval.value, product::StableName, 0, REG_BINARY, disabled, sizeof(disabled)) ==
+                ERROR_SUCCESS && port->Read(actual) && actual.disabledByUser,
+                "respect disabled Windows Startup Apps setting");
+        Require(port->Write(enabled) && port->Read(actual) && SameStartupEntry(actual, enabled),
+                "explicit enable also updates Windows approval");
+        Require(port->Write({}) && port->Read(actual) && !actual.exists, "remove only this app's Run value");
         const auto legacy = EnabledStartupEntry(L"\"" + executable.substr(0, executable.find_last_of(L"\\/") + 1) +
                                                  L"lume.exe\" -tray-only");
-        seed(L"Lume", legacy);
+        seed(product::StableName, legacy);
+        // Deny only SET_VALUE on the private approval key. A failed approval
+        // write must leave the original legacy Run bytes and disabled flag.
+        DWORD aclBytes=0;
+        RegGetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,nullptr,&aclBytes);
+        std::vector<BYTE> originalAcl(aclBytes);
+        Require(aclBytes && RegGetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,
+                reinterpret_cast<PSECURITY_DESCRIPTOR>(originalAcl.data()),&aclBytes)==ERROR_SUCCESS,"read private approval ACL");
+        Require(RegSetValueExW(approval.value,product::StableName,0,REG_BINARY,disabled,sizeof(disabled))==ERROR_SUCCESS,"seed disabled approval");
+        PSECURITY_DESCRIPTOR readOnly=nullptr;
+        Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(D;;0x00000002;;;WD)(A;;KA;;;WD)",SDDL_REVISION_1,&readOnly,nullptr)!=FALSE,"construct private approval denial");
+        const auto aclResult=RegSetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,readOnly);
+        LocalFree(readOnly);
+        Require(aclResult==ERROR_SUCCESS,"deny write on isolated approval key");
+        auto disabledLegacy=legacy;disabledLegacy.disabledByUser=true;
+        const bool rejected=!port->Write(enabled) && port->Read(actual) && SameStartupEntry(actual,disabledLegacy);
+        Require(RegSetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,
+                reinterpret_cast<PSECURITY_DESCRIPTOR>(originalAcl.data()))==ERROR_SUCCESS,"restore private approval ACL");
+        Require(rejected,"approval write denial preserves the original Run and approval");
         Require(port->Write(enabled) && port->Read(actual) && SameStartupEntry(actual, enabled),
                 "同目录旧入口可迁移为原生命令");
         Require(port->Write(legacy) && port->Read(actual) && SameStartupEntry(actual, legacy),
@@ -82,12 +105,15 @@ public:
         Require(port->Write({}) && port->Read(actual) && !actual.exists, "明确关闭删除同目录旧入口");
         for (const auto& unknown : {foreign, StartupEntry{true, REG_BINARY, {0, 1, 2, 255}},
                                    EnabledStartupEntry(L"\"C:\\Other\\lume.exe\" -tray-only")}) {
-            seed(L"Lume", unknown);
+            seed(product::StableName, unknown);
             Require(!port->Write(enabled) && port->Read(actual) && SameStartupEntry(actual, unknown),
                     "生产适配器不能覆盖同名无关程序");
             Require(!port->Write({}) && port->Read(actual) && SameStartupEntry(actual, unknown),
                     "生产适配器不能删除同名无关程序");
         }
+        int foreignRetirements = 0;
+        const auto conflictReader = CreateApplicationStartupRegistration(false,[&]{++foreignRetirements;return true;});
+        Require(conflictReader->Read(actual) && foreignRetirements==0,"another installation's Run never triggers legacy task retirement");
         const auto verification = CreateApplicationStartupRegistration(true);
         StartupEntry untouched;
         Require(port->Read(untouched) && verification->Read(actual) && !actual.exists &&
