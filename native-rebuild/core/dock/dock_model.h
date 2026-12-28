@@ -70,6 +70,8 @@ struct Preferences {
     bool showNotificationArea = true;
     bool replaceTaskbar = false;
     bool reserveWorkArea = false;
+    bool topStatusBar = false;
+    bool topStatusBarReserve = true;
     bool showRunning = true;   // separate running-app section; pinned running state is retained
     bool runningPreview = false;
     bool animation = false, animateRestore = true, animateLaunch = true, animateClose = true;

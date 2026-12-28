@@ -40,6 +40,8 @@ const toggles={
   'dock-show-notification-area':['dock','showNotificationArea','showNotificationArea'],
   'dock-replace-taskbar':['dock','replaceTaskbar','replaceTaskbar'],
   'dock-reserve-work-area':['dock','reserveWorkArea','reserveWorkArea'],
+  'dock-top-status-bar':['dock','topStatusBar','topStatusBar'],
+  'dock-top-status-bar-reserve':['dock','topStatusBarReserve','topStatusBarReserve'],
   'dock-summon-enabled':['dock','summonEnabled','summonEnabled'],
   'icons-autoHide':['icons','autoHide','enableAutoHide'],'icons-restoreOnInput':['icons','restoreOnInput','showIconsOnAnyInput'],
   'taskbar-transparent':['taskbar','transparent','transparentTaskbar'],'taskbar-autoHide':['taskbar','autoHide','autoHideTaskbar'],
@@ -66,7 +68,7 @@ export function createComponentSettingsCommands({getState,request,send,showNotic
     action(action) {
       const state=getState();
       if(Object.hasOwn(toggles,action)){
-        const [scope,key,property]=toggles[action];request(scope,key,!state[scope][property]);return true;
+        const [scope,key,property]=toggles[action];request(scope,key,!(state[scope][property]??(property==='topStatusBarReserve')));return true;
       }
       if(resets.has(action)){const scope=resets.get(action);request(scope,'reset');resetGlass?.(scope);return true;}
       if(action==='reset'){request('clock','reset');resetGlass?.('clock');return true;}

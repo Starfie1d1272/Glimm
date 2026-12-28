@@ -41,12 +41,12 @@ export function validDockState(message) {
   const keys=['version','type','enabled','running','material','reflection','systemTray',
     'iconScale','position','bottomOffset','iconSpacing','pinned','added',
     'materialStatus','loadStatus','error','result','saved'];
-  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animationAvailable','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','replaceTaskbar','reserveWorkArea','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadRemoved','positionMode','positionOffset'];
+  const optional=['screen','screenCount','screenNames','reflectionRatio','reflectionTransparency','showRunning','runningPreview','animationAvailable','animation','animateRestore','animateLaunch','animateClose','animationDuration','showStartMenu','launchpadEnabled','edge','showNotificationArea','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarRunning','summonEnabled','summonMode','summonShortcutCode','summonHotkeyRegistered','visibleItems','layersVisible','missingIcons','iconCachePaths','launchpadScale','launchpadIconScale','launchpadMaximized','launchpadRemoved','positionMode','positionOffset'];
   return !!message&&typeof message==='object'&&!Array.isArray(message)&&
     keys.every(key=>Object.hasOwn(message,key))&&Object.keys(message).every(key=>keys.includes(key)||optional.includes(key))&&
     message.version===1&&message.type==='dock-state'&&
     ['enabled','running','saved','reflection','systemTray'].every(key=>typeof message[key]==='boolean')&&
-    ['showNotificationArea','replaceTaskbar','reserveWorkArea'].every(key=>!Object.hasOwn(message,key)||typeof message[key]==='boolean')&&
+    ['showNotificationArea','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','topStatusBarRunning'].every(key=>!Object.hasOwn(message,key)||typeof message[key]==='boolean')&&
     (message.screen===undefined||inRange(message.screen,0,64))&&
     (message.screenCount===undefined||inRange(message.screenCount,0,64))&&
     (!Object.hasOwn(message,'screenNames')||validScreenNames(message.screenNames,message.screenCount))&&
@@ -264,6 +264,9 @@ export function dockPage(state,tab='dock') {
     `<div class="setting-row"><label>${t('系统托盘','System tray')}</label>${toggle(state.dock.showNotificationArea??true,t('系统托盘','System tray'),'dock-show-notification-area',disabled)}</div>`+
     `<div class="setting-row"><label>${t('接管系统任务栏','Replace Windows taskbar')}</label>${toggle(state.dock.replaceTaskbar??false,t('接管系统任务栏','Replace Windows taskbar'),'dock-replace-taskbar',disabled)}</div>`+
     `<div class="setting-row"><label>${t('为 Dock 预留空间','Reserve space for the Dock')}</label>${toggle(state.dock.reserveWorkArea??false,t('为 Dock 预留空间','Reserve space for the Dock'),'dock-reserve-work-area',disabled)}</div>`,t('显示','Display'))+
+    settingsGroup(`<div class="setting-row"><label>${t('顶部状态栏','Top status bar')}</label>${toggle(state.dock.topStatusBar??false,t('顶部状态栏','Top status bar'),'dock-top-status-bar',disabled)}</div>`+
+    `<div class="setting-row" data-dock-top-reserve${state.dock.topStatusBar?'':' hidden'}><label>${t('为顶部栏预留空间','Reserve space for the top bar')}</label>${toggle(state.dock.topStatusBarReserve??true,t('为顶部栏预留空间','Reserve space for the top bar'),'dock-top-status-bar-reserve',disabled)}</div>`+
+    `<p>${t('跟随 Dock 的显示器，顶部集中显示时间、输入语言和系统状态，中央为灵动岛保留空间。','Uses the Dock displays to show time, input language and system status, leaving the middle free for the Dynamic Island.')}</p>`,t('顶部状态栏','Top status bar'))+
     settingsGroup(`<div class="setting-row"><label>${t('启用唤出','Enable summon')}</label>${toggle(state.dock.summonEnabled,t('Dock 栏唤出','Summon Dock'),'dock-summon-enabled',disabled)}</div>`+
     summonModeRows(state.dock,disabled)+summonShortcutRow(state),t('Dock 栏唤出','Summon Dock'))+
     settingsReset('dock-reset',disabled,{currentStyle:true}):
@@ -367,12 +370,13 @@ export function syncDockControls(root,state) {
     button.classList.toggle('checked',shown);
     button.setAttribute('aria-checked',String(shown));syncSettingsControlBusy(button,disabled);
   });
-  for(const [action,value] of [['dock-replace-taskbar',state.dock.replaceTaskbar],['dock-reserve-work-area',state.dock.reserveWorkArea]]) {
+  for(const [action,value] of [['dock-replace-taskbar',state.dock.replaceTaskbar],['dock-reserve-work-area',state.dock.reserveWorkArea],['dock-top-status-bar',state.dock.topStatusBar],['dock-top-status-bar-reserve',state.dock.topStatusBarReserve??true]]) {
     root.querySelectorAll(`[data-action="${action}"]`).forEach(button=>{
       button.classList.toggle('checked',!!value);
       button.setAttribute('aria-checked',String(!!value));syncSettingsControlBusy(button,disabled);
     });
   }
+  const topReserve=root.querySelector('[data-dock-top-reserve]');if(topReserve)topReserve.hidden=!state.dock.topStatusBar;
   const reset=root.querySelector('[data-action="dock-reset"]');if(reset)syncSettingsControlBusy(reset,disabled);
   root.querySelectorAll('[data-action="dock-summon-enabled"]').forEach(button=>{
     button.classList.toggle('checked',state.dock.summonEnabled);

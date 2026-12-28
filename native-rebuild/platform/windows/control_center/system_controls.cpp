@@ -494,7 +494,24 @@ bool PositionOverflow(HWND tray, HWND overflow, POINT anchor, TrayPlacement plac
     }
     return false;
 }
+void ReadBattery(State& state) {
+    SYSTEM_POWER_STATUS power{};
+    if (GetSystemPowerStatus(&power) && power.BatteryLifePercent != 255 && !(power.BatteryFlag & 128)) {
+        state.batteryAvailable = true;
+        state.battery = power.BatteryLifePercent;
+        state.charging = (power.BatteryFlag & BATTERY_FLAG_CHARGING) || power.ACLineStatus == 1;
+    }
+}
 }  // namespace
+
+State ReadStatus() {
+    State state;
+    ReadAdapters(state);
+    if (state.wifiAdapter.value_or(false)) ReadWifi(state);
+    ReadAudio(state);
+    ReadBattery(state);
+    return state;
+}
 
 State Read(const std::wstring& display, bool readBrightness) {
     State state;
@@ -530,12 +547,7 @@ State Read(const std::wstring& display, bool readBrightness) {
         state.display = chosen.device;
         state.brightness = chosen.level;
     }
-    SYSTEM_POWER_STATUS power{};
-    if (GetSystemPowerStatus(&power) && power.BatteryLifePercent != 255 && !(power.BatteryFlag & 128)) {
-        state.batteryAvailable = true;
-        state.battery = power.BatteryLifePercent;
-        state.charging = (power.BatteryFlag & BATTERY_FLAG_CHARGING) || power.ACLineStatus == 1;
-    }
+    ReadBattery(state);
     // Checked on every read and cheaply: the taskbar exists. Finding the
     // overflow button (UI Automation, slow, and not ready while Explorer
     // starts) waits for the click, so the row never appears late.

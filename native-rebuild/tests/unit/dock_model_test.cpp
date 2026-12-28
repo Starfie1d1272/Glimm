@@ -30,6 +30,18 @@ int main() {
         prefs.screen = 0;
         Check(!Valid(prefs, key) && !Encode(prefs, encoded), "all screens cannot carry a single panel identity");
     }
+    {
+        Preferences saved, restored;
+        std::string bytes;
+        Check(!saved.topStatusBar && saved.topStatusBarReserve, "top bar is off by default with optional reservation");
+        saved.topStatusBar = true;
+        saved.topStatusBarReserve = false;
+        Check(Encode(saved, bytes) && Decode(bytes, restored, key) && restored.topStatusBar && !restored.topStatusBarReserve,
+              "top bar settings round-trip independently of Dock work-area reservation");
+    }
+    Check(lume::ui::ParsePageCommand(L"v1|dock|topStatusBar|true") == lume::ui::PageCommand::DockTopStatusBarOn &&
+          lume::ui::ParsePageCommand(L"v1|dock|topStatusBarReserve|false") == lume::ui::PageCommand::DockTopStatusBarReserveOff &&
+          lume::ui::ParsePageCommand(L"v1|dock|topStatusBar|1") == lume::ui::PageCommand::Invalid, "top bar bridge accepts explicit booleans");
     Check(Preferences{}.reflectionTransparency == 50, "Dock reflection defaults to half opacity");
     Preferences defaultReflection, savedReflection;
     Check(Decode(R"({"version":1,"enabled":false,"frosted":false,"pinned":[],"added":[]})",
