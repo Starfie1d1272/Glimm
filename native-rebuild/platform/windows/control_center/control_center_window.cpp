@@ -2,6 +2,7 @@
 #include "platform/windows/control_center/control_center_window.h"
 #include "platform/windows/dock/dock_popup_bounds.h"
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/system_status_monitor.h"
 #include "platform/windows/control_center/network_controls.h"
 #include "platform/windows/control_center/panel_worker.h"
 #include "platform/windows/material/material_api.h"
@@ -76,6 +77,7 @@ const wchar_t* SettingsUri(const std::string& page) {
 // Bluetooth discovery and pairing have their own serial worker.
 struct Worker {
     std::weak_ptr<cc::PanelWorker> queue;
+    const std::shared_ptr<cc::SystemStatusMonitor> status = cc::SharedSystemStatus();
     cc::PanelWorker::Generation generation=0;
     std::wstring display;    // selected brightness display (worker only)
     std::string view;        // "", "wifi" or "bluetooth": the open list page (worker only)
@@ -87,7 +89,6 @@ struct Worker {
             if(generation!=current){generation=current;display.clear();view.clear();joining.clear();joinStatus.clear();joinDeadline=0;}
             bool full = false;
             const auto& v = job.value;
-            if (job.key == "status") return Json{{"statusOnly",Encode(cc::ReadStatus())}}.dump(-1, ' ', false, Json::error_handler_t::replace);
             if (job.key == "refresh") full = v.is_boolean() && v.get<bool>();
             else if (job.key == "wifi" && v.is_boolean()) cc::SetRadio(true, v.get<bool>());
             else if (job.key == "bluetooth" && v.is_boolean()) cc::SetRadio(false, v.get<bool>());
@@ -118,6 +119,8 @@ struct Worker {
             // Skip the read while more changes for the panel are queued.
             if(const auto active=queue.lock();active&&active->PendingActions(current))return {};
             const auto state = cc::Read(display, full);
+            if (const auto active = queue.lock())
+                active->PublishSnapshot(current,[&] { status->PublishPanel(state); });
             display = state.display;
             auto encoded = Encode(state);
             char accent[8]{};
@@ -200,7 +203,7 @@ struct ControlCenterWindow::Impl : std::enable_shared_from_this<Impl> {
     LayeredSurface surface;
     WidgetMaterialRuntime material;
     std::unique_ptr<todo_ui::Surface> passwordSurface;
-    Json state=Json::object(),bluetoothState=Json::object(),statusSnapshot=Json::object();
+    Json state=Json::object(),bluetoothState=Json::object();
     std::vector<HitTarget> hits;
     std::optional<HitTarget> pressedTarget;
     std::map<std::string,Pending> pending;
@@ -271,7 +274,7 @@ struct ControlCenterWindow::Impl : std::enable_shared_from_this<Impl> {
     }
     void ReadState(){
         BindWorker();const auto now=GetTickCount64();const bool full=!lastFullRead||now-lastFullRead>=30000;
-        if(full)lastFullRead=now;worker->Push(workerGeneration,{"refresh",full});
+        if(worker->Push(workerGeneration,{"refresh",full})&&full)lastFullRead=now;
     }
     bool Prewarm(){if(!window||closing)return false;if(!haveState&&!workerGeneration)ReadState();return true;}
     void Dismiss(){POINT point{};lastDismiss=GetCursorPos(&point)&&PtInRect(&anchor,point)?GetTickCount64():0;Close();}
@@ -296,10 +299,11 @@ struct ControlCenterWindow::Impl : std::enable_shared_from_this<Impl> {
     void Push(std::string key,Json value){
         if(!shown||!workerGeneration)return;
         if(bluetoothWorker&&(key=="pair"||key=="retry-devices")){ReadBluetooth(std::move(key),std::move(value));return;}
-        if(key=="volume"||key=="brightness"||key=="mute"||key=="wifi"||key=="bluetooth"||key=="hotspot"||key=="airplane")
-            pending[key]={value,GetTickCount64()+2500};
-        if(key=="bluetooth")StopBluetooth();
-        worker->Push(workerGeneration,{std::move(key),std::move(value)});
+        if(key=="volume"||key=="brightness"||key=="mute"||key=="wifi"||key=="bluetooth"||key=="hotspot"||key=="airplane"){
+            if(!worker->Push(workerGeneration,{key,value}))return;
+            if(key=="bluetooth")StopBluetooth();
+            pending[std::move(key)]={std::move(value),GetTickCount64()+2500};
+        }else worker->Push(workerGeneration,{std::move(key),std::move(value)});
     }
     void Place(){
         if(!window)return;const int dpi=static_cast<int>(Dpi());
@@ -654,9 +658,8 @@ struct ControlCenterWindow::Impl : std::enable_shared_from_this<Impl> {
                 self->Render();
             }}return 0;
         case kState:if(self->workerGeneration&&static_cast<cc::PanelWorker::Generation>(wp)==self->workerGeneration){auto value=Json::parse(self->worker->Take(self->workerGeneration),nullptr,false);if(value.is_object()){
-            if(value.contains("statusOnly") && value["statusOnly"].is_object()) self->statusSnapshot=std::move(value["statusOnly"]);
-            else {self->state=std::move(value);self->statusSnapshot=self->state;self->fresh=self->haveState=true;self->ReadBluetooth();
-                if(self->shown)self->Render();}}if(!self->shown)self->worker->Unbind(std::exchange(self->workerGeneration,0));}return 0;
+            self->state=std::move(value);self->fresh=self->haveState=true;self->ReadBluetooth();
+            if(self->shown)self->Render();}if(!self->shown)self->worker->Unbind(std::exchange(self->workerGeneration,0));}return 0;
         case WM_DPICHANGED:self->Place();self->Render();return 0;
         case WM_CLOSE:self->Close();return 0;
         case WM_DESTROY:if(self->window==hwnd){self->Close();self->window=nullptr;self->closing=true;SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);}return 0;
@@ -692,43 +695,6 @@ bool ControlCenterWindow::Toggle(HINSTANCE instance,HWND owner,RECT anchor,Mater
     if(GetTickCount64()-lastDismiss.load()<350)return true;
     if(impl_&&impl_->window&&impl_->owner==owner&&impl_->look==look){impl_->anchor=anchor;impl_->edge=edge;return impl_->Show();}
     return Create(instance,owner,anchor,look,true,edge);
-}
-TopStatusLabels ControlCenterWindow::RefreshStatus(HINSTANCE instance, HWND owner, Material look) {
-    TopStatusLabels labels;
-    const auto now=GetTickCount64();
-    if (!IsOpen() && impl_ && impl_->workerGeneration && statusReadStarted_ && now-statusReadStarted_>=10000) {
-        impl_->worker->Unbind(std::exchange(impl_->workerGeneration,0));
-        statusReadStarted_=0;
-    }
-    if (!IsOpen() && (!lastStatusRead_ || now-lastStatusRead_>=5000)) {
-        lastStatusRead_=now;
-        if (!impl_ || !impl_->window || impl_->owner!=owner || impl_->look!=look)
-            Create(instance,owner,{},look,false);
-        if (impl_ && impl_->window && !impl_->workerGeneration) {
-            statusReadStarted_=now;
-            bool accepted=false;
-            try {
-                impl_->BindWorker();
-                accepted=impl_->worker->Push(impl_->workerGeneration,{"status",false});
-            } catch (...) {}
-            if (!accepted) {
-                if (impl_->workerGeneration) impl_->worker->Unbind(std::exchange(impl_->workerGeneration,0));
-                statusReadStarted_=0;
-            }
-        }
-    }
-    if (!impl_) return labels;
-    const auto& snapshot=impl_->statusSnapshot;
-    const auto wifi=snapshot.value("wifi",Json::object()), audio=snapshot.value("audio",Json::object()),
-        battery=snapshot.value("battery",Json::object());
-    labels.ethernet=snapshot.value("ethernet",false);
-    labels.wifiConnected=wifi.value("connected",false);
-    labels.networkAvailable=labels.ethernet||labels.wifiConnected||wifi.value("available",false)||wifi.value("on",false);
-    labels.audioAvailable=audio.value("available",false);labels.muted=audio.value("muted",false);
-    labels.volume=std::clamp(audio.value("volume",0),0,100);
-    labels.batteryAvailable=battery.value("available",false);labels.charging=battery.value("charging",false);
-    labels.batteryPercent=std::clamp(battery.value("percent",0),0,100);
-    return labels;
 }
 void ControlCenterWindow::Close(){if(impl_)impl_->Close();}
 bool ControlCenterWindow::IsOpen()const noexcept{return impl_&&impl_->window&&impl_->shown;}

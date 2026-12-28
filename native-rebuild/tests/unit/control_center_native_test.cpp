@@ -2,6 +2,7 @@
 #include "platform/windows/control_center/control_center_window.h"
 #include "platform/windows/control_center/panel_worker.h"
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/system_status_monitor.h"
 #include "platform/windows/control_center/tray_chevron.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/material/material_api.h"
@@ -38,6 +39,75 @@ void CALLBACK PrewarmShow(HWINEVENTHOOK,DWORD,HWND window,LONG object,LONG,DWORD
     if(object==OBJID_WINDOW&&GetClassNameW(window,name,64)&&wcscmp(name,L"LumeControlCenter")==0)++prewarmShows;
 }
 template<class F>void Wait(F test,const char* text){const auto end=GetTickCount64()+3000;while(!test()&&GetTickCount64()<end)Pump();Check(test(),text);Pump();}
+void HeadlessStatusRegression() {
+    struct Request {
+        std::atomic<unsigned> reads{0};
+        std::atomic<bool> proceed{false};
+    };
+    const auto request = std::make_shared<Request>();
+    cc::SystemStatusMonitor status([request] {
+        ++request->reads;
+        while (!request->proceed.load()) Sleep(2);
+        cc::SystemStatus sample;
+        sample.audioAvailable = true;
+        sample.volume = 43;
+        sample.wifiConnected = true;
+        sample.batteryAvailable = true;
+        sample.battery = 75;
+        return sample;
+    });
+    const cc::State stalePanel = [] {
+        cc::State sample;
+        sample.audioAvailable = true;
+        sample.volume = 7;
+        return sample;
+    }();
+    std::atomic<bool> panelReading{false}, panelMayFinish{false}, panelDone{false}, stalePublished{false};
+    std::shared_ptr<cc::PanelWorker> panelWorker;
+    panelWorker = std::make_shared<cc::PanelWorker>([&](auto generation, const auto&) {
+        panelReading = true;
+        while (!panelMayFinish.load()) Sleep(2);
+        stalePublished = panelWorker->PublishSnapshot(generation, [&] { status.PublishPanel(stalePanel); });
+        panelDone = true;
+        return std::string{};
+    });
+    const auto oldPanel = panelWorker->Bind([](auto) { return true; });
+    Check(panelWorker->Push(oldPanel, {"refresh", true}), "submit the old panel read");
+    Wait([&] { return panelReading.load(); }, "hold a read in the old panel generation");
+    panelWorker->Unbind(oldPanel);
+    const auto newPanel = panelWorker->Bind([](auto) { return true; });
+
+    const auto start = GetTickCount64();
+    Check(!status.Poll(true).audioAvailable && GetTickCount64() - start < 200,
+          "first topbar poll does not wait for the system read");
+    Wait([&] { return request->reads.load() == 1; }, "start the headless reader");
+    for (int i = 0; i < 20; ++i)
+        Check(!status.Poll(true).audioAvailable, "keep the last snapshot rather than waiting");
+    Check(request->reads == 1 && !FindWindowW(L"LumeControlCenter", nullptr),
+          "topbar status alone neither queues duplicate reads nor creates a panel");
+    request->proceed = true;
+    Wait([&] { return status.Poll(true).audioAvailable; }, "receive the typed windowless status");
+    const auto light = status.Poll(true);
+    Check(light.wifiConnected && light.volume == 43 && light.batteryAvailable && light.battery == 75,
+          "light read delivers actual typed labels");
+    panelMayFinish = true;
+    Wait([&] { return panelDone.load(); }, "retire the old panel read");
+    Check(!stalePublished && status.Poll(true).volume == 43,
+          "closed panel generation cannot overwrite a newer headless snapshot");
+
+    cc::State panel;
+    panel.audioAvailable = true;
+    panel.volume = 68;
+    panel.muted = true;
+    Check(panelWorker->PublishSnapshot(newPanel, [&] { status.PublishPanel(panel); }),
+          "accept a current panel generation");
+    const auto full = status.Poll(false);
+    Check(full.muted && full.volume == 68 && request->reads == 1,
+          "visible panel status is reused without a second read");
+    panelWorker->Unbind(newPanel);
+    Wait([&] { return !panelWorker->Running(); }, "release the test panel worker");
+    std::cout << "HEADLESS_STATUS_PASS\n";
+}
 void PrewarmVisibilityRegression(HWND owner){
     std::atomic<unsigned> reads{0};
     auto worker=std::make_shared<cc::PanelWorker>([&](auto,const auto&){++reads;Sleep(35);return std::string("{}");});
@@ -295,6 +365,8 @@ int main(int argc,char** argv){
     const auto previous=GetThreadDesktop(GetCurrentThreadId());const auto desktop=interaction||firstFrame?nullptr:CreateDesktopW((L"LumeControlCenterNative-"+std::to_wstring(GetCurrentProcessId())).c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
     Check(interaction||firstFrame||(desktop&&SetThreadDesktop(desktop)),"private desktop without changing the user's screen");
     Apartment apartment;
+    if(!interaction&&!firstFrame&&!fallback)HeadlessStatusRegression();
+    if(argument=="--status-only"){apartment.Close();SetThreadDesktop(previous);CloseDesktop(desktop);return 0;}
     if(firstFrame){WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=BackdropProc;wc.lpszClassName=L"LumeControlCenterFirstFrameBackdrop";RegisterClassW(&wc);}
     const auto owner=CreateWindowExW(firstFrame?WS_EX_TOPMOST|WS_EX_TOOLWINDOW:0,firstFrame?L"LumeControlCenterFirstFrameBackdrop":L"STATIC",L"Control center test owner",WS_POPUP|WS_VISIBLE,20,20,firstFrame?800:400,firstFrame?1040:100,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);Check(owner!=nullptr,"owner window");
     std::atomic<int> refreshes{0},wifiChanges{0},volume{-1},connections{0},outputs{0},pairings{0},bluetoothRetries{0},wifiRetries{0};

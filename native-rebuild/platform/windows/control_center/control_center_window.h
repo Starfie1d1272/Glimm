@@ -1,6 +1,5 @@
 #pragma once
 #include "core/dock/dock_model.h"
-#include "platform/windows/menu_bar/top_status_bar.h"
 #include <windows.h>
 #include <memory>
 #include <functional>
@@ -29,9 +28,6 @@ class ControlCenterWindow final {
     // Read one system snapshot asynchronously into a hidden lightweight HWND.
     // No browser/canvas/material is created and no hidden polling is retained.
     bool Prewarm(HINSTANCE instance, HWND owner, Material material = Material::Liquid);
-    // Feed the optional status bar from this panel's existing asynchronous
-    // snapshot; the bar never owns a second control backend.
-    TopStatusLabels RefreshStatus(HINSTANCE instance, HWND owner, Material material);
     void Close();
     bool IsOpen() const noexcept;
     HWND Handle() const noexcept;
@@ -43,6 +39,5 @@ class ControlCenterWindow final {
     std::shared_ptr<control_center::PanelWorker> worker_;
     std::shared_ptr<control_center::PanelWorker> bluetoothWorker_;
     std::function<bool(HWND,const wchar_t*)> openSettings_;
-    ULONGLONG lastStatusRead_ = 0, statusReadStarted_ = 0;
 };
 }  // namespace lume::platform::windows

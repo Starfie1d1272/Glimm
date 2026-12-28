@@ -2,6 +2,7 @@
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
 #include "platform/windows/control_center/control_center_window.h"
+#include "platform/windows/control_center/system_status_monitor.h"
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/diagnostics/runtime_log.h"
@@ -1661,8 +1662,20 @@ struct DockSession::Impl {
                         ShellExecuteW(owner,L"open",page,nullptr,nullptr,SW_SHOWNORMAL);
                     }
                 }
-            },[this](HWND owner) {
-                return options.verification?TopStatusLabels{}:controlCenter.RefreshStatus(instance,owner,ControlCenterLook());
+            },[this](HWND) {
+                TopStatusLabels labels;
+                if (options.verification) return labels;
+                const auto status = lume::platform::windows::control_center::SharedSystemStatus()->Poll(!controlCenter.IsOpen());
+                labels.ethernet = status.ethernet;
+                labels.wifiConnected = status.wifiConnected;
+                labels.networkAvailable = status.ethernet || status.wifiConnected || status.wifi.available || status.wifi.on;
+                labels.audioAvailable = status.audioAvailable;
+                labels.muted = status.muted;
+                labels.volume = std::clamp(status.volume, 0, 100);
+                labels.batteryAvailable = status.batteryAvailable;
+                labels.charging = status.charging;
+                labels.batteryPercent = std::clamp(status.battery, 0, 100);
+                return labels;
             },[this](bool active){return promotedTray.Poll(active&&!options.verification);},
               [this](const std::wstring& id,bool context){return !options.verification&&promotedTray.Activate(id,context);});
         if (!running) diag::Log("dock","top status bar unavailable");

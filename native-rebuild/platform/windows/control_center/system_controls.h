@@ -10,35 +10,38 @@ namespace lume::platform::windows::control_center {
 // WinRT radios, tethering) and belong on a worker thread with COM initialized.
 struct Choice { std::wstring id, name; };
 struct Radio { bool available = false, on = false; };
-struct State {
-    Radio wifi, bluetooth;
+struct SystemStatus {
+    Radio wifi;
     std::optional<bool> wifiAdapter; // unknown when adapter enumeration failed
     bool wifiConnected = false;   // active Wi-Fi adapter, even if SSID is unavailable
+    bool ethernet = false;        // a wired connection is up
+    bool audioAvailable = false, muted = false;
+    int volume = 0;               // 0-100
+    bool batteryAvailable = false, charging = false;
+    int battery = 0;
+};
+struct State : SystemStatus {
+    Radio bluetooth;
     std::wstring ssid;            // Wi-Fi name when accessible
     int signal = 0;               // 0-100
-    bool ethernet = false;        // a wired connection is up
     // Mobile hotspot. available=false: reason explains (no network, unsupported).
     bool hotspotAvailable = false, hotspotOn = false;
     std::wstring hotspotReason;
     // Lume's airplane mode: every radio off. Windows has no public API for the
     // system airplane switch; available needs at least one radio.
     bool airplaneAvailable = false, airplaneOn = false;
-    bool audioAvailable = false, muted = false;
-    int volume = 0;               // 0-100
     std::wstring output;          // default render endpoint id
     std::vector<Choice> outputs;
     bool brightnessAvailable = false;
     int brightness = 0;           // 0-100 of the selected display
     std::wstring display;         // GDI device name, for example \\.\DISPLAY1
     std::vector<Choice> displays; // only displays whose brightness can be set
-    bool batteryAvailable = false, charging = false;
-    int battery = 0;
 };
 // display: selected display (empty picks the first adjustable one).
 // readBrightness=false keeps the cached value (DDC/CI reads are slow).
 State Read(const std::wstring& display, bool readBrightness);
-// Narrow status projection: no radio enumeration, tethering or brightness reads.
-State ReadStatus();
+// Narrow status: no radio/output enumeration, tethering, SSID or brightness.
+SystemStatus ReadStatus();
 bool SetRadio(bool wifi, bool on);
 bool SetAirplane(bool on);
 bool SetHotspot(bool on);
