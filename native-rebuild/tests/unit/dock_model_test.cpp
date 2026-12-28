@@ -39,6 +39,34 @@ int main() {
         Check(Encode(saved, bytes) && Decode(bytes, restored, key) && restored.topStatusBar && !restored.topStatusBarReserve,
               "top bar settings round-trip independently of Dock work-area reservation");
     }
+    {
+        Preferences migrated, restored;
+        std::string bytes;
+        const std::string legacy = R"({"version":1,"enabled":true,"frosted":false,"pinned":["C:\\Apps\\Arke.exe","C:\\Apps\\Edge.exe"],"added":[],"replaceTaskbar":true,"statusBar":false,"statusBarReserve":false,"statusBarAllDisplays":true,"statusAutoDedup":false,"mirrorTaskbarPins":false,"hiddenTaskbarPins":["C:\\Apps\\Chrome.lnk"]})";
+        Check(Decode(legacy, migrated, key) && migrated.pinned == std::vector<std::string>{"C:\\Apps\\Arke.exe", "C:\\Apps\\Edge.exe"} &&
+              migrated.replaceTaskbar && !migrated.topStatusBar && !migrated.topStatusBarReserve &&
+              migrated.topStatusBarAllDisplays && !migrated.topStatusBarAutoDedup && !migrated.mirrorTaskbarPins &&
+              migrated.hiddenTaskbarPins == std::vector<std::string>{"C:\\Apps\\Chrome.lnk"}, "preview choices and ordered pins migrate");
+        Check(Encode(migrated, bytes) && bytes.find("\"statusBar\"") == std::string::npos && Decode(bytes, restored, key) &&
+              restored.pinned == migrated.pinned && restored.hiddenTaskbarPins == migrated.hiddenTaskbarPins &&
+              !restored.topStatusBar && !restored.topStatusBarReserve && restored.topStatusBarAllDisplays &&
+              !restored.topStatusBarAutoDedup && !restored.mirrorTaskbarPins, "preview choices survive canonical rewrite and reload");
+        const std::string prefix = R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"replaceTaskbar":true)";
+        Check(Decode(prefix + R"(,"statusBar":true})", restored, key) && restored.topStatusBar, "preview explicit enable migrates");
+        Check(Decode(prefix + R"(,"statusBarReserve":false})", restored, key) && restored.topStatusBar, "identifiable preview retains linked default");
+        Check(Decode(prefix + R"(,"mirrorTaskbarPins":false})", restored, key) && restored.topStatusBar && !restored.mirrorTaskbarPins,
+              "mirror-only preview retains linked default");
+        Check(Encode(restored, bytes) && Decode(bytes, migrated, key) && migrated.topStatusBar && !migrated.mirrorTaskbarPins,
+              "mirror-only preview survives canonical rewrite");
+        restored.topStatusBar = false;
+        Check(Encode(restored, bytes) && Decode(bytes, migrated, key) && !migrated.topStatusBar && !migrated.mirrorTaskbarPins,
+              "canonical explicit off survives mirror-only preferences");
+        Check(Decode(prefix + R"(,"statusBar":true,"topStatusBar":false})", restored, key) && !restored.topStatusBar, "current key takes precedence");
+        Check(Decode(prefix + "}", restored, key) && !restored.topStatusBar, "unmarked file retains current opt-in default");
+        Check(!Decode(prefix + R"(,"statusBar":1})", restored, key) &&
+              !Decode(prefix + R"(,"hiddenTaskbarPins":["relative.lnk"]})", restored, key) &&
+              !Decode(prefix + R"(,"unrecognised":true})", restored, key), "strict validation survives preview migration");
+    }
     Check(lume::ui::ParsePageCommand(L"v1|dock|topStatusBar|true") == lume::ui::PageCommand::DockTopStatusBarOn &&
           lume::ui::ParsePageCommand(L"v1|dock|topStatusBarReserve|false") == lume::ui::PageCommand::DockTopStatusBarReserveOff &&
           lume::ui::ParsePageCommand(L"v1|dock|topStatusBar|1") == lume::ui::PageCommand::Invalid, "top bar bridge accepts explicit booleans");

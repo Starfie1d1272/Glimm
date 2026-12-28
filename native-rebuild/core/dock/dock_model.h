@@ -72,6 +72,9 @@ struct Preferences {
     bool reserveWorkArea = false;
     bool topStatusBar = false;
     bool topStatusBarReserve = true;
+    bool topStatusBarAllDisplays = false, topStatusBarAutoDedup = true;
+    bool mirrorTaskbarPins = true;
+    std::vector<std::string> hiddenTaskbarPins;
     bool showRunning = true;   // separate running-app section; pinned running state is retained
     bool runningPreview = false;
     bool animation = false, animateRestore = true, animateLaunch = true, animateClose = true;

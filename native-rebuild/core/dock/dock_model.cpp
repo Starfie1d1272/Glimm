@@ -185,7 +185,7 @@ bool Valid(const Preferences& value, const TextKey& pathKey) {
            ValidBottomOffset(value.bottomOffset) && ValidIconSpacing(value.iconSpacing) &&
            ValidLumePosition(value.lumePosition, value.pinned.size()) &&
            ValidPaths(value.pinned, MaxPinned, pathKey) && ValidPaths(value.added, MaxAdded, pathKey) &&
-           ValidPaths(value.removed, MaxOrder, pathKey) &&
+           ValidPaths(value.removed, MaxOrder, pathKey) && ValidPaths(value.hiddenTaskbarPins, MaxOrder, pathKey) &&
            ValidOrder(value.order, value.collections, pathKey) && ValidCollections(value.collections, pathKey);
 }
 
@@ -221,8 +221,12 @@ bool Encode(const Preferences& value, std::string& output) {
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
         if (value.replaceTaskbar) text["replaceTaskbar"] = true;
         if (value.reserveWorkArea) text["reserveWorkArea"] = true;
-        if (value.topStatusBar) text["topStatusBar"] = true;
+        text["topStatusBar"] = value.topStatusBar;
         if (!value.topStatusBarReserve) text["topStatusBarReserve"] = false;
+        if (value.topStatusBarAllDisplays) text["topStatusBarAllDisplays"] = true;
+        if (!value.topStatusBarAutoDedup) text["topStatusBarAutoDedup"] = false;
+        if (!value.mirrorTaskbarPins) text["mirrorTaskbarPins"] = false;
+        if (!value.hiddenTaskbarPins.empty()) text["hiddenTaskbarPins"] = value.hiddenTaskbarPins;
         auto encoded = text.dump();
         if (encoded.size() > MaxPreferencesBytes) return false;
         output = std::move(encoded);
@@ -251,8 +255,11 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         optional += json.contains("showNotificationArea") ? 1 : 0;
         optional += json.contains("replaceTaskbar") ? 1 : 0;
         optional += json.contains("reserveWorkArea") ? 1 : 0;
-        optional += json.contains("topStatusBar") ? 1 : 0;
-        optional += json.contains("topStatusBarReserve") ? 1 : 0;
+        // Recognise the exact preview #69/#72 schema, not arbitrary keys.
+        for (const auto* field : {"topStatusBar", "topStatusBarReserve", "topStatusBarAllDisplays", "topStatusBarAutoDedup",
+                                  "statusBar", "statusBarReserve", "statusBarAllDisplays", "statusAutoDedup",
+                                  "mirrorTaskbarPins", "hiddenTaskbarPins"})
+            optional += json.contains(field) ? 1 : 0;
         for (const auto* key : {"transparent", "acrylic", "reflection", "systemTray", "controlCenter", "showRunning", "runningPreview", "animation", "animateRestore", "animateLaunch", "animateClose", "launchpadEnabled", "summonEnabled", "summonShortcutCode", "iconScale", "position", "positionMode", "positionOffset", "bottomOffset", "iconSpacing","launchpadScale","launchpadIconScale",
                                 "screen", "screenIdentity", "lumeVisible", "lumePosition", "reflectionRatio", "reflectionTransparency"})
             optional += json.contains(key) ? 1 : 0;
@@ -280,14 +287,27 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
             if (!json.at("reserveWorkArea").is_boolean()) return false;
             value.reserveWorkArea = json.at("reserveWorkArea").get<bool>();
         }
-        if (json.contains("topStatusBar")) {
-            if (!json.at("topStatusBar").is_boolean()) return false;
-            value.topStatusBar = json.at("topStatusBar").get<bool>();
+        // A preview-specific option proves this file used the linked default.
+        // Otherwise an absent enable key could be either a pre-preview or a
+        // current file; preserve the current explicit opt-in default.
+        const bool preview = json.contains("statusBar") || json.contains("statusBarReserve") ||
+            json.contains("statusBarAllDisplays") || json.contains("statusAutoDedup") ||
+            json.contains("mirrorTaskbarPins") || json.contains("hiddenTaskbarPins");
+        if (preview) value.topStatusBar = value.enabled && value.replaceTaskbar;
+        for (const auto& field : {std::pair{"statusBar", &value.topStatusBar},
+                                  std::pair{"statusBarReserve", &value.topStatusBarReserve},
+                                  std::pair{"statusBarAllDisplays", &value.topStatusBarAllDisplays},
+                                  std::pair{"statusAutoDedup", &value.topStatusBarAutoDedup},
+                                  std::pair{"topStatusBar", &value.topStatusBar},
+                                  std::pair{"topStatusBarReserve", &value.topStatusBarReserve},
+                                  std::pair{"topStatusBarAllDisplays", &value.topStatusBarAllDisplays},
+                                  std::pair{"topStatusBarAutoDedup", &value.topStatusBarAutoDedup},
+                                  std::pair{"mirrorTaskbarPins", &value.mirrorTaskbarPins}}) {
+            if (!json.contains(field.first)) continue;
+            if (!json.at(field.first).is_boolean()) return false;
+            *field.second = json.at(field.first).get<bool>();
         }
-        if (json.contains("topStatusBarReserve")) {
-            if (!json.at("topStatusBarReserve").is_boolean()) return false;
-            value.topStatusBarReserve = json.at("topStatusBarReserve").get<bool>();
-        }
+        if (json.contains("hiddenTaskbarPins") && !ReadPaths(json.at("hiddenTaskbarPins"), value.hiddenTaskbarPins)) return false;
         if (json.contains("animation")) value.animation = json.at("animation").get<bool>();
         if (json.contains("animateRestore")) value.animateRestore = json.at("animateRestore").get<bool>();
         if (json.contains("animateLaunch")) value.animateLaunch = json.at("animateLaunch").get<bool>();
