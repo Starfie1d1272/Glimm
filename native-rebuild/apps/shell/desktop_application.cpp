@@ -451,7 +451,7 @@ struct DesktopApplication::State {
                 // 打开设置 on a widget shows that widget's settings.
                 auto open=[this,file=path]{performance.Show(file);Open(ManagerPage::Performance);};
                 return std::make_unique<PerformanceSession>(instance,std::move(path),std::move(notify),std::move(open));},
-            [](const PerformanceSession& session){return session.Snapshot().enabled;}),
+            [](const PerformanceSession& session){return session.Snapshot().enabled;},".look"),
         pomodoro(this->options.pomodoroPreferencesPath,ui::PageCommand::PomodoroInstanceFirst,ui::PageCommand::PomodoroEnable,
             Notifier(ManagerPage::Pomodoro),
             [this,instance](std::string path,PomodoroSession::Notify notify){
@@ -462,7 +462,7 @@ struct DesktopApplication::State {
                 });
                 return session;
             },
-            [](const PomodoroSession& session){return session.Snapshot().enabled;}),
+            [](const PomodoroSession& session){return session.Snapshot().enabled;},".timer"),
         countdown(this->options.countdownPreferencesPath,ui::PageCommand::CountdownInstanceFirst,ui::PageCommand::CountdownEnable,
             Notifier(ManagerPage::Countdown),
             [this,instance](std::string path,CountdownSession::Notify notify){
@@ -471,13 +471,13 @@ struct DesktopApplication::State {
                 session->SetEditor([this](HWND owner,const countdown::Event& current,std::function<bool(std::string,int)> save){
                     OpenCountdownWidgetEditor(owner,current,std::move(save));});
                 return session;},
-            [](const CountdownSession& session){return session.Snapshot().enabled;}),
+            [](const CountdownSession& session){return session.Snapshot().enabled;},".event"),
         moments(this->options.momentsPreferencesPath,ui::PageCommand::MomentsInstanceFirst,ui::PageCommand::MomentsEnable,
             Notifier(ManagerPage::Moments),
             [this,instance](std::string path,MomentsSession::Notify notify){
                 auto open=[this,file=path]{moments.Show(file);Open(ManagerPage::Moments);};
                 return std::make_unique<MomentsSession>(instance,std::move(path),std::move(notify),std::move(open));},
-            [](const MomentsSession& session){return session.Snapshot().enabled;}),
+            [](const MomentsSession& session){return session.Snapshot().enabled;},".media"),
         spectrum(this->options.spectrumPreferencesPath,ui::PageCommand::SpectrumInstanceFirst,ui::PageCommand::SpectrumEnable,
             Notifier(ManagerPage::Spectrum),
             [this,instance](std::string path,SpectrumSession::Notify notify){
@@ -861,7 +861,7 @@ struct DesktopApplication::State {
     // The music widgets added with 新建音乐. Each keeps its own preferences in
     // "<music widget path>.instance-<n>.json"; the page knows the first only.
     std::string MusicDesktopExtraPath(std::size_t index)const{
-        return options.musicDesktop.path+".instance-"+std::to_string(index+1)+".json";
+        return widget_instance_files::Path(options.musicDesktop.path,index+1);
     }
     std::unique_ptr<MusicDesktopSession> MakeMusicDesktopExtra(std::size_t index){
         auto value=DesktopMusicOptions();
@@ -894,16 +894,8 @@ struct DesktopApplication::State {
         if(exiting||options.musicDesktop.path.empty())return;
         for(std::size_t index=0;index<musicDesktopExtras.size();++index){
             if(musicDesktopExtras[index]&&musicDesktopExtras[index]->Enabled())continue;
-            // The free slot starts from the defaults: its file goes, with the
-            // backup the store would otherwise recover from.
             musicDesktopExtras[index].reset();
-            std::error_code error;
-            const auto file=std::filesystem::u8path(MusicDesktopExtraPath(index));
-            const auto name=file.filename().wstring();
-            std::vector<std::filesystem::path> stale;
-            for(std::filesystem::directory_iterator entry(file.parent_path(),error),end;!error&&entry!=end;entry.increment(error))
-                if(entry->path().filename().wstring().rfind(name,0)==0)stale.push_back(entry->path());
-            for(const auto& path:stale)std::filesystem::remove_all(path,error);
+            if(!widget_instance_files::ClearForReuse(MusicDesktopExtraPath(index)))continue;
             auto session=MakeMusicDesktopExtra(index);
             session->Restore();
             session->HandleMessage(L"{\"version\":1,\"scope\":\"music-desktop\",\"action\":\"setEnabled\",\"value\":true}");
@@ -974,16 +966,16 @@ struct DesktopApplication::State {
         // Registration is startup order. Priorities preserve the production
         // teardown order independently of how features are declared below.
         lifecycle.Add({"wallpaper",150,start(wallpaper),stop(wallpaper),[this]{return wallpaper.HasWork();}});
-        lifecycle.Add({"clock",290,start(clock),stop(clock),[this]{return clock->Running();}});
-        lifecycle.Add({"calendar",280,start(calendar),stop(calendar),[this]{return calendar->Running();}});
-        lifecycle.Add({"performance",250,start(performance),stop(performance),[this]{return performance.Handle()!=nullptr;}});
-        lifecycle.Add({"spectrum",260,start(spectrum),stop(spectrum),[this]{return spectrum.Handle()!=nullptr;}});
-        lifecycle.Add({"pomodoro",262,start(pomodoro),stop(pomodoro),[this]{return pomodoro.Handle()!=nullptr;}});
-        lifecycle.Add({"countdown",264,start(countdown),stop(countdown),[this]{return countdown.Handle()!=nullptr;}});
-        lifecycle.Add({"moments",266,start(moments),stop(moments),[this]{return moments.Handle()!=nullptr;}});
-        lifecycle.Add({"almanac",240,start(almanac),stop(almanac),[this]{return almanac.Handle()!=nullptr;}});
+        lifecycle.Add({"clock",290,start(clock),stop(clock),[this]{return clock.AnyRunning(&ClockSession::Running);}});
+        lifecycle.Add({"calendar",280,start(calendar),stop(calendar),[this]{return calendar.AnyRunning(&CalendarSession::Running);}});
+        lifecycle.Add({"performance",250,start(performance),stop(performance),[this]{return performance.HasWindow();}});
+        lifecycle.Add({"spectrum",260,start(spectrum),stop(spectrum),[this]{return spectrum.HasWindow();}});
+        lifecycle.Add({"pomodoro",262,start(pomodoro),stop(pomodoro),[this]{return pomodoro.HasWindow();}});
+        lifecycle.Add({"countdown",264,start(countdown),stop(countdown),[this]{return countdown.HasWindow();}});
+        lifecycle.Add({"moments",266,start(moments),stop(moments),[this]{return moments.HasWindow();}});
+        lifecycle.Add({"almanac",240,start(almanac),stop(almanac),[this]{return almanac.HasWindow();}});
         lifecycle.Add({"today-todo",230,start(todayTodo),stop(todayTodo),[this]{return todayTodo.Handle()!=nullptr;}});
-        lifecycle.Add({"weather",220,start(weather),stop(weather),[this]{return weather.Handle()!=nullptr;}});
+        lifecycle.Add({"weather",220,start(weather),stop(weather),[this]{return weather.HasWindow();}});
         lifecycle.Add({"organizer",210,start(organizer),stop(organizer),[this]{return organizer.Handle()!=nullptr;}});
         lifecycle.Add({"desktop-icons",200,start(desktopIcons),stop(desktopIcons),[this]{return desktopIcons.Running()||desktopIcons.HasRecovery();}});
         lifecycle.Add({"minimize",300,[this]{if(options.minimizeVisible)minimize.Restore();},stop(minimize),[this]{return minimize.Running();}});
@@ -1000,7 +992,11 @@ struct DesktopApplication::State {
             dynamicIsland.SetEnglish(english);TodoSheetWindow::SetEnglish(english);ControlCenterWindow::SetEnglish(english);dynamicIsland.Restore();
         },stop(dynamicIsland),[this]{return dynamicIsland.Running();}});
         lifecycle.Add({"music-desktop",70,[this]{if(!options.musicDesktop.path.empty()){musicDesktop.Restore();RestoreMusicDesktopExtras();}},
-            [this]{for(auto& extra:musicDesktopExtras)if(extra)extra->Shutdown();musicDesktop.Shutdown();return true;},[this]{return musicDesktop.Running();}});
+            [this]{for(auto& extra:musicDesktopExtras)if(extra)extra->Shutdown();musicDesktop.Shutdown();return true;},[this]{
+                if(musicDesktop.Running())return true;
+                for(const auto& extra:musicDesktopExtras)if(extra&&extra->Running())return true;
+                return false;
+            }});
         lifecycle.Add({"notes",60,[this]{if(options.notesVisible)notes.Restore();},stop(notes),[this]{return notes.Active();}});
         lifecycle.Add({"application-settings",142,start(applicationSettings),stop(applicationSettings),[this]{return applicationSettings.HasWork();}});
         lifecycle.Add({"account",143,start(account),stop(account),[this]{return account.HasWork();}});

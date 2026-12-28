@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include "apps/shell/material_selection_request.h"
+#include "apps/shell/widget_instance_files.h"
 #include "core/ui/page_bridge.h"
 #include "platform/windows/material/glass_scope.h"
 #include <array>
@@ -11,7 +12,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace lume::shell {
 // The widgets of one kind on the desktop. The first is the one the component
@@ -41,16 +41,17 @@ public:
     // The page's "instance|1..Limit" commands are selectFirst and the Limit - 1 after it.
     static constexpr std::size_t Limit = 16;
 
-    WidgetInstances(std::string path, ui::PageCommand selectFirst, ui::PageCommand enable, Notify notify, Make make, Enabled enabled)
+    WidgetInstances(std::string path, ui::PageCommand selectFirst, ui::PageCommand enable, Notify notify, Make make, Enabled enabled,
+                    std::string sidecar = {})
         : path_(std::move(path)), selectFirst_(selectFirst), enable_(enable), notify_(std::move(notify)),
-          make_(std::move(make)), enabled_(std::move(enabled)) {
+          make_(std::move(make)), enabled_(std::move(enabled)), sidecar_(std::move(sidecar)) {
         items_[0] = Created(0);
     }
     WidgetInstances(const WidgetInstances&) = delete;
     WidgetInstances& operator=(const WidgetInstances&) = delete;
 
-    // The first widget stands for the kind where one is enough (the shared
-    // weather reading, the window the lifecycle watches).
+    // The first widget stands for the kind where one is enough (for example,
+    // the shared weather reading). Lifecycle checks must consider every slot.
     Session* operator->() { return items_[0].get(); }
     const Session* operator->() const { return items_[0].get(); }
     // The kind's glass scope: added widgets get one of their own derived from
@@ -73,6 +74,11 @@ public:
     Session& Selected() { return *items_[Shown()]; }
     const Session& Selected() const { return *items_[Shown()]; }
     HWND Handle() const { return items_[0]->Handle(); }
+    template<class Running> bool AnyRunning(Running running) const {
+        for (const auto& item : items_) if (item && std::invoke(running, *item)) return true;
+        return false;
+    }
+    bool HasWindow() const { return AnyRunning([](const Session& item) { return item.Handle() != nullptr; }); }
 
     bool Restore() {
         const bool ok = items_[0]->Restore();
@@ -154,7 +160,11 @@ public:
             if (Active(index) || paused_[index]) continue;
             // Never the widget whose menu is open: that one is on the desktop.
             items_[index].reset();
-            Forget(index);
+            if (!path_.empty()) {
+                if (!widget_instance_files::ClearForReuse(Path(index), sidecar_)) continue;
+                if (resetScope_ && glassKind_)
+                    resetScope_(platform::windows::glass_scope::ForInstance(glassKind_, static_cast<uint32_t>(index)));
+            }
             items_[index] = Created(index);
             items_[index]->Restore();
             Page(*items_[index], enable_, nullptr, 0);
@@ -171,23 +181,7 @@ private:
         -> decltype(session.HandlePage(command, owner)) { return session.HandlePage(command, owner); }
     template<class S> static auto Page(S& session, ui::PageCommand command, HWND, long)
         -> decltype(session.HandlePage(command)) { return session.HandlePage(command); }
-    // A reused slot starts from the defaults: its preferences go, and with
-    // them everything stored beside them under the same name (the backup the
-    // store would otherwise recover from, a style file, a cache).
-    void Forget(std::size_t index) const {
-        if (!index || path_.empty()) return;
-        std::error_code error;
-        const auto file = std::filesystem::u8path(Path(index));
-        if (resetScope_ && glassKind_) resetScope_(platform::windows::glass_scope::ForInstance(glassKind_, static_cast<uint32_t>(index)));
-        const auto name = file.filename().wstring();
-        std::vector<std::filesystem::path> stale;
-        for (std::filesystem::directory_iterator entry(file.parent_path(), error), end; !error && entry != end; entry.increment(error))
-            if (entry->path().filename().wstring().rfind(name, 0) == 0) stale.push_back(entry->path());
-        for (const auto& path : stale) std::filesystem::remove_all(path, error);
-    }
-    std::string Path(std::size_t index) const {
-        return index ? path_ + ".instance-" + std::to_string(index) + ".json" : path_;
-    }
+    std::string Path(std::size_t index) const { return widget_instance_files::Path(path_, index); }
     bool Active(std::size_t index) const {
         return index < Limit && items_[index] && enabled_(*items_[index]);
     }
@@ -290,6 +284,7 @@ private:
     Notify notify_;
     Make make_;
     Enabled enabled_;
+    std::string sidecar_;
     MaterialSelectionHandler material_;
     std::function<HWND()> owner_;
     uint32_t glassKind_ = 0;
