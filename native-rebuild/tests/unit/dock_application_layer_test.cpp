@@ -906,7 +906,7 @@ int Scenario(bool toolbarOnly) {
             // opening the preview nor selecting a window may retire the Dock
             // pair or its asynchronous material worker.
             policy={};policy.foreignForeground=true;policy.fullscreen={info.rcMonitor};
-            ApplyForegroundProtection(policy,true,cycle%2?QUNS_RUNNING_D3D_FULL_SCREEN:QUNS_PRESENTATION_MODE);
+            desktop_context::ApplyForegroundProtection(policy,true,cycle%2?QUNS_RUNNING_D3D_FULL_SCREEN:QUNS_PRESENTATION_MODE);
             Update(policy);SendMessageW(dock.Handle(),desktop_level::Message(),0,0);Pump(20);
             Check(IsWindowVisible(dock.Handle())&&IsWindowVisible(dock.BarHandle())&&
                   !Suppressed(dock.Handle())&&Surface(dock.BarHandle())==retainedGlass,
