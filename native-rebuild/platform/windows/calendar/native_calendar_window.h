@@ -22,7 +22,7 @@ public:
     // The caller restores the persisted preference separately from the last confirmed HWND frame.
     void RestorePreferredProfile(const calendar::Profile& profile){*preferences_.Active()=profile;}
     // Whose glass settings and corner radius this calendar uses.
-    void SetGlassScope(uint32_t scope){if(glassScope_==scope)return;glassScope_=scope;if(window_)Paint();}
+    void SetGlassScope(uint32_t scope){if(glassScope_==scope)return;glassScope_=scope;darkInk_=false;if(window_)Paint();}
     HWND Handle() const { return window_; }
     bool IsRunning() const { return window_!=nullptr; }
     WidgetMaterialState MaterialState() const {

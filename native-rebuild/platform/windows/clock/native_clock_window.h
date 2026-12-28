@@ -30,7 +30,7 @@ public:
     // material is attached again with the new scope on the next paint.
     void SetGlassScope(std::uint32_t scope) {
         if (glassScope_ == scope) return;
-        glassScope_ = scope; attachedRadius_ = -1;
+        glassScope_ = scope;darkInk_=false; attachedRadius_ = -1;
         if (window_ && !suspended_) Paint();
     }
     bool IsRunning() const { return window_ != nullptr && !suspended_; }

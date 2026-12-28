@@ -120,7 +120,7 @@ struct NativeWidgetWindow::State {
         return true;
     }
     void Stop(){
-        stopping=true;PublishVisibility();moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();
+        stopping=true;PublishVisibility();moveAnchored=false;interacting=false;ClearSnapGuides();material.Detach();darkInk=false;
         if(window){auto old=window;window=nullptr;if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);}
         if(display){RemovePropW(display,lume::window_ids::DesktopCompanionOwnerProp);DestroyWindow(display);display=nullptr;}
         surface.Release();displaySurface.Release();canvas.reset();bitmap={};hitBitmap={};hover=false;pressed=false;stopping=false;
@@ -184,7 +184,7 @@ struct NativeWidgetWindow::State {
         else if(!ports.bottom&&!display)canvas->Rounded(pane,radius,0xffffff,!prefs.transparent&&!ports.glass&&ports.hoverPane&&(hover||pressed)?.08f:1.f/255);
         const bool clipped=reveal&&canvas->PushClip(pane);
         if(clipped)canvas->Offset(pane.x,pane.y);
-        canvas->defaultInk = darkInk && !prefs.transparent && !prefs.acrylic && !prefs.solid &&
+        canvas->defaultInk = darkInk && lume::material::UsesAutomaticInk(ports.glassScope) && !prefs.transparent && !prefs.acrylic && !prefs.solid &&
             material.State()==WidgetMaterialState::Ready ? 0x19191c : 0xffffff;
         if(ports.draw)ports.draw(*canvas,w,h);
         if(clipped){canvas->Offset(0,0);canvas->PopClip();}
@@ -224,7 +224,7 @@ struct NativeWidgetWindow::State {
     }
     void UpdateMaterial(){
         if(!window||stopping)return;
-        if(prefs.acrylic||prefs.solid||prefs.transparent||!ports.glass){if(material.State()!=WidgetMaterialState::Detached)material.Detach();return;}
+        if(prefs.acrylic||prefs.solid||prefs.transparent||!ports.glass){if(material.State()!=WidgetMaterialState::Detached)material.Detach();darkInk=false;return;}
         LumeMaterialParameters p{};p.size=sizeof(p);p.owner=window;p.frosted=prefs.frosted?1u:0u;
         p.opticalProfile=prefs.frosted?1u:6u;p.lightForeground=1;p.studioScope=ports.glassScope;
         p.cornerRadius=CornerRadius(Width(),Height());
@@ -247,7 +247,7 @@ struct NativeWidgetWindow::State {
             p.panelCount=static_cast<std::uint32_t>(std::min<std::size_t>(panels.size(),8));
             std::copy_n(panels.begin(),p.panelCount,p.panels);
         }
-        if(material.State()==WidgetMaterialState::Detached)material.Attach(p);else material.Update(p);
+        if(material.State()==WidgetMaterialState::Detached){darkInk=false;material.Attach(p);}else material.Update(p);
     }
     LRESULT Hit(LPARAM pos)const{
         POINT pt{GET_X_LPARAM(pos),GET_Y_LPARAM(pos)};ScreenToClient(window,&pt);
@@ -459,7 +459,7 @@ struct NativeWidgetWindow::State {
                 return 0;}
             case WM_DISPLAYCHANGE:s->WorkAreaChanged();return 0;
             case LumeMaterialInkChangedMessage:
-                if(!s->stopping && s->darkInk!=(w!=0)){s->darkInk=w!=0;s->Paint();}
+                if(!s->stopping && MaterialInkMessageMatches(hwnd,s->ports.glassScope,w,l) && s->darkInk!=((w&1)!=0)){s->darkInk=(w&1)!=0;s->Paint();}
                 return 0;
             case LumeMaterialStatusChangedMessage:
                 if(!s->stopping){
@@ -501,7 +501,7 @@ bool NativeWidgetWindow::Paint(){return state_->Paint();}
 bool NativeWidgetWindow::ContentVisible()const{return state_->ContentVisible();}
 void NativeWidgetWindow::SetGlassScope(uint32_t scope){
     if(state_->ports.glassScope==scope)return;
-    state_->ports.glassScope=scope;
+    state_->ports.glassScope=scope;state_->darkInk=false;
     if(state_->window&&!state_->stopping)state_->Paint();
 }
 bool NativeWidgetWindow::PlacementFailed()const{return state_->placementFailed;}

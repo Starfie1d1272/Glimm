@@ -95,7 +95,7 @@ bool NativeCalendarWindow::Start(bool preservePosition) {
 void NativeCalendarWindow::Stop() {
     pendingTodoId_.clear();
     stopping_=true;ClearSnap();picker_.Close();CancelTodoEditor();dayTooltip_.Stop();
-    material_.Detach();
+    material_.Detach();darkInk_=false;
     if(window_)KillTimer(window_,kAgendaTimer);
     if(window_) {const auto old=window_;KillTimer(old,kMidnightTimer);KillTimer(old,kHighlightTimer);dragging_=false;sizing_=false;if(GetCapture()==old)ReleaseCapture();DestroyWindow(old);window_=nullptr;}
     renderer_.reset();bitmap_={};view_={};snap_={};confirmedBounds_.reset();interactionBounds_.reset();remoteEdges_=0;remoteSource_=nullptr;initialPending_=false;stopping_=false;
@@ -167,7 +167,7 @@ bool NativeCalendarWindow::Paint() {
     renderState.materialReady=(selection==calendar::Material::LiquidGlass||
         selection==calendar::Material::FrostedGlass)&&material_.State()==WidgetMaterialState::Ready;
     auto& appearance=renderPrefs.ActiveAppearance();
-    appearance.textColor=appearance.Foreground(renderState.materialReady && darkInk_);
+    appearance.textColor=appearance.Foreground(renderState.materialReady && darkInk_ && lume::material::UsesAutomaticInk(glassScope_));
     picker_.SetMaterialReady(renderState.materialReady);
     renderState.todos=&todos_;renderState.time=todoPort_.time;
     widget_snap::SetEdges(window_,renderState.alignedEdges);
@@ -203,7 +203,7 @@ void NativeCalendarWindow::UpdateMaterial() {
     // The "普通" material draws its own opaque panel.
     const auto selection=preferences_.MaterialChoice();
     if(selection!=calendar::Material::LiquidGlass&&selection!=calendar::Material::FrostedGlass){
-        if(material_.State()!=WidgetMaterialState::Detached)material_.Detach();
+        if(material_.State()!=WidgetMaterialState::Detached)material_.Detach();darkInk_=false;
         return;
     }
     LumeMaterialParameters p{};p.size=sizeof(p);p.owner=window_;
@@ -227,7 +227,7 @@ void NativeCalendarWindow::UpdateMaterial() {
         if(!covered&&r.width>0&&r.height>0)p.panels[p.panelCount++]={r.x,r.y,r.width,r.height,-1};
     }
     if(picker_.IsOpen()){const auto r=layout_.picker;p.panels[p.panelCount++]={r.x,r.y,r.width,r.height,8};}
-    if(material_.State()==WidgetMaterialState::Detached)material_.Attach(p);
+    if(material_.State()==WidgetMaterialState::Detached){darkInk_=false;material_.Attach(p);}
     else material_.Update(p);
 }
 void NativeCalendarWindow::ArmMidnightTimer() {
@@ -419,7 +419,7 @@ LRESULT CALLBACK NativeCalendarWindow::WindowProc(HWND w,UINT message,WPARAM wp,
     if(message==desktop_level::Message()){if(IsWindowVisible(w))desktop_level::Place(w,false);return 0;}
     switch(message) {
     case LumeMaterialInkChangedMessage:
-        if(self->darkInk_ != (wp != 0)) { self->darkInk_ = wp != 0; self->Paint(); }
+        if(MaterialInkMessageMatches(w,self->glassScope_,wp,lp) && self->darkInk_ != ((wp&1)!=0)) { self->darkInk_ = (wp&1)!=0; self->Paint(); }
         return 0;
     case LumeMaterialStatusChangedMessage:{self->Paint();const auto callback=self->onMaterialChanged_;if(callback)callback();return 0;}
     case LumeAcrylicChangedMessage:
@@ -633,7 +633,7 @@ LRESULT CALLBACK NativeCalendarWindow::WindowProc(HWND w,UINT message,WPARAM wp,
     case WM_CLOSE:self->Dispatch({calendar::ActionType::Enable,0});return 0;
     case WM_NCDESTROY:
         self->dayTooltip_.Stop();
-        self->material_.Detach();
+        self->material_.Detach();self->darkInk_=false;
         KillTimer(w,kMidnightTimer);KillTimer(w,kHighlightTimer);KillTimer(w,kRemoteHighlightTimer);KillTimer(w,kAgendaTimer);self->CancelTodoEditor();
         self->ClearSnap();RemovePropW(w,lume::window_ids::DesktopWidgetProp);RemovePropW(w,widget_snap::Capability);RemovePropW(w,widget_snap::ActiveEdges);
         SetWindowLongPtrW(w,GWLP_USERDATA,0);self->window_=nullptr;self->picker_.Close();self->renderer_.reset();self->bitmap_={};self->todos_.Update({});self->agenda_={};
