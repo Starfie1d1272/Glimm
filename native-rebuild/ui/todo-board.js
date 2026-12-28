@@ -4,10 +4,10 @@
 import {escapeHTML as h} from './dom.js';
 import {t} from './localization.js';
 
-import {COLORS,COLOR_RGB,FREQUENCIES,dateRe,timeRe,pad,toKey,fromKey,addDays,dayDiff,weekdays,weekdayName,dayLabel,weekRange,icon} from './todo-common.js';
+import {COLORS,COLOR_RGB,FREQUENCIES,DEFAULT_QUADRANT,validQuadrant,quadrantNames,dateRe,timeRe,pad,toKey,fromKey,addDays,dayDiff,weekdays,weekdayName,dayLabel,weekRange,icon} from './todo-common.js';
 import {openTodoSheet,draftOf} from './todo-sheet.js';
 const ACTIONS=new Set(['snapshot','add','update','complete','restore','delete','open']);
-const FIELDS=new Set(['id','title','notes','date','time','color','end','allDay','days','reminder','frequency','subtasks']);
+const FIELDS=new Set(['id','title','notes','date','time','color','quadrant','end','allDay','days','reminder','frequency','subtasks']);
 const validRequestId=value=>Number.isInteger(value)&&value>0&&value<=0xffffffff;
 const validSteps=list=>Array.isArray(list)&&list.length<=100&&new Set(list.map(step=>step?.id)).size===list.length&&
   list.every(step=>step&&typeof step.id==='string'&&step.id&&step.id.length<=200&&typeof step.title==='string'&&
@@ -19,6 +19,7 @@ export function validTodoBoardCommand(action,fields={}){
     if(key==='requestId'&&action!=='snapshot'&&action!=='open'&&validRequestId(value))continue;
     if(!FIELDS.has(key))return false;
     if(key==='allDay'){if(typeof value!=='boolean')return false;continue;}
+    if(key==='quadrant'){if(!['add','update'].includes(action)||!validQuadrant(value))return false;continue;}
     if(key==='days'){if(!Number.isInteger(value)||value<1||value>366)return false;continue;}
     if(key==='reminder'){if(!Number.isInteger(value)||value<-1||value>525600)return false;continue;}
     if(key==='subtasks'){if(!validSteps(value))return false;continue;}
@@ -45,6 +46,7 @@ export function validTodoBoardState(m){
      typeof m.writable!=='boolean'||(m.today!==''&&!dateRe.test(m.today))||!Array.isArray(m.tasks)||m.tasks.length>1000)return false;
   return m.tasks.every(task=>task&&typeof task.id==='string'&&task.id&&typeof task.title==='string'&&typeof task.notes==='string'&&
     typeof task.completed==='boolean'&&typeof task.repeat==='boolean'&&COLORS.includes(task.color)&&
+    (!('quadrant' in task)||validQuadrant(task.quadrant))&&
     (task.date===''||dateRe.test(task.date))&&(task.time===''||timeRe.test(task.time))&&(task.end===''||timeRe.test(task.end))&&
     typeof task.allDay==='boolean'&&Number.isInteger(task.days)&&(task.endDate===''||dateRe.test(task.endDate))&&
     FREQUENCIES.includes(task.frequency)&&Number.isInteger(task.reminder)&&Array.isArray(task.subtasks)&&task.subtasks.length<=100&&
@@ -56,6 +58,9 @@ const columns=()=>[
   {key:'later',label:t('计划中','Upcoming'),hint:t('之后的安排','Later this month and beyond'),dot:'#b48cff'},
   {key:'done',label:t('已完成','Completed'),hint:t('最近完成','Recently finished'),dot:'#3fcf8e'},
 ];
+const quadrants=()=>quadrantNames().map((label,index)=>({key:'q'+(index+1),label,dot:['#ff6961','#5b7bea','#f5d65c','#8b8b97'][index]}));
+const quadrantKey=task=>'q'+(task.quadrant??DEFAULT_QUADRANT);
+const quadrantNumber=key=>/^q[1-4]$/.test(key)?Number(key[1]):null;
 const filters=()=>[['all',t('全部','All')],['today',t('今天','Today')],['week',t('本周','This week')],['overdue',t('已逾期','Overdue')]];
 
 export function todoBoardMarkup(variant='page'){
@@ -101,7 +106,7 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
   const boards=()=>[...root.querySelectorAll('[data-todo-board]')];
   const stateOf=board=>{
     let s=ui.get(board);
-    if(!s){const today=data.today;s={filter:'all',search:'',expanded:new Set(),selected:today,month:today.slice(0,7),adding:null,sheet:null,drag:null,built:false};ui.set(board,s);}
+    if(!s){const today=data.today;s={filter:'all',quadrants:false,search:'',expanded:new Set(),selected:today,month:today.slice(0,7),adding:null,sheet:null,drag:null,built:false};ui.set(board,s);}
     return s;
   };
   // --- derived data --------------------------------------------------------
@@ -132,6 +137,7 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
       <div class="tb-toolbar">
         <div class="tb-filters" role="tablist" aria-label="${t('筛选','Filter')}">${filters().map(([key,label])=>
           `<button type="button" role="tab" data-tb-filter="${key}" aria-selected="${s.filter===key}">${label}<span data-tb-count="${key}"></span></button>`).join('')}<i class="tb-filters__thumb" aria-hidden="true"></i></div>
+        <button type="button" class="tb-view" data-tb-view aria-pressed="false">${t('四象限','Quadrants')}</button>
         <p class="tb-banner" data-tb-banner role="status" hidden></p>
       </div>
       <div class="tb-main">
@@ -172,15 +178,16 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
   function renderColumns(board,s){
     const host=board.querySelector('[data-tb-columns]');
     const tasks=visible(s);
-    const markup=columns().map(column=>{
-      let items=tasks.filter(task=>columnOf(task)===column.key);
+    host.classList.toggle('is-quadrants',s.quadrants);
+    const markup=(s.quadrants?quadrants():columns()).map(column=>{
+      let items=tasks.filter(task=>s.quadrants?!task.completed&&quadrantKey(task)===column.key:columnOf(task)===column.key);
       items=column.key==='done'?items.slice(0,40):items.sort(sortOpen);
       const adding=s.adding===column.key;
       return `<section class="tb-column" data-tb-column="${column.key}" style="--dot:${column.dot}" aria-label="${h(column.label)}">
         <header class="tb-column__head"><i aria-hidden="true"></i><h3>${h(column.label)}</h3><span class="tb-badge">${items.length}</span>
           ${column.key!=='done'&&data.writable?`<button type="button" class="tb-icon" data-tb-add="${column.key}" aria-label="${t('添加任务','Add task')}">${icon.plus}</button>`:''}</header>
         <div class="tb-column__list" data-tb-drop="${column.key}">
-          ${adding?`<form class="tb-quick" data-tb-quick="${column.key}"><input data-tb-quick-input maxlength="500" placeholder="${column.key==='today'?t('今天要做什么？','What needs doing today?'):t('明天要做什么？','What’s next for tomorrow?')}" value="${h(s.addingText||'')}" autocomplete="off" ${s.quickPending?'readonly':''}><span>${s.quickPending?t('正在保存…','Saving…'):t('回车添加','Enter to add')}</span></form>`:
+          ${adding?`<form class="tb-quick" data-tb-quick="${column.key}"><input data-tb-quick-input maxlength="500" placeholder="${s.quadrants?t('添加待办','Add task'):column.key==='today'?t('今天要做什么？','What needs doing today?'):t('明天要做什么？','What’s next for tomorrow?')}" value="${h(s.addingText||'')}" autocomplete="off" ${s.quickPending?'readonly':''}><span>${s.quickPending?t('正在保存…','Saving…'):t('回车添加','Enter to add')}</span></form>`:
             column.key!=='done'&&data.writable?`<button type="button" class="tb-ghost" data-tb-add="${column.key}">${icon.plus}${t('添加任务','Add task')}</button>`:''}
           ${items.map(task=>card(task,s)).join('')}
           ${items.length?'':`<p class="tb-column__empty">${column.key==='done'?t('完成的任务会出现在这里','Finished tasks appear here'):t('拖动任务到这里','Drop tasks here')}</p>`}
@@ -257,6 +264,8 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
     const active=board.querySelector('[data-tb-filter][aria-selected="true"]'),thumb=board.querySelector('.tb-filters__thumb');
     if(active&&thumb){thumb.style.width=`${active.offsetWidth}px`;thumb.style.transform=`translateX(${active.offsetLeft-4}px)`;}
     board.querySelector('[data-tb-new]').disabled=!data.writable;
+    const viewButton=board.querySelector('[data-tb-view]');
+    viewButton.setAttribute('aria-pressed',String(s.quadrants));viewButton.disabled=!!s.adding;
     const banner=board.querySelector('[data-tb-banner]');
     const message=errorText(lastError);
     banner.textContent=message;banner.hidden=!message;
@@ -309,7 +318,8 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
     if(s.quickPending)return;
     if(!title){s.adding=null;s.addingText='';refresh(board);return;}
     s.quickPending=true;
-    send('add',{title,date:column==='later'?addDays(today(),1):today()},error=>{
+    const quadrant=quadrantNumber(column);
+    send('add',{title,date:column==='later'?addDays(today(),1):today(),...(quadrant?{quadrant}:{})},error=>{
       s.quickPending=false;
       if(!error){s.adding=null;s.addingText='';}
       scheduleRefresh(board);
@@ -318,6 +328,8 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
   }
   function moveTo(id,target,day){
     const task=taskOf(id);if(!task||!data.writable)return;
+    const quadrant=quadrantNumber(target);
+    if(quadrant){if((task.quadrant??DEFAULT_QUADRANT)!==quadrant)send('update',{id,quadrant});return;}
     if(target==='done'){if(!task.completed)send('complete',{id});return;}
     const date=day||(target==='later'?(task.date>today()?task.date:addDays(today(),1)):today());
     if(task.completed)send('restore',{id});
@@ -326,7 +338,8 @@ export function mountTodoBoards(root,{bridge,notify=()=>{}}={}){
   const onClick=event=>{
     const target=event.target.closest('button,[data-tb-close]');const board=target&&boardOf(target);if(!board||target.closest('[data-tb-sheet]'))return;
     const s=stateOf(board),d=target.dataset;
-    if(d.tbFilter){s.filter=d.tbFilter;refresh(board);}
+    if(d.tbView!==undefined){if(!s.adding){s.quadrants=!s.quadrants;refresh(board);}}
+    else if(d.tbFilter){s.filter=d.tbFilter;refresh(board);}
     else if(d.tbToggle){const task=taskOf(d.tbToggle);if(task){s.columnsMarkup=s.sideMarkup=null;target.setAttribute('aria-checked',String(!task.completed));target.closest('.tb-card,li')?.classList.toggle('is-done',!task.completed);
       setTimeout(()=>send(task.completed?'restore':'complete',{id:task.id}),180);}}
     else if(d.tbEdit){const task=taskOf(d.tbEdit);if(task)openSheet(board,draftOf(task,today()));}

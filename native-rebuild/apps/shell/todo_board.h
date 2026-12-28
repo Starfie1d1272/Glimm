@@ -12,7 +12,7 @@ namespace lume::shell {
 // calendar, the desktop list, the island and these pages always agree.
 //
 // Page -> host: {"version":1,"scope":"todo-board","action":...}
-//   snapshot | add{title,date,time?,color?} | update{id,title?,date?,time?,color?,notes?}
+//   snapshot | add{title,date,time?,color?,quadrant?} | update{id,title?,date?,time?,color?,notes?,quadrant?}
 //   complete{id} | restore{id} | delete{id} | open{id}
 // Host -> page: {"version":1,"type":"todo-board-state",...}
 // Mutation replies echo an optional requestId. Unsolicited snapshots omit it.

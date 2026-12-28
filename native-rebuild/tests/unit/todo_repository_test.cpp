@@ -1,5 +1,6 @@
 #include "todo_test_support.h"
 #include "core/todo/todo_json_codec.h"
+#include "core/todo/todo_sheet.h"
 #include "todo_repository_cases.h"
 using namespace lume::todo;
 using namespace todo_test;
@@ -96,6 +97,33 @@ int main() {
     auto collisionLoad = collisionRepo.SwitchAccount("local");
     Expect(collisionRepo.Dispatch(Add(collisionLoad.snapshot.scope), 0).error == Error::IdFailure,
            "escaped existing operation IDs cannot collide");
+    // The old task file has no quadrant. Set it through the same sheet protocol
+    // used by both boards, then reload and clear it without losing colour/date.
+    Files matrix;
+    matrix.data["data/local/todo-data.json"] = Seed(utc);
+    TodoRepository grouped(matrix, utc, "data", [] { return "quadrant-op"; });
+    auto legacy = grouped.SwitchAccount("local");
+    const auto task = legacy.snapshot.tasks[0];
+    Expect(task.quadrant == DefaultQuadrant && SheetRow(task, utc)["quadrant"] == DefaultQuadrant,
+           "legacy task loads in quadrant four without changing its file");
+    Command classify{legacy.snapshot.scope, CommandType::Update, task.id, {}};
+    Expect(ReadSheetPatch(nlohmann::json{{"quadrant",2}}, &task, false, utc, 0, classify.patch).empty() &&
+               grouped.Dispatch(classify, 0).committed, "shared sheet persists quadrant assignment");
+    TodoRepository reloaded(matrix, utc, "data", [] { return "quadrant-next"; });
+    auto classified = reloaded.SwitchAccount("local").snapshot;
+    const auto& row = classified.tasks[0];
+    Expect(row.quadrant == 2 && row.color == task.color && row.dueAt == task.dueAt &&
+               SheetRow(row, utc)["quadrant"] == 2, "quadrant round-trips independently of colour and date");
+    classify.scope = classified.scope;
+    classify.patch.quadrant = 5;
+    Expect(reloaded.Dispatch(classify, 0).error == Error::InvalidTask && reloaded.Read().tasks[0].quadrant == 2,
+           "invalid assignments do not mutate the existing task");
+    classify.patch.quadrant = DefaultQuadrant;
+    Expect(reloaded.Dispatch(classify, 0).committed && reloaded.Read().tasks[0].quadrant == DefaultQuadrant,
+           "moving back to the default quadrant clears the stored assignment");
+    TodoRepository finalMatrix(matrix, utc, "data", [] { return "quadrant-final"; });
+    Expect(finalMatrix.SwitchAccount("local").snapshot.tasks[0].quadrant == DefaultQuadrant,
+           "default quadrant is restored after reopening");
     RecurrenceCases();
     CalendarRepeatCases();
     IoFailureCases();

@@ -3,7 +3,7 @@
 // popup window (todo-editor.html). Both submit the same command fields.
 import {escapeHTML as h} from './dom.js';
 import {t} from './localization.js';
-import {COLORS,COLOR_RGB,dateRe,timeRe,fromKey,addDays,dayLabel,icon} from './todo-common.js';
+import {COLORS,COLOR_RGB,DEFAULT_QUADRANT,quadrantNames,dateRe,timeRe,fromKey,addDays,dayLabel,icon} from './todo-common.js';
 
 const reminderOptions=()=>[[-1,t('不提醒','None')],[0,t('开始时','At start')],[5,t('提前 5 分钟','5 minutes before')],
   [10,t('提前 10 分钟','10 minutes before')],[15,t('提前 15 分钟','15 minutes before')],[30,t('提前 30 分钟','30 minutes before')],
@@ -15,10 +15,10 @@ const option=(value,label,current)=>`<option value="${h(String(value))}" ${Strin
 
 // A task row (todo-board-state shape) or a fresh draft on a date.
 export function draftOf(task,date){
-  if(!task)return {id:'',title:'',notes:'',date,allDay:true,days:1,time:'09:00',end:'10:00',color:'none',reminder:-1,
+  if(!task)return {id:'',title:'',notes:'',date,allDay:true,days:1,time:'09:00',end:'10:00',color:'none',quadrant:DEFAULT_QUADRANT,reminder:-1,
     frequency:'none',completed:false,subtasks:[],more:false};
   return {id:task.id,title:task.title,notes:task.notes,date:task.date||date,allDay:task.allDay,days:Math.max(1,task.days||1),
-    time:task.time||'09:00',end:task.end||'10:00',color:task.color,reminder:task.reminder,frequency:task.frequency,
+    time:task.time||'09:00',end:task.end||'10:00',color:task.color,quadrant:task.quadrant??DEFAULT_QUADRANT,reminder:task.reminder,frequency:task.frequency,
     completed:task.completed,subtasks:task.subtasks.map(step=>({...step})),more:!!(task.notes||task.subtasks.length)};
 }
 
@@ -40,6 +40,7 @@ function markup(e,{standalone}){
             <div class="tb-sheet__colors" role="radiogroup" aria-label="${t('颜色','Colour')}">${COLORS.map(color=>
               `<button type="button" role="radio" data-tb-color="${color}" aria-checked="${e.color===color}" style="--c:${COLOR_RGB[color]||'transparent'}" aria-label="${h(names[color])}"></button>`).join('')}</div></div>
         </div>
+        <label class="tb-field"><span class="tb-label">${t('四象限','Quadrant')}</span><span class="tb-select">${icon.steps}<select data-tb-field="quadrant">${quadrantNames().map((name,index)=>option(index+1,name,e.quadrant)).join('')}</select>${icon.chevron}</span></label>
         <div class="tb-field"><span class="tb-label">${t('排期','Schedule')}</span>
           <div class="tb-seg tb-seg--wide" role="radiogroup" aria-label="${t('排期','Schedule')}">
             <i class="tb-seg__thumb" aria-hidden="true"></i>
@@ -141,7 +142,7 @@ export function openTodoSheet(container,{draft,today,original=null,standalone=fa
     if(busy)return;
     const pendingStep=form.querySelector('[data-tb-step-input]');if(pendingStep.value.trim())addStep(pendingStep);
     const next={title:field('title').value.trim(),notes:field('notes').value,date:field('date').value,time:field('time').value,end:field('end').value,
-      allDay:e.allDay,days:e.days,color:e.color,reminder:Number(field('reminder').value),frequency:field('frequency').value,
+      allDay:e.allDay,days:e.days,color:e.color,quadrant:Number(field('quadrant').value),reminder:Number(field('reminder').value),frequency:field('frequency').value,
       subtasks:e.subtasks.map(({id,title,completed})=>({id,title:title.trim(),completed})).filter(step=>step.title)};
     const invalid=node=>{node.focus();node.animate?.([{transform:'translateX(0)'},{transform:'translateX(-5px)'},{transform:'translateX(5px)'},{transform:'translateX(0)'}],{duration:260});};
     if(!next.title)return invalid(field('title'));
@@ -153,6 +154,7 @@ export function openTodoSheet(container,{draft,today,original=null,standalone=fa
       const old=original;if(!old){close();return;}
       const fields={id:e.id};
       for(const key of ['title','notes','color','frequency'])if(next[key]!==old[key])fields[key]=next[key];
+      if(next.quadrant!==(old.quadrant??DEFAULT_QUADRANT))fields.quadrant=next.quadrant;
       if(next.reminder!==old.reminder&&next.reminder!==-2)fields.reminder=next.reminder;
       const moved=next.date!==old.date||next.allDay!==old.allDay||next.days!==Math.max(1,old.days||1)||
         (!next.allDay&&(next.time!==old.time||next.end!==old.end));
@@ -162,6 +164,7 @@ export function openTodoSheet(container,{draft,today,original=null,standalone=fa
       if(e.completed!==old.completed)commands.push({action:e.completed?'complete':'restore',fields:{id:e.id}});
     }else{
       const fields={title:next.title,color:next.color,...schedule};
+      if(next.quadrant!==DEFAULT_QUADRANT)fields.quadrant=next.quadrant;
       if(next.notes.trim())fields.notes=next.notes;
       if(next.reminder>=0)fields.reminder=next.reminder;
       if(next.frequency!=='none')fields.frequency=next.frequency;

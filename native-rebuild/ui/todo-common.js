@@ -3,6 +3,10 @@ import {t} from './localization.js';
 
 export const COLORS=['none','red','orange','yellow','green','blue'];
 export const COLOR_RGB={none:'',red:'#ff6961',orange:'#ffa348',yellow:'#f5d65c',green:'#6bd89b',blue:'#65b4ff'};
+export const DEFAULT_QUADRANT=4;
+export const validQuadrant=value=>Number.isInteger(value)&&value>=1&&value<=4;
+export const quadrantNames=()=>[t('重要且紧急','Important & urgent'),t('重要不紧急','Important, not urgent'),
+  t('紧急不重要','Urgent, not important'),t('不重要不紧急','Neither')];
 export const FREQUENCIES=['none','daily','weekdays','weekly','monthly'];
 export const dateRe=/^\d{4}-\d{2}-\d{2}$/,timeRe=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
