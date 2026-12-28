@@ -20,6 +20,7 @@ lume_enable_native_warnings(lume-dock-session)
 add_library(lume-control-center STATIC
   platform/windows/control_center/control_center_window.cpp
   platform/windows/control_center/system_controls.cpp
+  platform/windows/control_center/system_status_monitor.cpp
   platform/windows/control_center/network_controls.cpp)
 target_include_directories(lume-control-center PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(lume-control-center PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)

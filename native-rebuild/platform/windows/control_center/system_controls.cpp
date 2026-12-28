@@ -62,16 +62,17 @@ bool SetState(Radios::Radio& radio, bool on) {
 std::set<std::wstring> airplaneRestore;
 
 // --- Wi-Fi network ----------------------------------------------------------
-void ReadWifi(State& state) {
+void ReadWifi(SystemStatus& state, State* details = nullptr) {
     if (!HasExistingCapabilityAccess(L"wiFiControl")) return;
     HANDLE handle = nullptr;
     DWORD version = 0;
     if (WlanOpenHandle(2, nullptr, &version, &handle) != ERROR_SUCCESS) return;
     PWLAN_INTERFACE_INFO_LIST list = nullptr;
     if (WlanEnumInterfaces(handle, nullptr, &list) == ERROR_SUCCESS && list) {
-        for (DWORD i = 0; i < list->dwNumberOfItems && state.ssid.empty(); ++i) {
+        for (DWORD i = 0; i < list->dwNumberOfItems && (!details || details->ssid.empty()); ++i) {
             if (list->InterfaceInfo[i].isState != wlan_interface_state_connected) continue;
             state.wifiConnected = true;
+            if (!details) break;
             DWORD size = 0;
             PWLAN_CONNECTION_ATTRIBUTES attributes = nullptr;
             if (WlanQueryInterface(handle, &list->InterfaceInfo[i].InterfaceGuid, wlan_intf_opcode_current_connection, nullptr,
@@ -81,15 +82,15 @@ void ReadWifi(State& state) {
             const int length = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
             std::wstring name(static_cast<std::size_t>(std::max(length, 0)), L'\0');
             if (length > 0) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), name.data(), length);
-            state.ssid = name;
-            state.signal = static_cast<int>(attributes->wlanAssociationAttributes.wlanSignalQuality);
+            details->ssid = std::move(name);
+            details->signal = static_cast<int>(attributes->wlanAssociationAttributes.wlanSignalQuality);
             WlanFreeMemory(attributes);
         }
         WlanFreeMemory(list);
     }
     WlanCloseHandle(handle, nullptr);
 }
-void ReadAdapters(State& state) {
+void ReadAdapters(SystemStatus& state) {
     ULONG bytes = 16 * 1024;
     std::vector<unsigned char> buffer(bytes);
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -149,13 +150,17 @@ com_ptr<IMMDeviceEnumerator> Devices() {
     CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(devices.put()));
     return devices;
 }
-com_ptr<IAudioEndpointVolume> Endpoint() {
-    com_ptr<IAudioEndpointVolume> endpoint;
+com_ptr<IMMDevice> DefaultOutput(const com_ptr<IMMDeviceEnumerator>& devices) {
     com_ptr<IMMDevice> device;
-    if (const auto devices = Devices(); devices && SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, device.put())))
-        device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpoint.put_void());
+    if (!devices || FAILED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, device.put()))) return {};
+    return device;
+}
+com_ptr<IAudioEndpointVolume> Endpoint(const com_ptr<IMMDevice>& device) {
+    com_ptr<IAudioEndpointVolume> endpoint;
+    if (device) device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpoint.put_void());
     return endpoint;
 }
+com_ptr<IAudioEndpointVolume> Endpoint() { return Endpoint(DefaultOutput(Devices())); }
 std::wstring DeviceId(IMMDevice* device) {
     LPWSTR id = nullptr;
     std::wstring out;
@@ -163,11 +168,22 @@ std::wstring DeviceId(IMMDevice* device) {
     CoTaskMemFree(id);
     return out;
 }
+void ReadVolume(SystemStatus& state, const com_ptr<IMMDevice>& output) {
+    if (const auto endpoint = Endpoint(output)) {
+        float level = 0;
+        BOOL muted = FALSE;
+        if (SUCCEEDED(endpoint->GetMasterVolumeLevelScalar(&level)) && SUCCEEDED(endpoint->GetMute(&muted))) {
+            state.audioAvailable = true;
+            state.volume = static_cast<int>(std::lround(level * 100));
+            state.muted = muted != FALSE;
+        }
+    }
+}
 void ReadAudio(State& state) {
     const auto devices = Devices();
     if (!devices) return;
-    com_ptr<IMMDevice> current;
-    if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, current.put()))) state.output = DeviceId(current.get());
+    const auto current = DefaultOutput(devices);
+    if (current) state.output = DeviceId(current.get());
     com_ptr<IMMDeviceCollection> all;
     UINT count = 0;
     if (SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, all.put())) && SUCCEEDED(all->GetCount(&count)))
@@ -181,15 +197,7 @@ void ReadAudio(State& state) {
                 state.outputs.push_back({DeviceId(device.get()), name.pwszVal});
             PropVariantClear(&name);
         }
-    if (const auto endpoint = Endpoint()) {
-        float level = 0;
-        BOOL muted = FALSE;
-        if (SUCCEEDED(endpoint->GetMasterVolumeLevelScalar(&level)) && SUCCEEDED(endpoint->GetMute(&muted))) {
-            state.audioAvailable = true;
-            state.volume = static_cast<int>(std::lround(level * 100));
-            state.muted = muted != FALSE;
-        }
-    }
+    ReadVolume(state, current);
 }
 
 // --- brightness -------------------------------------------------------------
@@ -558,7 +566,7 @@ bool PositionOverflow(const ExplorerTray& tray, HWND overflow, POINT anchor, Tra
         Sleep(20);
     }
 }
-void ReadBattery(State& state) {
+void ReadBattery(SystemStatus& state) {
     SYSTEM_POWER_STATUS power{};
     if (!GetSystemPowerStatus(&power)) return;
     const auto battery = BatteryFromPower(power);
@@ -569,11 +577,11 @@ void ReadBattery(State& state) {
 }
 }  // namespace
 
-State ReadStatus() {
-    State state;
+SystemStatus ReadStatus() {
+    SystemStatus state;
     ReadAdapters(state);
-    if (state.wifiAdapter.value_or(false)) ReadWifi(state);
-    ReadAudio(state);
+    if (!state.wifiConnected && state.wifiAdapter.value_or(false)) ReadWifi(state);
+    ReadVolume(state, DefaultOutput(Devices()));
     ReadBattery(state);
     return state;
 }
@@ -597,7 +605,7 @@ State Read(const std::wstring& display, bool readBrightness) {
             if (Wireless(radio.Kind()) && radio.State() == Radios::RadioState::On) state.airplaneOn = false;
     }
     ReadAdapters(state);
-    if (state.wifi.on || (!state.wifi.available && state.wifiAdapter.value_or(false))) ReadWifi(state);
+    if (state.wifi.on || (!state.wifi.available && state.wifiAdapter.value_or(false))) ReadWifi(state, &state);
     if (const auto manager = Tethering(state.hotspotReason)) {
         state.hotspotAvailable = true;
         try { state.hotspotOn = manager->TetheringOperationalState() == Operators::TetheringOperationalState::On; } catch (...) {}
