@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -149,6 +150,12 @@ struct RunningApp {
     bool nativePackage = false; // Windows process identity matches this window and its executable is in the package.
     std::string fallbackIconPath; // A window-provided icon belonging to this same AppUserModelID.
 };
+// A live desktop app using an explicit identity can reveal that the initial
+// registration snapshot missed its executable. An already registered but
+// different ID is evidence of an independent app (e.g. a browser PWA).
+bool HasUnregisteredRunningPin(const std::set<std::string>& rawPins,
+                               const std::map<std::string, ProgramIdentity>& registered,
+                               const std::vector<RunningApp>& running, const TextKey& pathKey);
 // A program window shown at the end of the Dock as a live thumbnail: every
 // window of a program that is not pinned, and minimized windows of pinned ones.
 struct ProgramWindow {

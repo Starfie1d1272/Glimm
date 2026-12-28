@@ -180,6 +180,12 @@ int main() {
         prefs.pinned = {link, browser};
         prefs.lumeVisible = prefs.showStartMenu = prefs.showNotificationArea = prefs.controlCenter = false;
         prefs.animation = true;
+        const std::set<std::string> rawPins{key(browser)};
+        Check(HasUnregisteredRunningPin(rawPins, {}, running, key),
+              "a live legacy pin missing from the startup registration snapshot needs a fresh lookup");
+        const std::map<std::string, ProgramIdentity> registered{{key(browser), {browser, "edge"}}};
+        Check(!HasUnregisteredRunningPin(rawPins, registered, running, key),
+              "registered browser sibling PWAs do not trigger repeated default app lookup");
         const auto entries = DockItemsFor(prefs, {{proxy, "edge.zashboard"}, {browser}}, running, key);
         Check(entries.size() == 6 && entries[1].path == link && entries[1].running &&
               entries[1].animationWindows == std::vector<std::uint64_t>{12} && entries[1].iconPath == icon && !entries[2].running &&

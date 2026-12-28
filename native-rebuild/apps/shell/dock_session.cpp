@@ -207,6 +207,7 @@ struct DockSession::Impl {
     std::set<std::string> defaultAppPaths, pendingRunningPaths;
     dock_sources::InstalledApps defaultApps;
     std::future<dock_sources::InstalledApps> resolvingDefaultApps;
+    ULONGLONG defaultAppsCheckedAt = 0;
     std::map<std::string, std::vector<dock::ProgramIdentity>> collectionTargets;
     std::vector<dock::Item> items;
     std::string load = "fresh", error;
@@ -758,14 +759,22 @@ struct DockSession::Impl {
             resolvingDefaultApps.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try { defaultApps = resolvingDefaultApps.get(); }
             catch (...) { defaultApps.clear(); }
+            defaultAppsCheckedAt = GetTickCount64();
         }
         if (rawPins.empty() && !resolvingDefaultApps.valid()) {
             defaultAppPaths.clear();
             defaultApps.clear();
         }
-        if (!rawPins.empty() && rawPins != defaultAppPaths && !resolvingDefaultApps.valid()) {
+        // Shell registration may not be ready during startup. Refresh a
+        // missed live pin even if the configured path list is unchanged.
+        // Do not periodically rescan registered browser/PWA siblings.
+        const auto now = GetTickCount64();
+        const bool retry = now - defaultAppsCheckedAt >= 10000 &&
+            dock::HasUnregisteredRunningPin(rawPins, defaultApps, running, pathKey);
+        if (!rawPins.empty() && !resolvingDefaultApps.valid() && (rawPins != defaultAppPaths || retry)) {
+            if (rawPins != defaultAppPaths) defaultApps.clear();
             defaultAppPaths = rawPins;
-            defaultApps.clear();
+            defaultAppsCheckedAt = now;
             try {
                 std::packaged_task<dock_sources::InstalledApps()> task(
                     [rawPins] { return dock_sources::DefaultInstalledApps(rawPins); });
