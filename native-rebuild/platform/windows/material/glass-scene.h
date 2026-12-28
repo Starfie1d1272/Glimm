@@ -31,6 +31,7 @@ class GlassScene {
     ULONGLONG surfaceRevision = 0;
   };
   std::shared_ptr<Graphics> graphics;
+  std::shared_ptr<GlassCaptureRegistry::CaptureResources> captureResources;
   std::shared_ptr<lume_glass::WakeSignal> wake;
   ComPtr<ID3D11Texture2D> texture;
   ComPtr<ID3D11ShaderResourceView> view;
@@ -169,7 +170,9 @@ class GlassScene {
     auto found = layers.find(hwnd);
     if (found != layers.end()) return found->second.get();
     if (!graphics) return nullptr;
-    auto capture = g_glassCaptureRegistry.AcquireCapture(hwnd, graphics);
+    if (!captureResources) captureResources = g_glassCaptureRegistry.BeginCapture(graphics);
+    if (!captureResources) return nullptr;
+    auto capture = g_glassCaptureRegistry.AcquireCapture(hwnd, graphics, captureResources);
     if (!capture) return nullptr;
     auto layer = std::make_unique<Layer>();
     layer->openedAt = GetTickCount64();
@@ -194,10 +197,8 @@ public:
   unsigned desktopIconSources = 0, desktopIconReady = 0;
   ~GlassScene() {
     layers.clear();
-    if (graphics) {
-      g_glassCaptureRegistry.ReleaseGraphics();
-      graphics.reset();
-    }
+    if (captureResources) g_glassCaptureRegistry.EndCapture(captureResources);
+    if (graphics) g_glassCaptureRegistry.ReleaseGraphics(graphics);
   }
 
   bool Initialize(const std::shared_ptr<Graphics>& sharedGraphics, const std::shared_ptr<lume_glass::WakeSignal>& wakeSignal,

@@ -1558,7 +1558,7 @@ bool InitializeAndRun(GlassInstance* glass) {
     const RECT feedBounds = {renderLeft, renderTop, renderLeft + bufferWidth, renderTop + bufferHeight};
     context->OMSetRenderTargets(0, nullptr, nullptr);
     context->CopyResource(frameCanvas->feedTexture.Get(), frameCanvas->backbuffer.Get());
-    if (!replacingCanvas) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
+    if (!replacingCanvas) g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get(), graphics);
     if (glass->outputSampleRequested.exchange(false)) {
       // Sample the shader output rather than the input backdrop.
       const int sampleX = (std::max)(0, (std::min)(bufferWidth - 1,
@@ -1616,7 +1616,7 @@ bool InitializeAndRun(GlassInstance* glass) {
           flags | SWP_HIDEWINDOW | SWP_NOZORDER);
       if (batch) batch = DeferWindowPos(batch, frameCanvas->window, anchor, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
       frameCanvas->Register(glass->owner);
-      g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get());
+      g_glassCaptureRegistry.PublishSurface(frameCanvas->window, feedBounds, frameCanvas->feedView.Get(), graphics);
       if (!batch || !EndDeferWindowPos(batch)) { glass->lastError = E_FAIL; break; }
       activeCanvas->Unregister();
       glass->surface = frameCanvas->window;
