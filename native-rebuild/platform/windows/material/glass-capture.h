@@ -28,8 +28,6 @@ public:
   struct Graphics {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    WinDevice winDevice{nullptr};
-    std::atomic<bool> captureSupported{false};
     lume::material::ContextMutex contextMutex;
     // Programs are identical for every glass on this device. One compiled copy
     // each: the display driver keeps several megabytes per shader object.
@@ -57,12 +55,36 @@ public:
     ComPtr<ID3D11PixelShader> pixelPrograms_[ProgramCount];
   };
 
+  // A capture generation is independent of graphics-only scenes. Retiring
+  // its registry reference does not close WinRT objects on a render worker:
+  // each HWND capture retains the generation through asynchronous cleanup.
+  struct CaptureResources {
+    const WinDevice& Device(const Graphics& graphics) {
+      std::call_once(bridgeOnce, [&] {
+        ComPtr<IDXGIDevice> dxgi;
+        winrt::check_hresult(graphics.device.As(&dxgi));
+        winrt::com_ptr<IInspectable> inspectable;
+        winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), inspectable.put()));
+        winDevice = inspectable.as<WinDevice>();
+      });
+      return winDevice;
+    }
+
+    std::atomic<bool> supported{false};
+    unsigned users = 0; // Protected by the registry mutex.
+
+   private:
+    std::once_flag bridgeOnce;
+    WinDevice winDevice{nullptr};
+  };
+
   struct Capture {
     HWND hwnd = nullptr;
     lume_glass::CaptureTarget target;
     char targetClass[96]{};
     // The cleanup queue may outlive every glass using this graphics device.
     std::shared_ptr<Graphics> graphics;
+    std::shared_ptr<CaptureResources> resources;
     Item item{nullptr};
     Pool pool{nullptr};
     Session session{nullptr};
@@ -158,6 +180,7 @@ private:
   }
   mutable std::mutex mutex_;
   std::shared_ptr<Graphics> graphics_;
+  std::shared_ptr<CaptureResources> captureResources_;
   unsigned users_ = 0;
   std::unordered_map<HWND, std::shared_ptr<Capture>> captures_;
   std::unordered_map<HWND, std::shared_ptr<SurfaceFeed>> surfaces_;
@@ -176,6 +199,33 @@ private:
         static_cast<std::uint32_t>(style & (WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED))};
   }
 
+  bool CurrentCaptureLocked(const std::shared_ptr<Capture>& capture) {
+    if (!capture || capture->failed) return false;
+    const auto found = captures_.find(capture->hwnd);
+    if (capture->graphics != graphics_ || capture->resources != captureResources_ ||
+        found == captures_.end() || found->second != capture) return false;
+    const auto target = Identify(capture->hwnd);
+    if (target.thread && target == capture->target) return true;
+    // The handle was destroyed, reused or changed its capture-relevant style.
+    // Retire only this lease; do not charge its failure to the new target.
+    capture->failed = true;
+    recovery_.Retired(capture->hwnd);
+    captures_.erase(found);
+    capture->notifications->Notify();
+    return false;
+  }
+
+  void RetireCaptures() {
+    // Registry lock held. Keep service/window failure history across ordinary
+    // detaches, but release any in-flight recovery probe with its lease.
+    for (const auto& entry : captures_) {
+      entry.second->failed = true;
+      recovery_.Retired(entry.first);
+    }
+    captures_.clear();
+    captureResources_.reset();
+  }
+
   void FailCapture(const std::shared_ptr<Capture>& capture, const char* stage, HRESULT error, bool backoff = true) {
     lume_glass::CaptureBackoff failure;
     ULONGLONG now;
@@ -183,8 +233,10 @@ private:
       std::lock_guard lock(mutex_);
       capture->failed = true;
       const auto found = captures_.find(capture->hwnd);
-      if (found == captures_.end() || found->second != capture) return;
+      if (capture->graphics != graphics_ || capture->resources != captureResources_ ||
+          found == captures_.end() || found->second != capture) return;
       now = GetTickCount64();
+      backoff = backoff && Identify(capture->hwnd) == capture->target;
       if (backoff) {
         failure = recovery_.Failed(capture->hwnd, capture->target, static_cast<std::uint32_t>(error), now);
       } else {
@@ -213,16 +265,20 @@ private:
       FailCapture(capture, "FirstFrame", HRESULT_FROM_WIN32(ERROR_TIMEOUT));
   }
 
-  void FramePublished(const std::shared_ptr<Capture>& capture) {
-    if (capture->firstFrameDeadline.exchange(0)) {
-      std::lock_guard lock(mutex_);
-      const auto found = captures_.find(capture->hwnd);
-      if (found != captures_.end() && found->second == capture) recovery_.FrameReady(capture->hwnd);
-    }
+  bool FramePublished(const std::shared_ptr<Capture>& capture) {
+    std::lock_guard lock(mutex_);
+    if (!CurrentCaptureLocked(capture)) return false;
+    if (capture->firstFrameDeadline.exchange(0)) recovery_.FrameReady(capture->hwnd);
     capture->notifications->Notify();
+    return true;
   }
 
 public:
+  bool CurrentCapture(const std::shared_ptr<Capture>& capture) {
+    std::lock_guard lock(mutex_);
+    return CurrentCaptureLocked(capture);
+  }
+
   void ResetRecovery() {
     std::lock_guard lock(mutex_);
     const auto now = GetTickCount64();
@@ -240,10 +296,11 @@ public:
     // scenes. Those scenes hold shared_ptr leases; the next generation must not
     // inherit their failed HWND capture textures.
     if (graphics_ && FAILED(graphics_->device->GetDeviceRemovedReason())) {
-      captures_.clear();
+      RetireCaptures();
       surfaces_.clear();
       recovery_.Reset();
       graphics_.reset();
+      users_ = 0;
     }
     if (!graphics_) {
       auto graphics = std::make_shared<Graphics>();
@@ -252,40 +309,51 @@ public:
       winrt::check_hresult(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
           D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
           graphics->device.GetAddressOf(), &selected, graphics->context.GetAddressOf()));
-      ComPtr<IDXGIDevice> dxgi;
-      winrt::check_hresult(graphics->device.As(&dxgi));
-      winrt::com_ptr<IInspectable> inspectable;
-      winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), inspectable.put()));
-      graphics->winDevice = inspectable.as<WinDevice>();
       graphics_ = std::move(graphics);
     }
     ++users_;
     return graphics_;
   }
 
-  void ReleaseGraphics() {
+  void ReleaseGraphics(const std::shared_ptr<Graphics>& graphics) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (users_ > 0) --users_;
-    if (users_ == 0) {
-      for (const auto& entry : captures_) recovery_.Retired(entry.first);
-      captures_.clear();
+    if (graphics != graphics_ || !users_) return;
+    if (--users_ == 0) {
+      RetireCaptures();
       surfaces_.clear();
       graphics_.reset();
     }
   }
 
-  void RegisterSurface(HWND surface, HWND owner) {
+  std::shared_ptr<CaptureResources> BeginCapture(const std::shared_ptr<Graphics>& graphics) {
+    std::lock_guard lock(mutex_);
+    if (!graphics || graphics != graphics_) return {};
+    if (!captureResources_) captureResources_ = std::make_shared<CaptureResources>();
+    ++captureResources_->users;
+    return captureResources_;
+  }
+
+  void EndCapture(const std::shared_ptr<CaptureResources>& resources) {
+    std::lock_guard lock(mutex_);
+    if (!resources || resources != captureResources_) return;
+    if (--resources->users == 0) RetireCaptures();
+  }
+
+  void RegisterSurface(HWND surface, HWND owner, const std::shared_ptr<Graphics>& graphics) {
     if (!surface) return;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!graphics || graphics != graphics_) return;
     auto& feed = surfaces_[surface];
     if (!feed) feed = std::make_shared<SurfaceFeed>();
     feed->surface = surface;
     feed->owner = owner;
   }
 
-  void PublishSurface(HWND surface, const RECT& bounds, ID3D11ShaderResourceView* view) {
+  void PublishSurface(HWND surface, const RECT& bounds, ID3D11ShaderResourceView* view,
+      const std::shared_ptr<Graphics>& graphics) {
     if (!surface || !view) return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
+    if (!graphics || graphics != graphics_) return;
     auto& feed = surfaces_[surface];
     if (!feed) feed = std::make_shared<SurfaceFeed>();
     feed->surface = surface;
@@ -295,30 +363,36 @@ public:
     feed->notifications->Notify();
   }
 
-  void UnregisterSurface(HWND surface) {
+  void UnregisterSurface(HWND surface, const std::shared_ptr<Graphics>& graphics) {
     if (!surface) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    surfaces_.erase(surface);
+    if (graphics && graphics == graphics_) surfaces_.erase(surface);
   }
 
-  std::shared_ptr<SurfaceFeed> Surface(HWND surface) const {
+  // Feed bounds and pixels are accessed under this exact device's context
+  // lock, so an old worker cannot borrow a feed published by a new device.
+  std::shared_ptr<SurfaceFeed> Surface(HWND surface, const std::shared_ptr<Graphics>& graphics) const {
     if (!surface) return nullptr;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!graphics || graphics != graphics_) return nullptr;
     const auto found = surfaces_.find(surface);
     return found == surfaces_.end() ? nullptr : found->second;
   }
 
-  std::shared_ptr<Capture> AcquireCapture(HWND hwnd, const std::shared_ptr<Graphics>& graphics) {
+  std::shared_ptr<Capture> AcquireCapture(HWND hwnd, const std::shared_ptr<Graphics>& graphics,
+      const std::shared_ptr<CaptureResources>& resources) {
     // Check the short-lived permission cache before reusing an existing lease.
     lume_glass::RequireMaterialCaptureAccess();
     std::unique_lock lock(mutex_);
-    if (graphics != graphics_) return nullptr;
+    if (!resources || resources != captureResources_ || graphics != graphics_) return nullptr;
     const auto found = captures_.find(hwnd);
-    if (found != captures_.end()) return found->second;
-    const auto now = GetTickCount64();
-    if (now < nextAdmission_) return nullptr;
+    if (found != captures_.end()) {
+      const auto capture = found->second;
+      if (CurrentCaptureLocked(capture)) return capture;
+    }
     const auto target = Identify(hwnd);
-    if (!target.thread || !recovery_.CanStart(hwnd, target, now)) return nullptr;
+    const auto now = GetTickCount64();
+    if (!target.thread || now < nextAdmission_ || !recovery_.CanStart(hwnd, target, now)) return nullptr;
     auto& retirement=Retirement();
     const auto slot=retirement.Reserve(graphics.get());
     if(slot==lume_glass::CaptureRetirementQueue::Invalid){
@@ -345,6 +419,7 @@ public:
     capture->hwnd = hwnd;
     capture->target = target;
     capture->graphics=graphics;
+    capture->resources=resources;
     wchar_t targetClass[96]{};GetClassNameW(hwnd,targetClass,96);
     for(unsigned i=0;i<95&&targetClass[i];++i)capture->targetClass[i]=
         targetClass[i]>=32&&targetClass[i]<127?static_cast<char>(targetClass[i]):'?';
@@ -357,11 +432,13 @@ public:
     try {
       // Cache only success on the shared device. Failed activation is still
       // covered by the same admission budget as CreateForWindow.
-      if (!graphics->captureSupported) {
+      if (!resources->supported) {
         if (!Session::IsSupported())
           throw lume_glass::CaptureCompatibilityFailure{HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)};
-        graphics->captureSupported = true;
+        resources->supported = true;
       }
+      stage = "CaptureDevice";
+      const auto& bridge = resources->Device(*graphics);
       stage = "CreateForWindow";
       auto interop = winrt::get_activation_factory<Item, IGraphicsCaptureItemInterop>();
       winrt::check_hresult(interop->CreateForWindow(hwnd, winrt::guid_of<Item>(), winrt::put_abi(capture->item)));
@@ -372,7 +449,7 @@ public:
         return nullptr;
       }
       stage = "FramePool";
-      capture->pool = Pool::CreateFreeThreaded(graphics->winDevice,
+      capture->pool = Pool::CreateFreeThreaded(bridge,
           winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
           2, capture->size);
       stage = "CaptureSession";
@@ -390,7 +467,7 @@ public:
       // or its capture slot indefinitely.
       capture->lastUsed = GetTickCount64();
       capture->firstFrameDeadline = capture->lastUsed.load() + 5000;
-      return capture;
+      return CurrentCapture(capture) ? capture : nullptr;
     } catch (const lume_glass::CaptureCompatibilityFailure& error) {
       const bool serviceFailure = lume_glass::IsCaptureServiceFailure(static_cast<std::uint32_t>(error.error));
       FailCapture(capture, stage, error.error, serviceFailure);
@@ -403,9 +480,9 @@ public:
   }
 
   bool Update(const std::shared_ptr<Capture>& capture, const std::shared_ptr<Graphics>& graphics) {
-    if (!capture || capture->failed) return false;
+    if (!capture || capture->graphics != graphics || !CurrentCapture(capture)) return false;
     std::unique_lock operation(capture->operationMutex,std::try_to_lock);
-    if (!operation.owns_lock() || capture->failed || !capture->pool) return false;
+    if (!operation.owns_lock() || !CurrentCapture(capture) || !capture->pool) return false;
     capture->lastUsed = GetTickCount64();
     try {
       auto frame = capture->pool.TryGetNextFrame();
@@ -437,6 +514,8 @@ public:
         Frame previousFrame{nullptr};
         {
           std::lock_guard contextLock(graphics->contextMutex);
+          std::lock_guard registryLock(mutex_);
+          if (!CurrentCaptureLocked(capture)) return false;
           capture->view = std::move(capturedView);
           capture->texture.Reset();
           previousFrame=std::move(capture->retainedFrame);
@@ -448,12 +527,13 @@ public:
         // before the revision above was published went back to sleep on the
         // old picture: after a change that happens once (the desktop icons
         // being hidden) it would keep showing them. Tell them again now.
-        FramePublished(capture);
-        return true;
+        return FramePublished(capture);
       }
       Frame previousFrame{nullptr};
       {
       std::lock_guard contextLock(graphics->contextMutex);
+      std::lock_guard registryLock(mutex_);
+      if (!CurrentCaptureLocked(capture)) return false;
       if (capture->retainedFrame) {
         capture->view.Reset();
         previousFrame=std::move(capture->retainedFrame);
@@ -476,12 +556,11 @@ public:
       frame.Close();
       if (resized) {
         capture->size = size;
-        capture->pool.Recreate(graphics->winDevice,
+        capture->pool.Recreate(capture->resources->Device(*graphics),
             winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2, size);
       }
-      FramePublished(capture);  // As above: the revision is published now.
-      return true;
+      return FramePublished(capture);  // As above: the revision is published now.
     } catch (...) {
       FailCapture(capture, "FrameUpdate", static_cast<HRESULT>(winrt::to_hresult()));
       return false;

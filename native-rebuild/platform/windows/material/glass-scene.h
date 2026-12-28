@@ -31,6 +31,7 @@ class GlassScene {
     ULONGLONG surfaceRevision = 0;
   };
   std::shared_ptr<Graphics> graphics;
+  std::shared_ptr<GlassCaptureRegistry::CaptureResources> captureResources;
   std::shared_ptr<lume_glass::WakeSignal> wake;
   ComPtr<ID3D11Texture2D> texture;
   ComPtr<ID3D11ShaderResourceView> view;
@@ -104,7 +105,7 @@ class GlassScene {
       GetClassNameW(hwnd, name, ARRAYSIZE(name));
       if (wcscmp(name, L"LumeNativeGlassSurfaceV3") == 0 && !surfaceOwner) continue;
       const bool nativeSurface = surfaceOwner != nullptr;
-      const auto surface = nativeSurface ? g_glassCaptureRegistry.Surface(hwnd) : nullptr;
+      const auto surface = nativeSurface ? g_glassCaptureRegistry.Surface(hwnd, graphics) : nullptr;
       // Native surfaces are composited from their shared output, not captured
       // through WGC. Until published, use the transparent owner temporarily.
       if (nativeSurface && (!surface || !surface->view)) continue;
@@ -165,11 +166,17 @@ class GlassScene {
     return sources;
   }
 
-  Layer* OpenLayer(HWND hwnd) {
+  Layer* OpenLayer(HWND hwnd, bool& invalidated) {
     auto found = layers.find(hwnd);
-    if (found != layers.end()) return found->second.get();
+    if (found != layers.end()) {
+      if (g_glassCaptureRegistry.CurrentCapture(found->second->capture)) return found->second.get();
+      layers.erase(found);
+      invalidated = true;
+    }
     if (!graphics) return nullptr;
-    auto capture = g_glassCaptureRegistry.AcquireCapture(hwnd, graphics);
+    if (!captureResources) captureResources = g_glassCaptureRegistry.BeginCapture(graphics);
+    if (!captureResources) return nullptr;
+    auto capture = g_glassCaptureRegistry.AcquireCapture(hwnd, graphics, captureResources);
     if (!capture) return nullptr;
     auto layer = std::make_unique<Layer>();
     layer->openedAt = GetTickCount64();
@@ -181,12 +188,12 @@ class GlassScene {
   }
 
   bool UpdateLayer(Layer* layer) {
-    if (!layer || !layer->capture || !graphics) return false;
+    if (!layer || !graphics || !g_glassCaptureRegistry.CurrentCapture(layer->capture)) return false;
     // Another scene may have dequeued the new frame. Each consumer must still
     // invalidate its own scene texture when it observes that revision.
     if (layer->revision != layer->capture->revision) ++captureFrames;
     layer->revision = layer->capture->revision;
-    return !layer->capture->failed;
+    return true;
   }
 
 public:
@@ -194,10 +201,8 @@ public:
   unsigned desktopIconSources = 0, desktopIconReady = 0;
   ~GlassScene() {
     layers.clear();
-    if (graphics) {
-      g_glassCaptureRegistry.ReleaseGraphics();
-      graphics.reset();
-    }
+    if (captureResources) g_glassCaptureRegistry.EndCapture(captureResources);
+    if (graphics) g_glassCaptureRegistry.ReleaseGraphics(graphics);
   }
 
   bool Initialize(const std::shared_ptr<Graphics>& sharedGraphics, const std::shared_ptr<lume_glass::WakeSignal>& wakeSignal,
@@ -251,10 +256,11 @@ public:
     // Keep these out of the shared immediate-context lock so a slow capture
     // does not stall every other material worker.
     context->ClearState();contextLock.unlock();
+    bool invalidatedLayer = false;
     try {
       for(const auto& source:visible) {
         if(source.nativeSurface)continue;
-        if(auto* layer=OpenLayer(source.window)) {
+        if(auto* layer=OpenLayer(source.window, invalidatedLayer)) {
           layer->lastUsed=GetTickCount64();
           g_glassCaptureRegistry.Update(layer->capture,graphics);
         }
@@ -268,6 +274,10 @@ public:
       if (source.needed) ++sourceCount;
       if (source.desktopIconView) ++desktopIconSources;
       if (source.nativeSurface) {
+        if (source.surface != g_glassCaptureRegistry.Surface(source.window, graphics)) {
+          changed = true;
+          continue;
+        }
         if (source.needed && source.surface && source.surface->view) {
           ++readyCount;
         }
@@ -277,7 +287,7 @@ public:
       auto* layer=found==layers.end()?nullptr:found->second.get();
       if (!layer) continue;
       layer->lastUsed = GetTickCount64();
-      if (!UpdateLayer(layer)) { layers.erase(source.window); continue; }
+      if (!UpdateLayer(layer)) { layers.erase(source.window); invalidatedLayer = true; continue; }
       if (source.needed && layer->capture && layer->capture->view) {
         ++readyCount;
         if (source.desktopIconView) ++desktopIconReady;
@@ -295,13 +305,13 @@ public:
     // Keep the committed scene intact during that handoff; clearing it or
     // hiding the surface makes the entire material flash at contact. A broken
     // source must not indefinitely freeze otherwise healthy background feeds.
-    if (waitingForFirstFrame) {
+    if (waitingForFirstFrame && !invalidatedLayer) {
       pendingScene = true;
       ++deferredScenes;
       return false;
     }
     pendingScene = false;
-    if (!changed && captureFrames == beforeFrames && readyCount == beforeReady) return false;
+    if (!changed && !invalidatedLayer && captureFrames == beforeFrames && readyCount == beforeReady) return false;
     previousSources = visible;
     previousLens = lens;
     left = lens.left; top = lens.top;
@@ -341,7 +351,8 @@ public:
       auto found = layers.find(it->window);
       if (!it->needed) continue;
       if (it->nativeSurface) {
-        if (!it->surface || !it->surface->view) continue;
+        if (!it->surface || it->surface != g_glassCaptureRegistry.Surface(it->window, graphics) ||
+            !it->surface->view) continue;
         D3D11_VIEWPORT viewport = {
           static_cast<float>(it->bounds.left - left), static_cast<float>(it->bounds.top - top),
           static_cast<float>(it->bounds.right - it->bounds.left),
@@ -353,7 +364,8 @@ public:
         context->PSSetShaderResources(0, 1, &empty);
         continue;
       }
-      if (found == layers.end() || !found->second->capture || !found->second->capture->view) continue;
+      if (found == layers.end() || !g_glassCaptureRegistry.CurrentCapture(found->second->capture) ||
+          !found->second->capture->view) continue;
       const auto& rect = it->bounds;
       D3D11_VIEWPORT viewport = {static_cast<float>(rect.left - left), static_cast<float>(rect.top - top),
           static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top), 0, 1};
