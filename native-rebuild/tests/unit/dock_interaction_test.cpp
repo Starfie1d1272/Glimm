@@ -37,6 +37,11 @@ HWND Find(const wchar_t* name) {
     }, reinterpret_cast<LPARAM>(&search));
     return search.found;
 }
+bool GalleryVisible(HWND window) {
+    // Hover labels and window galleries deliberately share the same HWND
+    // class. Only the latter is an interactive window preview.
+    return window && IsWindowVisible(window) && !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TRANSPARENT);
+}
 std::wstring Title(HWND window) {
     wchar_t title[512]{}; GetWindowTextW(window, title, 512); return title;
 }
@@ -89,7 +94,9 @@ void PaintFixture(HWND hwnd, HDC dc, RECT rect, COLORREF color) {
     const auto title = Title(hwnd);
     DrawTextW(dc, title.c_str(), -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
+std::vector<HWND> closeRequests;
 LRESULT CALLBACK FixtureProcedure(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_CLOSE) { closeRequests.push_back(hwnd); return 0; }
     if (message == WM_PAINT) {
         PAINTSTRUCT paint{}; const auto dc = BeginPaint(hwnd, &paint);
         RECT rect{}; GetClientRect(hwnd, &rect);
@@ -218,15 +225,17 @@ void Scenario(bool visual) {
         Pump(300);
         Hover(dock, 1);
         HWND gallery = Find(L"LumeNativeDockPreview");
-        Check(!gallery || !IsWindowVisible(gallery), "closed pin has no gallery");
+        Check(!GalleryVisible(gallery), "closed pin has no gallery");
+        Check(gallery && IsWindowVisible(gallery) && (GetWindowLongPtrW(gallery,GWL_EXSTYLE)&WS_EX_TRANSPARENT),
+              "closed pin still displays a click-through hover label");
         SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, At(dock, 0));
         Pump(350);
         gallery = Find(L"LumeNativeDockPreview");
-        Check(!gallery || !IsWindowVisible(gallery), "brief hover keeps the gallery closed");
+        Check(!GalleryVisible(gallery), "brief hover keeps the gallery closed");
         const auto timeout = GetTickCount64() + 1000;
         do { Pump(3); gallery = Find(L"LumeNativeDockPreview"); }
-        while ((!gallery || !IsWindowVisible(gallery)) && GetTickCount64() < timeout);
-        Check(gallery && IsWindowVisible(gallery), "running pin opens the window gallery without the running area");
+        while (!GalleryVisible(gallery) && GetTickCount64() < timeout);
+        Check(GalleryVisible(gallery), "running pin opens the window gallery without the running area");
         RECT start{}, end{};
         GetWindowRect(gallery, &start); Pump(300); GetWindowRect(gallery, &end);
         const LONG dx = end.left - start.left, dy = end.top - start.top;
@@ -301,6 +310,24 @@ void Scenario(bool visual) {
     Check(!selected && IsWindowVisible(leftGallery), "clicking between cards does not select a window");
     click(secondCenter, scale(28));
     Check(selected == h2 && !IsWindowVisible(leftGallery), "the former caption gap activates its card's window");
+    SendMessageW(dock.Handle(), WM_MOUSELEAVE, 0, 0);
+    Hover(dock,0); Pump(250);
+    Check(GalleryVisible(leftGallery),"reopen preview with two windows");
+    const int secondCloseX=width-scale(18);
+    const auto closePoint=MAKELPARAM(secondCloseX,scale(20));
+    SendMessageW(leftGallery, WM_LBUTTONDOWN, MK_LBUTTON, closePoint);
+    SendMessageW(leftGallery, WM_MOUSELEAVE, 0, 0);
+    SendMessageW(leftGallery, WM_MOUSEMOVE, 0, closePoint);
+    SendMessageW(leftGallery, WM_LBUTTONUP, 0, closePoint); Pump(50);
+    Check(closeRequests.empty() && GalleryVisible(leftGallery), "leaving and reentering cancels a stale close press");
+    SendMessageW(leftGallery, WM_LBUTTONDOWN, MK_LBUTTON, closePoint);
+    SendMessageW(leftGallery, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), closePoint);
+    SendMessageW(leftGallery, WM_LBUTTONUP, 0, closePoint); Pump(50);
+    Check(closeRequests.empty() && GalleryVisible(leftGallery), "rebuilding the same preview page cancels a stale close press");
+    click(secondCloseX,scale(20)); Pump(50);
+    Check(closeRequests==std::vector<HWND>{second} && IsWindow(first) && IsWindow(second),
+        "close button posts WM_CLOSE only to the requested window and leaves its confirmation decision alone");
+    Check(!IsWindowVisible(leftGallery),"window close dismisses preview");
     CloseHandle(secondSnapshot);
     CloseHandle(firstSnapshot);
     windows.pop_back();

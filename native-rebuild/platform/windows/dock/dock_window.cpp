@@ -153,13 +153,15 @@ struct DockWindow::Impl {
     struct PreviewCard {
         std::uint64_t window = 0;
         std::wstring caption;
-        RECT bounds{}, imageRect{};
+        RECT bounds{}, imageRect{}, closeRect{};
+        DWORD process=0, thread=0;
         HTHUMBNAIL thumbnail = nullptr;
     };
     std::vector<PreviewCard> previewCards;
     std::vector<dock::ProgramWindow> previewWindows;
     std::size_t labelIndex = None, pendingPreview = None, previewIndex = None, previewPage = 0, previewPageSize = 1;
     std::uint64_t previewPressed = 0;
+    bool previewPressedClose = false;
     std::vector<std::string> runningOrder;
     std::unique_ptr<WidgetCanvas> previewCanvas;
     WidgetBitmap previewBitmap;
@@ -204,7 +206,7 @@ struct DockWindow::Impl {
                     if (item.window && item.animationWindows.empty()) add(dock_slots::WindowSlot, item.window, r, area);
                     const auto& path = !item.runningProgram.empty() ? item.runningProgram :
                                        !item.target.empty() ? item.target : item.path;
-                    if (item.appId.empty()) add(dock_slots::ProgramSlot, dock_slots::ProgramKey(OrganizerWide(path)), r, area);
+                    if (item.appId.empty() && item.comparisonIdentity.empty()) add(dock_slots::ProgramSlot, dock_slots::ProgramKey(OrganizerWide(path)), r, area);
                 }
             }
         }
@@ -235,7 +237,7 @@ struct DockWindow::Impl {
             } else if (item.kind == dock::Kind::Pinned || item.kind == dock::Kind::Running) {
                 const float size = IconSize * motion[Key(item)].scale.value, bottom = Headroom + BarHeight - IconBottom;
                 r = ScreenRect(Physical({barLeft + Visual(i), bottom - size, size, size}));
-                if (!item.appId.empty()) {
+                if (!item.appId.empty() || !item.comparisonIdentity.empty()) {
                     slot.kind = dock_slots::WindowSlot;
                     slot.key = item.window ? item.window : item.animationWindows.empty() ? 0 : item.animationWindows.front();
                     if (!slot.key) continue;
@@ -1001,6 +1003,7 @@ struct DockWindow::Impl {
         labelIndex = pendingPreview = previewIndex = None;
         previewSlideStart = 0;
         previewPressed = 0;
+        previewPressedClose = false;
         previewLeaving = false;
         ReleasePreviewCards();
         previewWindows.clear();
@@ -1009,9 +1012,10 @@ struct DockWindow::Impl {
             ShowWindow(preview, SW_HIDE);
         }
     }
-    std::uint64_t PreviewHit(POINT point) const {
+    std::uint64_t PreviewHit(POINT point, bool* close=nullptr) const {
+        if(close) *close=false;
         for (const auto& card : previewCards)
-            if (PtInRect(&card.bounds, point)) return card.window;
+            if (PtInRect(&card.bounds, point)) { if(close) *close=PtInRect(&card.closeRect,point)!=FALSE; return card.window; }
         return 0;
     }
     bool ContainsPreviewPoint(POINT screen) const {
@@ -1026,7 +1030,7 @@ struct DockWindow::Impl {
         if (item.kind == dock::Kind::Window)
             previewWindows.push_back({item.path, item.name, item.window, true});
         else if (ports.windowsFor) previewWindows = ports.windowsFor(item);
-        else previewWindows = dock_sources::ProgramWindowsFor(item.path, item.appId);
+        else previewWindows = dock_sources::ProgramWindowsFor(item.path, item.appId, item.comparisonIdentity);
         previewWindows.erase(std::remove_if(previewWindows.begin(), previewWindows.end(), [](const auto& window) {
             return !IsWindow(reinterpret_cast<HWND>(window.handle));
         }), previewWindows.end());
@@ -1064,6 +1068,9 @@ struct DockWindow::Impl {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_SHOWWINDOW) && IsWindowVisible(preview);
     }
     void PaintPreview(bool opening = false) {
+        // Rebuilt cards sample ownership anew; never carry a press across a reflow.
+        previewPressed = 0;
+        previewPressedClose = false;
         if (previewIndex >= items.size() || previewWindows.empty()) { HidePreview(); return; }
         ReleasePreviewCards();
         MONITORINFO info{sizeof(info)};
@@ -1113,13 +1120,20 @@ struct DockWindow::Impl {
             const int titleLength = GetWindowTextW(source, title, static_cast<int>(std::size(title)));
             PreviewCard entry;
             entry.window = window.handle;
+            entry.thread = GetWindowThreadProcessId(source,&entry.process);
             auto titleText = titleLength > 0 ? std::wstring(title, titleLength) : OrganizerWide(window.title);
             if (titleText.empty()) titleText = L"点击打开窗口";
             entry.bounds = pixels(card);
             previewCanvas->Rounded(card, 11, 0xe4ecef, .96f);
             if (appIcon) previewCanvas->ImageBitmap(appIcon, {card.x + inset, card.y + 13, 16, 16});
             const float titleInset = appIcon ? inset + 24 : inset;
-            const WidgetRect captionText{card.x + titleInset, card.y + 4, card.width - titleInset - inset, 34};
+            const WidgetRect close{card.x+card.width-30,card.y+7,24,26};
+            entry.closeRect=pixels(close);
+            previewCanvas->Rounded(close,5,0x30383c,.10f);
+            const float cx=close.x+close.width/2,cy=close.y+close.height/2;
+            previewCanvas->Line(cx-4,cy-4,cx+4,cy+4,0x30383c,1,1.4f);
+            previewCanvas->Line(cx+4,cy-4,cx-4,cy+4,0x30383c,1,1.4f);
+            const WidgetRect captionText{card.x + titleInset, card.y + 4, std::max(1.f,card.width - titleInset - 34), 34};
             constexpr auto weight = WidgetTextWeight::Normal;
             entry.caption = FitWeightedText(*previewCanvas, std::move(titleText), captionText.width, 14, weight);
             previewCanvas->Text(entry.caption, captionText, 14, 0x30383c, 1, weight);
@@ -1793,19 +1807,37 @@ struct DockWindow::Impl {
                 return 0;
             }
             case WM_MOUSELEAVE:
+                self->previewPressed = 0;
+                self->previewPressedClose = false;
                 self->previewLeaving = true;
                 SetTimer(self->icons, PreviewLeaveTimer, 350, nullptr);
                 return 0;
             case WM_LBUTTONDOWN:
-                self->previewPressed = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+                self->previewPressed = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)},&self->previewPressedClose);
                 return 0;
             case WM_LBUTTONUP: {
-                const auto handle = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
-                if (handle && handle == self->previewPressed) {
-                    self->HidePreview();
-                    if (self->ports.focusWindow) self->ports.focusWindow(handle);
-                    else dock_sources::FocusWindow(handle);
+                bool close=false;
+                const auto handle = self->PreviewHit({GET_X_LPARAM(l), GET_Y_LPARAM(l)},&close);
+                if (handle && handle == self->previewPressed && close==self->previewPressedClose) {
+                    if(close) {
+                        const auto target=std::find_if(self->previewCards.begin(),self->previewCards.end(),
+                            [handle](const auto& card){return card.window==handle;});
+                        const auto window=reinterpret_cast<HWND>(handle);
+                        DWORD process=0;
+                        const DWORD thread=GetWindowThreadProcessId(window,&process);
+                        // This is a window close, never a process-wide action.
+                        // Match the captured HWND's owner again before sending.
+                        if(target!=self->previewCards.end() && thread && thread==target->thread && process==target->process)
+                            PostMessageW(window,WM_CLOSE,0,0);
+                        self->HidePreview();
+                    } else {
+                        self->HidePreview();
+                        if (self->ports.focusWindow) self->ports.focusWindow(handle);
+                        else dock_sources::FocusWindow(handle);
+                    }
                 }
+                self->previewPressed=0;
+                self->previewPressedClose=false;
                 return 0;
             }
             case WM_MOUSEWHEEL: {
@@ -2078,7 +2110,7 @@ void DockWindow::RecordAppClick(std::size_t index, const std::string& program) {
     auto& s = *impl_;
     if (!s.look.animation || !s.visible || index >= s.items.size()) return;
     const auto& item = s.items[index];
-    const auto key = item.appId.empty() ? dock_slots::ProgramKey(OrganizerWide(program)) : 0;
+    const auto key = item.appId.empty() && item.comparisonIdentity.empty() ? dock_slots::ProgramKey(OrganizerWide(program)) : 0;
     const auto window = item.kind == dock::Kind::Collection ? 0 :
         item.window ? item.window : item.animationWindows.empty() ? 0 : item.animationWindows.front();
     if (item.kind != dock::Kind::Running && item.kind != dock::Kind::Window) {
@@ -2088,7 +2120,7 @@ void DockWindow::RecordAppClick(std::size_t index, const std::string& program) {
             const auto& path = candidate.runningProgram.empty() ? candidate.path : candidate.runningProgram;
             const bool sameWindow = window && (candidate.window == window ||
                 std::find(candidate.animationWindows.begin(), candidate.animationWindows.end(), window) != candidate.animationWindows.end());
-            if ((sameWindow || (item.appId.empty() && candidate.appId.empty() && key && key == dock_slots::ProgramKey(OrganizerWide(path)))) &&
+            if ((sameWindow || (item.appId.empty() && item.comparisonIdentity.empty() && candidate.appId.empty() && candidate.comparisonIdentity.empty() && key && key == dock_slots::ProgramKey(OrganizerWide(path)))) &&
                 s.animationTargets.RecordClick(key, window, s.AnimationRect(i))) return;
         }
     }

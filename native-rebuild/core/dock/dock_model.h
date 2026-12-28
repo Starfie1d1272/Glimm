@@ -145,8 +145,10 @@ struct ProgramIdentity {
     std::string launchVariant; // Meaningful shortcut arguments, not Shell bookkeeping.
     bool launchVariantKnown = true;
     bool requiresOriginalLaunch = false;
+    std::string comparisonIdentity; // Opaque in-memory window identity; never a launch AUMID.
 };
-std::string ProgramKey(std::string_view path, std::string_view appId, const TextKey& pathKey);
+std::string ProgramKey(std::string_view path, std::string_view appId, const TextKey& pathKey,
+                       std::string_view comparisonIdentity = {});
 struct RunningApp {
     std::string executable, name;
     bool asWindows = false;  // shown as its window thumbnails instead of a running icon
@@ -155,6 +157,7 @@ struct RunningApp {
     std::string appId, iconPath;
     bool nativePackage = false; // Windows process identity matches this window and its executable is in the package.
     std::string fallbackIconPath; // A window-provided icon belonging to this same AppUserModelID.
+    std::string comparisonIdentity;
 };
 // A live desktop app using an explicit identity can reveal that the initial
 // registration snapshot missed its executable. An already registered but
@@ -188,6 +191,7 @@ struct Item {
     std::string appId, iconPath, fallbackIconPath;
     bool taskbarMirror = false; // Projection only, not in Preferences::pinned.
     bool launchOnly = false;   // Shared window identity cannot identify a specific launch variant.
+    std::string comparisonIdentity;
 };
 // Items the user can drag to a new place, and drag off the Dock to remove.
 bool Movable(const Item&);

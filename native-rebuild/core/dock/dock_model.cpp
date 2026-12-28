@@ -521,7 +521,8 @@ static std::string ProgramName(std::string_view path, const std::string& label) 
     return name;
 }
 
-std::string ProgramKey(std::string_view path, std::string_view appId, const TextKey& pathKey) {
+std::string ProgramKey(std::string_view path, std::string_view appId, const TextKey& pathKey, std::string_view comparisonIdentity) {
+    if (!comparisonIdentity.empty()) return "identity:" + std::string(comparisonIdentity);
     return appId.empty() ? pathKey(path) : "app:" + std::string(appId);
 }
 
@@ -529,7 +530,7 @@ namespace {
 std::string StablePinKey(std::string_view path, const ProgramIdentity& identity,
                          const DefaultRegistrations& registered, const TextKey& pathKey) {
     const auto target = identity.path.empty() ? path : std::string_view(identity.path);
-    if (!identity.appId.empty()) return ProgramKey(target, identity.appId, pathKey);
+    if (!identity.appId.empty() || !identity.comparisonIdentity.empty()) return ProgramKey(target, identity.appId, pathKey, identity.comparisonIdentity);
     if (identity.launchVariantKnown && identity.launchVariant.empty()) {
         const auto found = registered.find(pathKey(target));
         if (found != registered.end() && !found->second.appId.empty())
@@ -553,7 +554,7 @@ bool HasUnregisteredRunningPin(const std::set<std::string>& rawPins,
                                const std::map<std::string, ProgramIdentity>& registered,
                                const std::vector<RunningApp>& running, const TextKey& pathKey) {
     return std::any_of(running.begin(), running.end(), [&](const auto& app) {
-        if (app.appId.empty() || app.nativePackage) return false;
+        if (app.appId.empty() || app.nativePackage || !app.comparisonIdentity.empty()) return false;
         const auto key = pathKey(app.executable);
         return rawPins.count(key) && !registered.count(key);
     });
@@ -574,21 +575,21 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
     std::map<std::string, ProgramIdentity> launches;
     for (std::size_t i = 0; i < pinned.size(); ++i) {
         const auto identity = i < targets.size() ? targets[i] : ProgramIdentity{};
-        const auto key = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey);
+        const auto key = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey, identity.comparisonIdentity);
         if (key.empty()) continue;
         const auto [first, inserted] = launches.emplace(key, identity);
         if (!inserted && (!first->second.launchVariantKnown || !identity.launchVariantKnown ||
                           first->second.launchVariant != identity.launchVariant)) ambiguousLaunches.insert(key);
     }
-    for (const auto& app : running) runningByKey.emplace(ProgramKey(app.executable, app.appId, pathKey), &app);
+    for (const auto& app : running) runningByKey.emplace(ProgramKey(app.executable, app.appId, pathKey, app.comparisonIdentity), &app);
     if (lumeVisible && !lumePath.empty()) claimed.insert(pathKey(lumePath));
     for (std::size_t i = 0; i < pinned.size(); ++i) {
         if (static_cast<int>(i) == lumeSlot) addLume();
         const auto identity = i < targets.size() ? targets[i] : ProgramIdentity{};
-        const auto target = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey);
+        const auto target = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey, identity.comparisonIdentity);
         const auto app = runningByKey.find(target);
         const bool launchOnly = identity.requiresOriginalLaunch || !identity.launchVariantKnown ||
-            (identity.appId.empty() && !identity.launchVariant.empty()) || ambiguousLaunches.count(target) != 0;
+            (identity.appId.empty() && identity.comparisonIdentity.empty() && !identity.launchVariant.empty()) || ambiguousLaunches.count(target) != 0;
         const bool live = !launchOnly && !target.empty() && app != runningByKey.end();
         if (live) claimed.insert(target);
         const auto& label = identity.name.empty() && live ? app->second->name : identity.name;
@@ -597,8 +598,9 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         item.target = identity.path;
         item.launchOnly = launchOnly;
         item.appId = identity.appId;
+        item.comparisonIdentity = identity.comparisonIdentity;
         item.iconPath = identity.iconPath;
-        if (live && !item.appId.empty()) {
+        if (live && (!item.appId.empty() || !item.comparisonIdentity.empty())) {
             if (item.iconPath.empty()) item.iconPath = app->second->iconPath;
             item.fallbackIconPath = app->second->fallbackIconPath;
             if (item.fallbackIconPath == item.iconPath) item.fallbackIconPath.clear();
@@ -607,10 +609,10 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
     // Match launchers to their UI process for activation and the running dot.
     // This match does not remove the app from the separate running section.
     for (auto& item : items) {
-        if (item.kind != Kind::Pinned || item.running || item.launchOnly || !item.appId.empty()) continue;
+        if (item.kind != Kind::Pinned || item.running || item.launchOnly || !item.appId.empty() || !item.comparisonIdentity.empty()) continue;
         const auto target = pathKey(item.target.empty() ? item.path : item.target);
         for (const auto& app : running) {
-            if (!app.appId.empty()) continue;
+            if (!app.appId.empty() || !app.comparisonIdentity.empty()) continue;
             const auto key = pathKey(app.executable);
             if (key.empty() || claimed.count(key) || pairedLaunchers.count(key) || !InstallSubfolder(target, key)) continue;
             pairedLaunchers.insert(key);
@@ -626,11 +628,12 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         std::vector<Item> extra;
         std::set<std::string> shown;
         for (const auto& app : running) {
-            const auto key = ProgramKey(app.executable, app.appId, pathKey);
+            const auto key = ProgramKey(app.executable, app.appId, pathKey, app.comparisonIdentity);
             if (key.empty() || claimed.count(key) || !shown.insert(key).second) continue;
             if (app.asWindows) continue;  // its window thumbnails stand for it
             extra.push_back({Kind::Running, app.executable, ProgramName(app.executable, app.name), true});
             extra.back().appId = app.appId;
+            extra.back().comparisonIdentity = app.comparisonIdentity;
             extra.back().iconPath = app.iconPath;
             extra.back().fallbackIconPath = app.fallbackIconPath;
             if (runningPreview) extra.back().window = app.frontWindow;
@@ -712,7 +715,7 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<Progr
     // A non-default launch with the registered ordinary app's ID cannot
     // select that profile/window reliably, even when it is the only pin.
     for (auto& identity : identities) {
-        if (identity.launchVariant.empty() || identity.appId.empty()) continue;
+        if (identity.launchVariant.empty() || identity.appId.empty() || !identity.comparisonIdentity.empty()) continue;
         const auto known = registered.find(pathKey(identity.path));
         if (known != registered.end() && known->second.appId == identity.appId)
             identity.requiresOriginalLaunch = true;
@@ -729,9 +732,9 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<Progr
         for (auto& item : items) {
             if (item.launchOnly || (item.kind != Kind::Pinned && item.kind != Kind::Running && item.kind != Kind::Lume)) continue;
             const auto key = ProgramKey(!item.runningProgram.empty() ? item.runningProgram :
-                                        !item.target.empty() ? item.target : item.path, item.appId, pathKey);
+                                        !item.target.empty() ? item.target : item.path, item.appId, pathKey, item.comparisonIdentity);
             const auto found = std::find_if(openApps.begin(), openApps.end(),
-                [&](const auto& app) { return ProgramKey(app.executable, app.appId, pathKey) == key; });
+                [&](const auto& app) { return ProgramKey(app.executable, app.appId, pathKey, app.comparisonIdentity) == key; });
             if (found == openApps.end()) continue;
             item.animationWindows = found->windows;
             if (item.animationWindows.empty() && found->frontWindow)
@@ -750,12 +753,12 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<Progr
         if (prefs.animation && targetsForGroup != collectionTargets.end()) {
             const auto& programs = targetsForGroup->second;
             for (const auto& program : programs)
-                if (program.appId.empty()) item.collectionPrograms.push_back(program.path);
+                if (program.appId.empty() && program.comparisonIdentity.empty()) item.collectionPrograms.push_back(program.path);
             for (const auto& app : openApps) {
-                const auto key = ProgramKey(app.executable, app.appId, pathKey);
+                const auto key = ProgramKey(app.executable, app.appId, pathKey, app.comparisonIdentity);
                 if (std::none_of(programs.begin(), programs.end(), [&](const auto& program) {
-                    const auto target = ProgramKey(program.path, program.appId, pathKey);
-                    return target == key || (program.appId.empty() && app.appId.empty() && InstallSubfolder(target, key));
+                    const auto target = ProgramKey(program.path, program.appId, pathKey, program.comparisonIdentity);
+                    return target == key || (program.appId.empty() && program.comparisonIdentity.empty() && app.appId.empty() && app.comparisonIdentity.empty() && InstallSubfolder(target, key));
                 })) continue;
                 item.animationWindows.insert(item.animationWindows.end(), app.windows.begin(), app.windows.end());
                 if (app.windows.empty() && app.frontWindow) item.animationWindows.push_back(app.frontWindow);
@@ -1051,6 +1054,8 @@ bool Movable(const Item& item) {
 }
 bool Removable(const Item& item) { return Movable(item); }
 std::string MotionKey(const Item& item) {
+    if (item.kind == Kind::Running && !item.comparisonIdentity.empty())
+        return std::to_string(static_cast<int>(item.kind)) + "|identity:" + item.comparisonIdentity;
     const auto& identity = item.kind == Kind::Running && !item.appId.empty() ? item.appId : item.path;
     return std::to_string(static_cast<int>(item.kind)) + "|" + identity +
            (item.kind == Kind::Window && item.window ? "#" + std::to_string(item.window) : std::string{});

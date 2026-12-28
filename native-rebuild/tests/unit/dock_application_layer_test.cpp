@@ -12,6 +12,10 @@
 #include <objbase.h>
 #include <shobjidl.h>
 #include <propkey.h>
+#include <propvarutil.h>
+#include <winioctl.h>
+#include <cstring>
+#include <utility>
 #include <wrl/client.h>
 #include <filesystem>
 #include <fstream>
@@ -78,10 +82,11 @@ std::wstring DesktopName() {
 struct Child {
     PROCESS_INFORMATION process{};
     HANDLE job = nullptr;
-    Child(const wchar_t* mode, const std::wstring& desktop) {
+    Child(const wchar_t* mode, const std::wstring& desktop, const std::wstring& image = {}) {
         wchar_t executable[32768]{};
         Check(GetModuleFileNameW(nullptr, executable, 32768) != 0, "find fixture executable");
-        std::wstring command = std::wstring(L"\"") + executable + L"\" " + mode;
+        const auto program = image.empty() ? std::wstring(executable) : image;
+        std::wstring command = L"\"" + program + L"\" " + mode;
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.lpDesktop = const_cast<wchar_t*>(desktop.c_str());
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
@@ -91,7 +96,7 @@ struct Child {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         Check(SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)), "bound fixture lifetime");
-        Check(CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+        Check(CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
             nullptr, nullptr, &startup, &process), "start isolated fixture process");
         Check(AssignProcessToJobObject(job, process.hProcess), "assign fixture lifetime job");
         Check(ResumeThread(process.hThread) != static_cast<DWORD>(-1), "resume fixture process");
@@ -245,6 +250,36 @@ int LiveMaterial() {
     std::printf("live Dock material layer passed: visible samples=%u\n", samples);
     return 0;
 }
+bool CreatePrivateProfileJunction(const std::filesystem::path& link, const std::filesystem::path& target) {
+    if (!std::filesystem::create_directory(link)) return false;
+    const HANDLE handle = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    struct MountPoint {
+        DWORD tag;
+        WORD dataLength, reserved;
+        WORD substituteOffset, substituteLength, printOffset, printLength;
+        wchar_t path[2048];
+    } data{};
+    const auto substitute = std::wstring(L"\\??\\") + target.wstring();
+    const auto print = target.wstring();
+    if (substitute.size() + print.size() + 2 > ARRAYSIZE(data.path)) {
+        CloseHandle(handle);
+        return false;
+    }
+    data.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    data.substituteLength = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.printOffset = static_cast<WORD>(data.substituteLength + sizeof(wchar_t));
+    data.printLength = static_cast<WORD>(print.size() * sizeof(wchar_t));
+    data.dataLength = static_cast<WORD>(8 + data.printOffset + data.printLength + sizeof(wchar_t));
+    std::memcpy(data.path, substitute.c_str(), data.substituteLength + sizeof(wchar_t));
+    std::memcpy(reinterpret_cast<char*>(data.path) + data.printOffset, print.c_str(), data.printLength + sizeof(wchar_t));
+    DWORD returned = 0;
+    const bool created = DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, &data, 8 + data.dataLength,
+        nullptr, 0, &returned, nullptr) != FALSE;
+    CloseHandle(handle);
+    return created;
+}
 void NativeTaskbarMirrorProbe() {
     using Microsoft::WRL::ComPtr;
     wchar_t temp[MAX_PATH]{}, executable[32768]{};
@@ -255,14 +290,14 @@ void NativeTaskbarMirrorProbe() {
     Check(std::filesystem::create_directories(pins), "create private TaskBar fixture");
     const auto browser = root / L"msedge.exe";
     std::ofstream(browser) << "fixture only; never executed";
-    const auto link = [&](const wchar_t* name, const wchar_t* target, const wchar_t* appId, const wchar_t* arguments) {
+    const auto link = [&](const wchar_t* name, const wchar_t* target, const wchar_t* appId, const wchar_t* arguments, const wchar_t* icon = nullptr) {
         ComPtr<IShellLinkW> shortcut;
         ComPtr<IPersistFile> file;
         ComPtr<IPropertyStore> properties;
         PROPVARIANT id{}; id.vt = VT_LPWSTR; id.pwszVal = const_cast<wchar_t*>(appId);
         Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shortcut))) &&
               SUCCEEDED(shortcut->SetPath(target)) && SUCCEEDED(shortcut->SetArguments(arguments)) &&
-              SUCCEEDED(shortcut->SetIconLocation(executable, 0)) && SUCCEEDED(shortcut.As(&properties)) &&
+              SUCCEEDED(shortcut->SetIconLocation(icon ? icon : executable, 0)) && SUCCEEDED(shortcut.As(&properties)) &&
               SUCCEEDED(properties->SetValue(PKEY_AppUserModel_ID, id)) && SUCCEEDED(properties->Commit()) &&
               SUCCEEDED(shortcut.As(&file)) && SUCCEEDED(file->Save((pins / name).c_str(), TRUE)),
               "write private Shell shortcut with identity and launch arguments");
@@ -309,6 +344,87 @@ void NativeTaskbarMirrorProbe() {
     std::filesystem::remove(pins / L"Profile.LNK");
     const auto deleted = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *unreadable);
     Check(deleted && deleted->pins.size() == 3, "deleted native link leaves the projection");
+    const auto chrome = root / L"chrome.exe";
+    std::ofstream(chrome) << "fixture only; never executed";
+    const auto one = root / L"User Data" / L"Profile 1" / L"Google Profile.ico";
+    const auto two = root / L"User Data" / L"Profile 2" / L"Google Profile.ico";
+    const auto ordinary = root / L"User Data" / L"Default" / L"Google Profile.ico";
+    for (const auto& iconPath : {one, two, ordinary}) {
+        Check(std::filesystem::create_directories(iconPath.parent_path()), "create private profile resource directory");
+        std::ofstream(iconPath) << "fixture profile resource";
+    }
+    link(L"ChromeProfile.lnk", chrome.c_str(), L"Chrome", L"--profile-directory=\"Profile 1\"", one.c_str());
+    link(L"ChromeProfileConflict.lnk", chrome.c_str(), L"Chrome", L"--profile-directory=Default --profile-directory=\"Profile 1\"", one.c_str());
+    link(L"ChromePwa.lnk", chrome.c_str(), L"Chrome._crx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Profile1",
+        L"--profile-directory=\"Profile 1\" --app-id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", one.c_str());
+    const auto profile = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromeProfile.lnk").wstring()));
+    const auto conflict = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromeProfileConflict.lnk").wstring()));
+    const auto pwa = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromePwa.lnk").wstring()));
+    const auto first = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.Profile1", OrganizerUtf8(one.wstring()));
+    const auto second = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(two.wstring()));
+    const bool profileMatches = !first.empty() && !second.empty() && first != second && profile.comparisonIdentity == first &&
+        profile.appId == "Chrome" && profile.name == "ChromeProfile" && !profile.requiresOriginalLaunch;
+    if (!profileMatches) std::fprintf(stderr,
+        "Profile proof diagnostics: first=%zu second=%zu link=%zu same=%d app=%d label=%d launchOnly=%d target=%d\n",
+        first.size(), second.size(), profile.comparisonIdentity.size(), profile.comparisonIdentity == first,
+        profile.appId == "Chrome", profile.name == "ChromeProfile", profile.requiresOriginalLaunch,
+        dock_sources::PathKey(profile.path) == dock_sources::PathKey(OrganizerUtf8(chrome.wstring())));
+    Check(profileMatches,
+          "explicit Chrome profile shortcut and actual window resource form one comparison key, not a launch AUMID");
+    wchar_t shortExecutable[32768]{}, shortResource[32768]{};
+    const DWORD exeAlias = GetShortPathNameW(chrome.c_str(), shortExecutable, ARRAYSIZE(shortExecutable));
+    const DWORD iconAlias = GetShortPathNameW(one.c_str(), shortResource, ARRAYSIZE(shortResource));
+    if (exeAlias && exeAlias < ARRAYSIZE(shortExecutable) && iconAlias && iconAlias < ARRAYSIZE(shortResource)) {
+        const bool distinctAlias = dock_sources::PathKey(OrganizerUtf8(shortExecutable)) != dock_sources::PathKey(OrganizerUtf8(chrome.wstring())) ||
+            dock_sources::PathKey(OrganizerUtf8(shortResource)) != dock_sources::PathKey(OrganizerUtf8(one.wstring()));
+        Check(dock_sources::ChromeProfileIdentity(OrganizerUtf8(shortExecutable), "Chrome", OrganizerUtf8(shortResource)) == first,
+              "existing DOS and long path representations prove the same profile");
+        if (distinctAlias) std::puts("PASS: actual distinct DOS alias and long profile paths agree");
+    }
+    Check(SetEnvironmentVariableW(L"GLIMM_FIXTURE_PROFILE_ROOT", root.c_str()) != FALSE,
+          "set a private process-only resource path fixture");
+    const auto expanded = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome",
+        R"(%GLIMM_FIXTURE_PROFILE_ROOT%\User Data\Profile 1\Google Profile.ico)");
+    SetEnvironmentVariableW(L"GLIMM_FIXTURE_PROFILE_ROOT", nullptr);
+    Check(expanded == first, "environment-expanded local shortcut resource proves the same profile");
+    const auto junctionTarget = root / L"junction-target";
+    const auto junctionExe = junctionTarget / L"chrome.exe";
+    const auto profileRelative = std::filesystem::path(L"User Data") / L"Profile 1" / L"Google Profile.ico";
+    const auto junctionIcon = junctionTarget / profileRelative;
+    Check(std::filesystem::create_directories(junctionIcon.parent_path()), "prepare local parent-junction target");
+    std::filesystem::copy_file(chrome, junctionExe);
+    std::filesystem::copy_file(one, junctionIcon);
+    Check(!dock_sources::ChromeProfileIdentity(OrganizerUtf8(junctionExe.wstring()), "Chrome", OrganizerUtf8(junctionIcon.wstring())).empty(),
+          "ordinary local target paths qualify before the alias check");
+    const auto junctionAlias = root / L"junction-alias";
+    const bool madeJunction = CreatePrivateProfileJunction(junctionAlias, junctionTarget);
+    const bool rejectsExe = madeJunction && dock_sources::ChromeProfileIdentity(OrganizerUtf8((junctionAlias / L"chrome.exe").wstring()),
+        "Chrome", OrganizerUtf8(junctionIcon.wstring())).empty();
+    const bool rejectsIcon = madeJunction && dock_sources::ChromeProfileIdentity(OrganizerUtf8(junctionExe.wstring()),
+        "Chrome", OrganizerUtf8((junctionAlias / profileRelative).wstring())).empty();
+    // Remove the private alias itself before any assertion or recursive cleanup.
+    const bool removedJunction = RemoveDirectoryW(junctionAlias.c_str()) != FALSE;
+    Check(madeJunction && removedJunction, "create and unlink a private local directory junction without touching its target");
+    Check(rejectsExe && rejectsIcon && std::filesystem::exists(junctionExe) && std::filesystem::exists(junctionIcon),
+          "higher parent junction cannot supply executable or profile resource identity");
+    std::puts("PASS: parent junction rejected before following local fixture path");
+    Check(conflict.comparisonIdentity.empty() && conflict.requiresOriginalLaunch &&
+          pwa.comparisonIdentity.empty() && !pwa.requiresOriginalLaunch,
+          "ambiguous profile selectors launch the original shortcut and a proven PWA keeps its independent AUMID");
+    const auto canonical = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.UserData.Profile1", OrganizerUtf8(one.wstring()));
+    const auto alternateExe = root / L"alternate" / L"chrome.exe";
+    Check(std::filesystem::create_directories(alternateExe.parent_path()), "create separate Chrome install fixture");
+    std::ofstream(alternateExe) << "fixture only; never executed";
+    const auto alternate = dock_sources::ChromeProfileIdentity(OrganizerUtf8(alternateExe.wstring()), "Chrome", OrganizerUtf8(one.wstring()));
+    Check(canonical == first && !alternate.empty() && alternate != first &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.UserData.Profile2", OrganizerUtf8(one.wstring())).empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.Unknown", OrganizerUtf8(one.wstring())).empty(),
+          "canonical profile AUMID agrees with the icon, contradictory IDs and separate browser installs never join");
+    Check(dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(one.wstring()), L"Profile 2").empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome._crx_fixture", OrganizerUtf8(one.wstring())).empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(browser.wstring()), "Chrome", OrganizerUtf8(one.wstring())).empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(ordinary.wstring())).empty(),
+          "wrong requested profile, PWA, wrong executable and ordinary default never acquire a profile key");
     std::filesystem::remove_all(root);
 }
 int Scenario(bool toolbarOnly) {
@@ -446,6 +562,17 @@ int Scenario(bool toolbarOnly) {
     // The HWND can be found while CreateWindowEx is still completing its
     // initial show. Wait for the actual taskbar provider to observe it.
     Check(WaitFor(listed), "open taskbar application is enumerated");
+    const auto helperStyle = GetWindowLongPtrW(app, GWL_STYLE);
+    SetWindowLongPtrW(app, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    SetWindowPos(app, nullptr, 190, 190, 2, 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RECT helperBounds{};
+    GetWindowRect(app, &helperBounds);
+    Check(helperBounds.right - helperBounds.left == 2 && helperBounds.bottom - helperBounds.top == 2 && !IsIconic(app),
+          "fixture reproduces a titled visible 2x2 launcher helper");
+    Check(!listed(), "a tiny nonminimized helper is not a running application");
+    SetWindowLongPtrW(app, GWL_STYLE, helperStyle);
+    SetWindowPos(app, nullptr, 100, 100, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    Check(listed(), "restored normal-size application is still eligible");
     SetWindowLongPtrW(app, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host));
     Check(!listed(), "ordinary owned popup is excluded");
     SetWindowLongPtrW(app, GWL_EXSTYLE, WS_EX_APPWINDOW | WS_EX_NOACTIVATE);
@@ -854,6 +981,40 @@ int Scenario(bool toolbarOnly) {
           "queued restore preserves its previous maximized state after the GUI resumes");
     Check(dock_sources::CloseProgram(executable), "close-window posts WM_CLOSE to the external application");
     Check(WaitForSingleObject(external.process.hProcess, 1500) == WAIT_OBJECT_0, "fixture exits cleanly");
+    const auto relaunchRoot = std::filesystem::temp_directory_path() / (L"Glimm-Relaunch-" + std::to_wstring(GetCurrentProcessId()));
+    Check(std::filesystem::create_directories(relaunchRoot / L"helper"), "create private relaunch fixture directory");
+    wchar_t fixtureImage[32768]{};
+    Check(GetModuleFileNameW(nullptr, fixtureImage, ARRAYSIZE(fixtureImage)) != 0, "read fixture image");
+    const auto launcher = relaunchRoot / L"launcher.exe", helper = relaunchRoot / L"helper" / L"window.exe";
+    std::filesystem::copy_file(fixtureImage, launcher, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(fixtureImage, helper, std::filesystem::copy_options::overwrite_existing);
+    const auto checkRelaunch = [&](const std::wstring& command, bool accepted) {
+        // The command is a fixture window property, never executed.
+        const auto mode = L"--relaunch-fixture \"" + command + L"\"";
+        Child child(mode.c_str(), DesktopName(), helper.wstring());
+        bool found = false;
+        Check(WaitFor([&] {
+            for (const auto& running : dock_sources::RunningApps()) {
+                if (running.appId != "Glimm.Test.Relaunch" || running.windows.empty() ||
+                    !IsIconic(reinterpret_cast<HWND>(running.windows.front()))) continue;
+                const bool selected = dock_sources::PathKey(running.iconPath) == dock_sources::PathKey(launcher.u8string()) ||
+                    dock_sources::PathKey(running.fallbackIconPath) == dock_sources::PathKey(launcher.u8string());
+                found = selected == accepted;
+                return true;
+            }
+            return false;
+        }), "find actual minimized relaunch application");
+        Check(found, "only a verified simple relaunch executable may supply artwork");
+        const HWND relaunchWindow = FindWindowW(L"LumeProbeRelaunchApplication", nullptr);
+        DWORD pid = 0;
+        Check(relaunchWindow && GetWindowThreadProcessId(relaunchWindow, &pid) && pid == child.process.dwProcessId &&
+              PostMessageW(relaunchWindow, WM_CLOSE, 0, 0), "close only relaunch fixture");
+        Check(WaitForSingleObject(child.process.hProcess, 1500) == WAIT_OBJECT_0, "relaunch fixture exits");
+    };
+    checkRelaunch(launcher.wstring(), true);
+    checkRelaunch(launcher.wstring() + L" --app-id=test", false);
+    std::filesystem::remove_all(relaunchRoot);
+    std::puts("PASS: native tiny helper filter and verified relaunch artwork");
     Check(true,"cleanup browser");DestroyWindow(browser);
     Check(true,"cleanup manager glass");DestroyWindow(managerGlass);
     Check(true,"cleanup manager");DestroyWindow(manager);
@@ -1004,6 +1165,26 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"--live-idle") == 0) return LiveIdle(false);
     if (argc > 1 && wcscmp(argv[1], L"--live-idle-fixture") == 0) return LiveIdle(true);
     if (argc > 1 && wcscmp(argv[1], L"--live-idle-frosted") == 0) return LiveIdle(true, true);
+    if (argc > 2 && wcscmp(argv[1], L"--relaunch-fixture") == 0) {
+        Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "relaunch fixture COM");
+        const HWND window = Window(L"LumeProbeRelaunchApplication", {100, 100, 800, 600}, WS_OVERLAPPEDWINDOW);
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IPropertyStore> store;
+        Check(SUCCEEDED(SHGetPropertyStoreForWindow(window, IID_PPV_ARGS(&store))), "window application identity store");
+        for (const auto& property : {std::pair<const PROPERTYKEY*, const wchar_t*>{&PKEY_AppUserModel_ID, L"Glimm.Test.Relaunch"},
+                                     {&PKEY_AppUserModel_RelaunchCommand, argv[2]}}) {
+            PROPVARIANT value{};
+            Check(SUCCEEDED(InitPropVariantFromString(property.second, &value)) &&
+                  SUCCEEDED(store->SetValue(*property.first, value)), "publish actual window relaunch identity");
+            PropVariantClear(&value);
+        }
+        ShowWindow(window, SW_SHOWMINNOACTIVE);
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+        store.Reset();
+        CoUninitialize();
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--application") == 0) {
         Window(L"LumeProbeExternalApplication", {0, 0, 800, 600}, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
         MSG message{};
