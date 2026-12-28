@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <tuple>
 #include <thread>
 #include <utility>
@@ -94,31 +95,54 @@ void BuildBlurLevels(WallpaperAtlas& atlas) {
     }
 }
 
-std::wstring WallpaperFor(IDesktopWallpaper& desktop, ScreenRect area) {
-    UINT count = 0;
-    if (FAILED(desktop.GetMonitorDevicePathCount(&count))) return {};
-    for (UINT index = 0; index < count; ++index) {
-        LPWSTR device = nullptr;
-        if (FAILED(desktop.GetMonitorDevicePathAt(index, &device)) || !device) continue;
-        RECT rect{};
+// Adapted from Lume v1.2.0 (HloongDev/Lumedesktop), wallpaper_pixels.h,
+// AGPL-3.0. An empty successful path is a solid background, not a failed monitor lookup.
+std::optional<std::wstring> WallpaperFor(IDesktopWallpaper& desktop, ScreenRect area) {
+    const auto read = [&](LPCWSTR device) -> std::optional<std::wstring> {
         LPWSTR path = nullptr;
-        const bool match = SUCCEEDED(desktop.GetMonitorRECT(device, &rect)) &&
-            ScreenRect{rect.left, rect.top, rect.right, rect.bottom} == area;
-        if (match) desktop.GetWallpaper(device, &path);
-        CoTaskMemFree(device);
-        std::wstring result = path ? path : L"";
+        const auto status = desktop.GetWallpaper(device, &path);
+        std::optional<std::wstring> result;
+        if (status == S_OK && path) result.emplace(path);
         CoTaskMemFree(path);
-        if (match) return result;
+        return result;
+    };
+    UINT count = 0;
+    if (desktop.GetMonitorDevicePathCount(&count) == S_OK) {
+        for (UINT index = 0; index < count; ++index) {
+            LPWSTR device = nullptr;
+            const auto status = desktop.GetMonitorDevicePathAt(index, &device);
+            RECT rect{};
+            const bool match = status == S_OK && device && desktop.GetMonitorRECT(device, &rect) == S_OK &&
+                ScreenRect{rect.left, rect.top, rect.right, rect.bottom} == area;
+            const auto result = match ? read(device) : std::nullopt;
+            CoTaskMemFree(device);
+            if (result) return result;
+            if (match) break;
+        }
     }
-    return {};
+    // A global S_OK is shared by all monitors. S_FALSE (different images
+    // or slideshow) must not substitute the primary monitor's wallpaper.
+    return read(nullptr);
 }
 
 std::shared_ptr<const WallpaperAtlas> LoadWallpaper(ScreenRect monitor) {
     ComPtr<IDesktopWallpaper> desktop;
     if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&desktop))))
         return {};
-    const auto path = WallpaperFor(*desktop.Get(), monitor);
-    if (path.empty()) return {};
+    const auto selected = WallpaperFor(*desktop.Get(), monitor);
+    if (!selected) return {};
+    const auto& path = *selected;
+    COLORREF desktopColor = RGB(0, 0, 0);
+    const auto colorStatus = desktop->GetBackgroundColor(&desktopColor);
+    const auto letterbox = Bgr(GetRValue(desktopColor), GetGValue(desktopColor), GetBValue(desktopColor));
+    if (path.empty()) {
+        if (colorStatus != S_OK) return {};
+        auto atlas = std::make_shared<WallpaperAtlas>();
+        atlas->area = monitor;
+        atlas->width = atlas->height = 1;
+        for (auto& level : atlas->pixels) level.push_back(letterbox);
+        return atlas;
+    }
     // Skip network paths, including mapped shares, so an unavailable file
     // server cannot block either painting or shutdown of its worker.
     if (path.size() < 3 || path[1] != L':' || path[2] != L'\\' ||
@@ -130,9 +154,6 @@ std::shared_ptr<const WallpaperAtlas> LoadWallpaper(ScreenRect monitor) {
 
     DESKTOP_WALLPAPER_POSITION mode = DWPOS_FILL;
     desktop->GetPosition(&mode);
-    COLORREF desktopColor = RGB(0, 0, 0);
-    desktop->GetBackgroundColor(&desktopColor);
-    const auto letterbox = Bgr(GetRValue(desktopColor), GetGValue(desktopColor), GetBValue(desktopColor));
     ScreenRect projection = monitor;
     if (mode == DWPOS_SPAN) {
         const auto x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
