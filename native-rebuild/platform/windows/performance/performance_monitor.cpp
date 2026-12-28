@@ -2,28 +2,91 @@
 #include "platform/windows/performance/performance_sampler.h"
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <utility>
 
 namespace lume::platform::windows {
 namespace {
-// Mirrored widgets share the expensive system/PDH query while keeping their
-// own UI subscriptions. The final hidden/stopped consumer releases the query.
+// Only worker threads enter this lock. Mirrored widgets share one query and
+// one deadline; changes to a window's demand never wait on PDH on the UI thread.
 struct SharedSampler {
     std::mutex mutex;
+    std::map<const void*, PerformanceDemand> consumers;
+    PerformanceDemand demand;
     PerformanceSampler sampler;
     std::optional<performance::RawSample> previous;
-    std::optional<performance::Snapshot> latest;
+    performance::Snapshot latest;
     std::chrono::steady_clock::time_point next{};
-    std::optional<performance::Snapshot> Read() {
+
+    void UpdateDemand() {
+        PerformanceDemand combined;
+        for (const auto& entry : consumers) {
+            const auto& use = entry.second;
+            combined.cpu |= use.cpu;
+            combined.memory |= use.memory;
+            combined.network |= use.network;
+            combined.gpu |= use.gpu;
+        }
+        if (combined == demand) return;
+        if (!combined.gpu && demand.gpu) {
+            sampler.ReleaseGpu();
+            latest.gpu.reset();
+        }
+        if (!combined.cpu) latest.cpu.reset();
+        if (!combined.memory) {
+            latest.memory.reset();
+            latest.totalMemory = latest.usedMemory = 0;
+        }
+        if (!combined.network) {
+            latest.upload.reset();
+            latest.download.reset();
+        }
+        if (previous) {
+            if (!combined.cpu) previous->cpu.reset();
+            if (!combined.network) previous->interfaces.reset();
+        }
+        // Demand expansion joins the existing deadline. Sampling unrelated
+        // counters early would shrink their delta interval and skew rates.
+        demand = combined;
+    }
+    void Remove(const void* consumer) {
         std::lock_guard lock(mutex);
-        const auto now=std::chrono::steady_clock::now();
-        if(now<next)return latest;
-        auto raw=sampler.Read();
-        latest=performance::CreateSnapshot(raw,previous?&*previous:nullptr);
-        previous=std::move(raw);next=now+std::chrono::seconds(1);
-        return latest;
+        consumers.erase(consumer);
+        UpdateDemand();
+    }
+    performance::Snapshot Read(const void* consumer, PerformanceDemand requested,
+                               std::chrono::steady_clock::time_point& deadline) {
+        std::lock_guard lock(mutex);
+        auto& use = consumers[consumer];
+        if (use != requested) {
+            use = requested;
+            UpdateDemand();
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next) {
+            auto raw = sampler.Read(demand);
+            latest = performance::CreateSnapshot(raw, previous ? &*previous : nullptr);
+            // GPU percentages are instantaneous. Only CPU and NIC counters
+            // need the previous sample; don't retain thousands of engine names.
+            raw.engines.reset();
+            previous = std::move(raw);
+            next = now + std::chrono::seconds(1);
+        }
+        deadline = next;
+        auto result = latest;
+        if (!requested.cpu) result.cpu.reset();
+        if (!requested.memory) {
+            result.memory.reset();
+            result.totalMemory = result.usedMemory = 0;
+        }
+        if (!requested.network) {
+            result.upload.reset();
+            result.download.reset();
+        }
+        if (!requested.gpu) result.gpu.reset();
+        return result;
     }
 };
 std::shared_ptr<SharedSampler> AcquireSampler() {
@@ -38,36 +101,38 @@ std::shared_ptr<SharedSampler> AcquireSampler() {
 struct PerformanceMonitor::State {
     explicit State(std::function<void()> notify) : notify(std::move(notify)) {}
     void Run() {
+        std::shared_ptr<SharedSampler> sampler;
+        const auto release = [&] {
+            if (sampler) sampler->Remove(this);
+            sampler.reset();
+        };
         try {
-            std::shared_ptr<SharedSampler> sampler;
             for (;;) {
-                {
-                    std::unique_lock lock(mutex);
-                    if (!active) {
-                        sampler.reset();
-                        // Keep the last real snapshot for a stable first frame
-                        // on resume; no query or timestamp advances while hidden.
-                        wake.wait(lock,[this]{return stop||active;});
-                    }
-                    if (stop) break;
-                }
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-                const bool resumed = !sampler;
-                if(resumed)sampler=AcquireSampler();
-                auto next = sampler->Read();
-                {
-                    std::lock_guard lock(mutex);
-                    if (stop) break;
-                    if (!active) continue;
-                    // A newly acquired sampler first establishes CPU deltas.
-                    // Retain the old snapshot only for that one baseline read.
-                    if (!(resumed && latest && next && !next->cpu && latest->cpu))
-                        latest = next;
-                }
-                if (notify) notify();
                 std::unique_lock lock(mutex);
-                wake.wait_until(lock, deadline, [this] { return stop||!active; });
-                if(stop)break;
+                if (!demand.Any()) {
+                    lock.unlock();
+                    release();
+                    lock.lock();
+                    wake.wait(lock, [this] { return stop || demand.Any(); });
+                }
+                if (stop) break;
+                const auto requested = demand;
+                lock.unlock();
+                std::chrono::steady_clock::time_point deadline;
+                const bool resumed = !sampler;
+                if (resumed) sampler = AcquireSampler();
+                const auto next = sampler->Read(this, requested, deadline);
+                lock.lock();
+                if (stop) break;
+                if (requested != demand) continue;
+                // The first reading after a cold restart supplies a fresh
+                // baseline; rate counters can honestly be unavailable.
+                latest = next;
+                lock.unlock();
+                if (notify) notify();
+                lock.lock();
+                wake.wait_until(lock, deadline, [&] { return stop || demand != requested; });
+                if (stop) break;
             }
         } catch (...) {
             // A failed source never crashes the UI or leaks a PDH query. Clear
@@ -78,6 +143,7 @@ struct PerformanceMonitor::State {
             }
             try { if (notify) notify(); } catch (...) {}
         }
+        release();
         std::lock_guard lock(mutex);
         running = false;
     }
@@ -86,7 +152,8 @@ struct PerformanceMonitor::State {
     std::condition_variable wake;
     std::thread worker;
     std::optional<performance::Snapshot> latest;
-    bool stop = false, running = false, active = true;
+    PerformanceDemand demand = PerformanceDemand::All();
+    bool stop = false, running = false;
 };
 PerformanceMonitor::PerformanceMonitor(std::function<void()> notify) : state_(std::make_unique<State>(std::move(notify))) {}
 PerformanceMonitor::~PerformanceMonitor() { Stop(); }
@@ -112,8 +179,15 @@ void PerformanceMonitor::Stop() {
     state_->latest.reset();
 }
 void PerformanceMonitor::SetActive(bool active) {
-    {std::lock_guard lock(state_->mutex);state_->active=active;}
-    state_->wake.notify_all();
+    SetDemand(active ? PerformanceDemand::All() : PerformanceDemand{});
+}
+void PerformanceMonitor::SetDemand(PerformanceDemand demand) {
+    {
+        std::lock_guard lock(state_->mutex);
+        if (state_->demand == demand) return;
+        state_->demand = demand;
+    }
+    state_->wake.notify_one();
 }
 bool PerformanceMonitor::Running() const {
     std::lock_guard lock(state_->mutex);

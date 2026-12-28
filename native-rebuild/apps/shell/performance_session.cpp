@@ -67,7 +67,7 @@ struct PerformanceSession::Impl{
             [this]{Updated();},
             [this]{if(!stopped&&!applying&&this->notify)this->notify(State(),false);}
         };
-        ports.contentVisibilityChanged=[this](bool visible){monitor.SetActive(visible);};
+        ports.contentVisibilityChanged=[this](bool visible){SyncPerformance(visible);};
         ports.glassScope=lume::platform::windows::glass_scope::Performance;
         ports.menu=[this](HWND owner,POINT point,const widget::Preferences& appearance){
             return LumeWidgetMenu::ShowPerformance(owner,point,look.style,appearance.frosted,appearance.locked,create?L"新建性能":nullptr,appearance.transparent,true,appearance.acrylic);
@@ -81,11 +81,15 @@ struct PerformanceSession::Impl{
         json.pop_back();
         return json+L",\"style\":\""+std::to_wstring(look.style)+L"\",\"color\":\""+widget_session::ColorText(look.color)+L"\"}";
     }
+    void SyncPerformance(bool visible) {
+        monitor.SetDemand(visible ? PerformanceDemand{true,true,!PerformanceIsSquare(look.style),true}
+                                  : PerformanceDemand{});
+    }
     // A look that cannot be saved is not shown either, so what is on screen
     // is what the next start brings.
     bool ApplyLook(const PerformanceLook& next){
         if(!SaveLook(lookFiles,lookPath,next)){error=L"save";return false;}
-        look=next;error.clear();if(window.Handle())window.Paint();return true;
+        look=next;error.clear();SyncPerformance(window.ContentVisible());if(window.Handle())window.Paint();return true;
     }
     std::wstring EditColor(HWND owner){
         if(stopped||applying||!owner||!IsWindow(owner))return State();
@@ -107,6 +111,7 @@ struct PerformanceSession::Impl{
         if(!value.enabled){StopRuntime();return window.Configure(value);}
         if(!window.Configure(value)||!window.Start())return false;
         target=window.Handle();
+        SyncPerformance(window.ContentVisible());
         if(!monitor.Start()){StopRuntime();return false;}
         return true;
     }

@@ -33,6 +33,7 @@ jobs:
           $selected = $env:GITHUB_REF -eq 'refs/heads/main'
           $shellSelected = $selected
           $installSelected = $selected
+          $performanceSelected = $selected
           if (!$selected) {
             # Compare the whole push, not just its last commit. Only fetch the
             # previous tip when the shallow checkout is missing it.
@@ -41,6 +42,7 @@ jobs:
               $selected = $true
               $shellSelected = $true
               $installSelected = $true
+              $performanceSelected = $true
             } else {
               git cat-file -e "$before^{commit}" 2>$null
               if ($LASTEXITCODE -ne 0) { git fetch --no-tags --depth=1 origin $before }
@@ -48,18 +50,21 @@ jobs:
                 $selected = $true
                 $shellSelected = $true
                 $installSelected = $true
+                $performanceSelected = $true
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)' }).Count -gt 0
                 $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
                 $installSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(packaging/|apps/setup-shutdown/|apps/shell/(desktop_application|application_settings_session)\.cpp$|platform/windows/(installer_shutdown\.|product_identity\.h$|application_settings/|shell_activation\.|local_settings_file_store\.)|core/application_settings/|tests/(scripts/glimm-installer-smoke\.ps1$|unit/installer_shutdown_test\.cpp$)))' }).Count -gt 0
+                $performanceSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|tests/unit/performance_runtime_test\.cpp$))' }).Count -gt 0
               }
             }
           }
           "selected=$($selected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "shell_selected=$($shellSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "install_selected=$($installSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "performance_selected=$($performanceSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned CMake and Ninja
         shell: pwsh
         run: |
@@ -87,6 +92,7 @@ jobs:
           RUN_PREVIEW_FIXTURES: ${{ steps.fixtures.outputs.selected }}
           RUN_SHELL_FIXTURES: ${{ steps.fixtures.outputs.shell_selected }}
           RUN_INSTALL_FIXTURES: ${{ steps.fixtures.outputs.install_selected }}
+          RUN_PERFORMANCE_FIXTURE: ${{ steps.fixtures.outputs.performance_selected }}
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -113,6 +119,11 @@ jobs:
           if ($env:RUN_INSTALL_FIXTURES -eq 'true') {
             @'
           "%GLIMM_CMAKE%" --build --preset windows-release --target lume-installer-shutdown-test || exit /b 1
+          '@ | Add-Content $build -Encoding ascii
+          }
+          if ($env:RUN_PERFORMANCE_FIXTURE -eq 'true') {
+            @'
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-performance-runtime-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           & $build
@@ -156,6 +167,13 @@ jobs:
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime))-test$'
+          exit $LASTEXITCODE
+      - name: Check native performance runtime sampling
+        if: steps.fixtures.outputs.performance_selected == 'true'
+        shell: pwsh
+        run: |
+          $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-performance-runtime-test$'
           exit $LASTEXITCODE
       - name: Stage Windows preview
         shell: pwsh

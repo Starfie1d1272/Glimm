@@ -74,9 +74,9 @@ struct PerformanceSampler::State {
         const auto now = GetTickCount64();
         if (!query) {
             if (now < retryAt) return {};
-            retryAt = now + 30000;
             if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS ||
                 PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter) != ERROR_SUCCESS) {
+                retryAt = now + 30000;
                 Close(); return {};
             }
         }
@@ -106,18 +106,20 @@ struct PerformanceSampler::State {
 };
 PerformanceSampler::PerformanceSampler() : state_(std::make_unique<State>()) {}
 PerformanceSampler::~PerformanceSampler() = default;
-performance::RawSample PerformanceSampler::Read() {
+void PerformanceSampler::ReleaseGpu() { state_->Close(); }
+performance::RawSample PerformanceSampler::Read(PerformanceDemand demand) {
     performance::RawSample result;
     result.monotonicMillis = GetTickCount64();
-    result.cpu = Cpu();
+    if (demand.cpu) result.cpu = Cpu();
     MEMORYSTATUSEX memory{};
     memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory)) {
+    if (demand.memory && GlobalMemoryStatusEx(&memory)) {
         result.totalMemory = memory.ullTotalPhys;
         result.freeMemory = memory.ullAvailPhys;
     }
-    result.interfaces = Network();
-    result.engines = state_->Gpu();
+    if (demand.network) result.interfaces = Network();
+    if (demand.gpu) result.engines = state_->Gpu();
+    else ReleaseGpu();
     return result;
 }
 }
