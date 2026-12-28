@@ -449,12 +449,16 @@ struct TopStatusBar::Impl {
             else {if(trayStatus)trayStatus(false);trayIcons.clear();}
         }else if(primaryChanged&&timer)ReadStatus();
     }
+    bool Matches(const std::vector<DisplayMonitor>& screens,bool useReserve,bool systemEffects) const {
+        bool same=bars.size()==screens.size();
+        for (std::size_t i=0;same && i<screens.size();++i) same=bars[i]->window && IsWindow(bars[i]->window) &&
+            SameDisplay(bars[i]->monitor,screens[i]) && bars[i]->monitor.primary==screens[i].primary;
+        return same && reserve==useReserve && effects==systemEffects && !bars.empty();
+    }
     bool Apply(HINSTANCE instance,const std::vector<DisplayMonitor>& screens,bool useReserve,bool systemEffects,
                Activate a, Status s,TrayStatus t,TrayActivate click) {
-        bool same=bars.size()==screens.size();
-        for (std::size_t i=0;same && i<screens.size();++i) same=bars[i]->window && IsWindow(bars[i]->window) && SameDisplay(bars[i]->monitor,screens[i]);
         activate=std::move(a);status=std::move(s);trayStatus=std::move(t);trayActivate=std::move(click);
-        if (same && reserve==useReserve && effects==systemEffects && !bars.empty()) return true;
+        if (Matches(screens,useReserve,systemEffects)) return true;
         Stop();reserve=useReserve;effects=systemEffects;
         if (screens.empty()) return false;
         WNDCLASSEXW wc{sizeof(wc)};wc.hInstance=instance;wc.lpfnWndProc=Bar::Procedure;
@@ -482,6 +486,9 @@ TopStatusBar::TopStatusBar():impl_(std::make_unique<Impl>()){}
 TopStatusBar::~TopStatusBar(){Stop();}
 bool TopStatusBar::Apply(HINSTANCE instance,const std::vector<DisplayMonitor>& screens,bool reserve,bool effects,
                          Activate a,Status s,TrayStatus t,TrayActivate click){return impl_->Apply(instance,screens,reserve,effects,std::move(a),std::move(s),std::move(t),std::move(click));}
+bool TopStatusBar::Matches(const std::vector<DisplayMonitor>& screens,bool reserve,bool systemEffects) const {
+    return impl_->Matches(screens,reserve,systemEffects);
+}
 void TopStatusBar::Observe(const window_layer::Context& context){impl_->Observe(context);}
 void TopStatusBar::Stop(){impl_->Stop();}
 bool TopStatusBar::Running() const{return !impl_->bars.empty();}
