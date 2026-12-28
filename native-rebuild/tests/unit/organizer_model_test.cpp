@@ -17,6 +17,34 @@ int main(){
     const auto id=[](unsigned index){char text[37]{};std::snprintf(text,sizeof(text),"00000000-0000-4000-8000-%012u",index);return std::string(text);};
     Expect(Valid(state,key)&&state.collections[0].enabled&&state.collections[0].items.empty(),"original reference-store defaults");
     Expect(state.collections[0].accent==Accent::None,"new collections have no optional color marker");
+    {
+        auto renamed=DesktopDefaults();
+        auto& first=renamed.collections[0];auto& files=renamed.collections[1];
+        const std::string old="C:\\Docs\\Folder",target="C:\\Docs\\Renamed";
+        const std::string child=old+"\\inside.txt",newChild=target+"\\inside.txt",sibling=old+"2\\keep.txt";
+        Expect(AddItems(first,{{id(800),old,{},ItemKind::Folder},{id(801),sibling,{},ItemKind::File}},key)==Change::Changed&&
+            AddItems(files,{{id(802),child,{},ItemKind::File}},key)==Change::Changed,"seed related references in distinct collections");
+        first.items[0].manualPlacement=true;
+        files.dismissed={old,target};renamed.newEntries.ignored={child,newChild};
+        Expect(Valid(renamed,key),"valid rename fixture");
+        Expect(RenameItemPaths(renamed,old,target,true,key)==Change::Changed,"directory rename remaps all references");
+        const auto& a=renamed.collections[0];const auto& b=renamed.collections[1];
+        Expect(a.items[0].id==id(800)&&a.items[0].path==target&&a.items[0].name=="Renamed"&&a.items[0].manualPlacement&&
+            a.items[1].path==sibling&&b.items[0].id==id(802)&&b.items[0].path==newChild&&
+            b.dismissed==std::vector<std::string>{target}&&renamed.newEntries.ignored==std::vector<std::string>{newChild},
+            "preserve identities, manual placement, prefix siblings, and deduplicate remembered paths");
+        std::string serialized;State reopened;
+        Expect(Encode(renamed,serialized)&&Decode(serialized,reopened,key)&&Valid(reopened,key),"rename references survive restart");
+        const std::string collision="C:\\Docs\\Occupied";
+        Expect(AddItems(reopened.collections[0],{{id(803),collision,{},ItemKind::Folder}},key)==Change::Changed,"seed conflicting destination");
+        Expect(Encode(reopened,serialized),"encode conflict baseline");
+        std::string after;
+        Expect(RenameItemPaths(reopened,target,collision,true,key)==Change::Invalid&&
+            Encode(reopened,after)&&after==serialized,"collision leaves all references unchanged");
+        Expect(RenameItemPaths(reopened,target,"D:\\Renamed",true,key)==Change::Invalid,"reject cross-directory move");
+        Expect(RenameItemPaths(reopened,target,"C:\\Docs\\RENAMED",true,key)==Change::Changed&&
+            reopened.collections[1].items[0].path=="C:\\Docs\\RENAMED\\inside.txt","case-only directory rename preserves descendants");
+    }
     Expect(NormalizeLocalPath("c:/Docs/../Work//file.txt")==std::optional<std::string>("c:\\Work\\file.txt"),"Windows paths normalized without touching target");
     Expect(NormalizeLocalPath("C:/../../")==std::optional<std::string>("C:\\"),"path traversal cannot escape drive root");
     for(const auto path:{"relative.txt","C:relative","\\\\server\\share\\a","\\\\?\\C:\\file","C:\\file:stream","C:\\a\nb","https://example.test"})

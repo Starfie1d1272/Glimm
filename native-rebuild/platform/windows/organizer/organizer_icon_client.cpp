@@ -98,7 +98,7 @@ public:
         } catch(...) {}
     }
     bool Submit(HWND owner,POINT point,const std::vector<std::wstring>& paths,
-                DockShellMenuOptions dock={},HWND dockReply=nullptr,UINT_PTR token=0) {
+                DockShellMenuOptions dock={},HWND dockReply=nullptr,UINT_PTR token=0,UINT_PTR renameToken=0) {
         using namespace organizer_icon_ipc;
         std::thread starter;
         {
@@ -122,6 +122,7 @@ public:
         if(!AllowSetForegroundWindow(processId_))return false;
         message_->operation=dockReply?Operation::DockContextMenu:Operation::ShellContextMenu;
         message_->menuOwner=reinterpret_cast<std::uintptr_t>(owner);
+        message_->organizerToken=dockReply?0:renameToken;
         message_->menuX=point.x;message_->menuY=point.y;
         message_->menuPathCount=static_cast<std::uint32_t>(paths.size());
         message_->menuPathLength=static_cast<std::uint32_t>(length);
@@ -288,13 +289,14 @@ void StopOrganizerShellContextMenuHost(){shellContextMenuHost.Stop();}
 
 namespace {
 bool ShowOrganizerShellContextMenuOneShot(HWND owner,POINT screenPoint,
-                                           const std::vector<std::wstring>& paths) {
+                                           const std::vector<std::wstring>& paths,UINT_PTR renameToken) {
     if(!IsWindow(owner)||paths.empty()||paths.size()>organizer_icon_ipc::MaxShellContextPaths)return false;
     const auto host=DefaultHost();
     if(host.empty()||GetFileAttributesW(host.c_str())==INVALID_FILE_ATTRIBUTES)return false;
-    std::wstring command=QuoteArgument(host)+L" --context-menu "+
+    std::wstring command=QuoteArgument(host)+(renameToken?L" --organizer-rename-menu ":L" --context-menu ")+
         std::to_wstring(reinterpret_cast<std::uintptr_t>(owner))+L" "+
         std::to_wstring(screenPoint.x)+L" "+std::to_wstring(screenPoint.y);
+    if(renameToken)command+=L" "+std::to_wstring(renameToken);
     for(const auto& path:paths){
         if(path.empty()||path.size()>=organizer_icon_ipc::MaxPath||path.find(L'\0')!=std::wstring::npos)return false;
         command.push_back(L' ');command+=QuoteArgument(path);
@@ -322,10 +324,11 @@ bool ShowOrganizerShellContextMenuOneShot(HWND owner,POINT screenPoint,
 }
 }
 
-bool ShowOrganizerShellContextMenu(HWND owner,POINT screenPoint,const std::vector<std::wstring>& paths) {
-    if(!IsWindow(owner)||paths.empty()||paths.size()>organizer_icon_ipc::MaxShellContextPaths)return false;
-    if(shellContextMenuHost.Submit(owner,screenPoint,paths))return true;
-    return ShowOrganizerShellContextMenuOneShot(owner,screenPoint,paths);
+bool ShowOrganizerShellContextMenu(HWND owner,POINT screenPoint,const std::vector<std::wstring>& paths,UINT_PTR renameToken) {
+    if(!IsWindow(owner)||paths.empty()||paths.size()>organizer_icon_ipc::MaxShellContextPaths||
+       (renameToken&&paths.size()!=1))return false;
+    if(shellContextMenuHost.Submit(owner,screenPoint,paths,{},nullptr,0,renameToken))return true;
+    return ShowOrganizerShellContextMenuOneShot(owner,screenPoint,paths,renameToken);
 }
 
 bool ShowDockShellContextMenu(HWND owner,POINT screenPoint,const std::wstring& path,

@@ -23,7 +23,7 @@ public:
     // Drags files out to other programs; true when they were released over the
     // Windows desktop, which takes the icons back out of the organizer.
     using DragTargets=std::function<bool(HWND,const std::vector<std::wstring>&)>;
-    using ShellContextMenu=std::function<bool(HWND,POINT,const std::vector<std::wstring>&)>;
+    using ShellContextMenu=std::function<bool(HWND,POINT,const std::vector<std::wstring>&,UINT_PTR renameToken)>;
     OrganizerSession(HINSTANCE,std::string,Notify,std::function<void()> settings,
         settings::IFileStore* files=nullptr,OpenTarget open={},DragTargets drag={},bool automaticDesktop=false,
         std::vector<std::wstring> desktopRoots={},ShellContextMenu shellContextMenu={});

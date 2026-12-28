@@ -39,6 +39,9 @@ public:
     // Input order is load priority. Recent mode retains up to the larger of
     // MaxIconPaths and the current request count. Current paths cannot be evicted.
     bool SetPaths(const std::vector<std::wstring>&,Notify,unsigned pixelSize=64);
+    // After an actual rename, discard pixels and in-flight results for both
+    // spellings (including cached descendants). The owner then sets new paths.
+    void ForgetRenamedPath(const std::wstring& source,const std::wstring& target,bool directory);
     // Explicit owner polling: two delayed recovery batches, then stop until
     // the wanted paths/DPI change. Successful icons are reused until size or app-list theme changes.
     bool RetryMissing();

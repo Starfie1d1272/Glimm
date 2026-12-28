@@ -191,6 +191,26 @@ struct OrganizerIconCache::Impl {
         }
         return SetPaths(paths,std::move(callback),size);
     }
+    void ForgetRenamedPath(const std::wstring& source,const std::wstring& target,bool directory){
+        const auto belongs=[&](const std::wstring& path,const std::wstring& root){
+            if(root.empty()||path.size()<root.size()||
+               (path.size()!=root.size()&&(!directory||path[root.size()]!=L'\\')))return false;
+            return CompareStringOrdinal(path.data(),static_cast<int>(root.size()),
+                root.data(),static_cast<int>(root.size()),TRUE)==CSTR_EQUAL;
+        };
+        const auto affected=[&](const std::wstring& path){return belongs(path,source)||belongs(path,target);};
+        std::lock_guard<std::mutex> lock(mutex);
+        for(auto it=cache.begin();it!=cache.end();){
+            if(affected(it->first))it=cache.erase(it);else ++it;
+        }
+        for(auto it=attempts.begin();it!=attempts.end();){
+            if(affected(it->first))it=attempts.erase(it);else ++it;
+        }
+        queue.erase(std::remove_if(queue.begin(),queue.end(),affected),queue.end());
+        // Existing theme refresh already uses loadingSize=0 to reject an
+        // obsolete extraction and let the next SetPaths enqueue it again.
+        if(affected(loading))loadingSize=0;
+    }
     void Suspend(){
         cancelled=true;
         if(worker.joinable())worker.join();
@@ -221,6 +241,9 @@ OrganizerIconCache::OrganizerIconCache(Loader loader,bool keepRecent,std::size_t
     :impl_(std::make_unique<Impl>(std::move(loader),keepRecent,maxWanted,purpose)){}
 OrganizerIconCache::~OrganizerIconCache()=default;
 bool OrganizerIconCache::SetPaths(const std::vector<std::wstring>& paths,Notify notify,unsigned pixelSize){return impl_->SetPaths(paths,std::move(notify),pixelSize);}
+void OrganizerIconCache::ForgetRenamedPath(const std::wstring& source,const std::wstring& target,bool directory){
+    impl_->ForgetRenamedPath(source,target,directory);
+}
 bool OrganizerIconCache::RetryMissing(){return impl_->RetryMissing();}
 std::shared_ptr<const WidgetBitmap> OrganizerIconCache::Find(const std::wstring& path)const{return impl_->Find(path);}
 std::size_t OrganizerIconCache::CachedPaths()const{std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->cache.size();}

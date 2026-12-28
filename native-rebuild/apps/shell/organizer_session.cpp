@@ -9,6 +9,7 @@
 #include "platform/windows/organizer/shell_drag.h"
 #include "platform/windows/organizer/organizer_icon_protocol.h"
 #include "platform/windows/organizer/organizer_icon_client.h"
+#include "platform/windows/organizer/item_rename_dialog.h"
 #include "platform/windows/organizer/organizer_drop_target.h"
 #include "platform/windows/organizer/organizer_motion.h"
 #include "platform/windows/organizer/desktop_organizer_source.h"
@@ -46,6 +47,18 @@ constexpr int ExpandedMaxHeight=720;
 constexpr int DefaultWidth=420,DefaultHeight=392;
 constexpr widget::Limits Limits{DefaultWidth,DefaultHeight,ExpandedMinWidth,OrganizerCollapsedHeight,ExpandedMaxWidth,ExpandedMaxHeight,true};
 constexpr UINT SearchEditor=43101,TitleEditor=43102,CheckFocus=43103;
+UINT_PTR NextRenameMenuToken(){
+    // All menu owners run on the Shell UI thread. A request can complete
+    // after another item/window was selected; a unique token is not a path hash.
+    static UINT_PTR token=0;
+    if(++token==0)++token;
+    return token;
+}
+struct OrganizerRenameTarget {
+    UINT_PTR token=0;
+    std::string collection,item,path;
+    ItemRenameIdentity identity;
+};
 constexpr UINT PresentEditorMessage=WM_APP+0x6b1;
 constexpr UINT_PTR EditorCaretTimer=43104;
 constexpr UINT_PTR MotionTimer=43105;
@@ -111,6 +124,7 @@ std::string CreateUuid(){
 WidgetWindowPorts Shelf(WidgetWindowPorts ports,std::function<float(float,float)> radius,
     std::function<std::optional<WidgetRect>(float,float)> reveal,std::function<void(bool)> visibility){
     ports.contentVisibilityChanged=std::move(visibility);
+    ports.featureMessage=organizer_icon_ipc::ContextMenuFinishedMessage;
     ports.shelf=true;ports.glassScope=lume::platform::windows::glass_scope::Organizer;ports.cornerRadius=std::move(radius);ports.revealBounds=std::move(reveal);return ports;
 }
 }
@@ -571,7 +585,7 @@ struct OrganizerSession::Impl {
             },OrganizerIconPixelsForDpi(MulDiv(static_cast<int>(dpi?dpi:GetDpiForWindow(receiver)),c->iconScale,100)));
         }
         void Stop(){
-            stopping=true;dropTarget.Detach();dropWindow=nullptr;HideTabGhost();HideRemoveGhost();
+            stopping=true;pendingRename.reset();dropTarget.Detach();dropWindow=nullptr;HideTabGhost();HideRemoveGhost();
             if(nameTip&&IsWindow(nameTip))DestroyWindow(nameTip);
             nameTip=nullptr;nameTipHit={};nameTipText.clear();
             if(window.Handle()){KillTimer(window.Handle(),MotionTimer);KillTimer(window.Handle(),TabPressTimer);KillTimer(window.Handle(),DropHoverTimer);}
@@ -999,6 +1013,56 @@ struct OrganizerSession::Impl {
             }
             return paths;
         }
+        std::optional<OrganizerRenameTarget> RenameTarget()const{
+            if(owner.stopped||owner.applying||stopping||Collapsed())return {};
+            const auto* collection=Collection();
+            const auto paths=SelectedPaths();
+            if(!collection||paths.size()!=1||IsManagedShellLocationShortcut(paths.front()))return {};
+            const auto item=std::find_if(collection->items.begin(),collection->items.end(),[&](const auto& entry){
+                return entry.path==paths.front();
+            });
+            if(item==collection->items.end())return {};
+            const auto selectedPath=Wide(item->path);
+            const auto native=std::filesystem::path(selectedPath);
+            if(!native.has_filename()||!native.has_parent_path())return {};
+            const auto identity=ReadItemRenameIdentity(selectedPath);
+            if(!identity)return {};
+            return OrganizerRenameTarget{0,collection->id,item->id,item->path,*identity};
+        }
+        void ShowRename(const OrganizerRenameTarget& target){
+            const auto paths=SelectedPaths();
+            if(owner.stopped||owner.applying||stopping||ContentId()!=target.collection||
+                paths.size()!=1||paths.front()!=target.path)return;
+            const auto* collection=Collection();
+            if(!collection||std::none_of(collection->items.begin(),collection->items.end(),[&](const auto& item){
+                return item.id==target.item&&item.path==target.path;
+            }))return;
+            auto& session=owner;
+            const auto hwnd=window.Handle();
+            // The owned dialog pumps messages. Preserve this reference and
+            // suspend desktop synchronization while waiting for confirmation.
+            session.applying=true;
+            ItemRenameDialog::Show(hwnd,Wide(target.path),target.identity,[&session,target](const auto& edited){
+                if(session.stopped)return ItemRenameResult{true,{}};
+                session.applying=false;
+                auto result=session.RenameFileReference(target,edited);
+                session.applying=true;
+                return result;
+            });
+            session.applying=false;
+            if(!session.stopped){session.desktopSource.Refresh();session.Publish(!session.error.empty());}
+        }
+        bool SubmitItemMenu(POINT point,const std::vector<std::wstring>& paths){
+            pendingRename.reset();
+            if(paths.size()==1){
+                if(auto target=RenameTarget();target&&Wide(target->path)==paths.front()){
+                    target->token=NextRenameMenuToken();
+                    pendingRename=std::move(target);
+                }
+            }
+            if(owner.shellContextMenu(window.Handle(),point,paths,pendingRename?pendingRename->token:0))return true;
+            pendingRename.reset();return false;
+        }
         void DeleteIcons(const std::vector<std::string>& paths){
             auto& session=owner;
             if(session.applying || session.stopped ||
@@ -1074,7 +1138,8 @@ struct OrganizerSession::Impl {
             MenuAt(point,keyboardInvocation);
         }
         void MenuAt(POINT point,bool keyboardInvocation){
-            if(menu)return;
+            if(menu||owner.applying||owner.stopped)return;
+            pendingRename.reset();
             if(pressed||interaction.Dragging()||marquee)CancelDrag();
             pointer.reset();hover.reset();window.Paint();
             const auto* c=Collection();if(!c)return;
@@ -1133,10 +1198,10 @@ struct OrganizerSession::Impl {
                 std::vector<std::wstring> shellPaths;shellPaths.reserve(paths.size());
                 for(const auto& itemPath:paths)shellPaths.push_back(Wide(itemPath));
                 menu=true;
-                const bool shown=owner.shellContextMenu(window.Handle(),point,shellPaths);
+                const bool shown=SubmitItemMenu(point,shellPaths);
                 if(!shown&&paths.size()>1){
                     SelectFocus(index);window.Paint();
-                    owner.shellContextMenu(window.Handle(),point,{Wide(c->items[index].path)});
+                    SubmitItemMenu(point,{Wide(c->items[index].path)});
                 }
                 menu=false;
                 return;
@@ -1264,7 +1329,13 @@ struct OrganizerSession::Impl {
                 window.Paint();return 0;
             }
             if(message==WM_CONTEXTMENU){Menu(l);return 0;}
-            if(message==organizer_icon_ipc::ContextMenuFinishedMessage){owner.desktopSource.Refresh();return 0;}
+            if(message==organizer_icon_ipc::ContextMenuFinishedMessage){
+                if(pendingRename&&pendingRename->token==static_cast<UINT_PTR>(l)){
+                    auto target=std::exchange(pendingRename,std::nullopt);
+                    if(w==organizer_icon_ipc::RenameItem){ShowRename(*target);return 0;}
+                }
+                owner.desktopSource.Refresh();return 0;
+            }
             if(message==WM_TIMER&&w==DropHoverTimer){
                 if(!dropHoverPending)return 0;
                 if(GetTickCount64()<dropHoverDue)return 0;
@@ -1535,6 +1606,11 @@ struct OrganizerSession::Impl {
                 if(w=='F'&&(GetKeyState(VK_CONTROL)&0x8000)){if(!view.searchOpen)ToggleSearch();else if(editor)SetFocus(editor);return 0;}
                 if(w==VK_APPS||(w==VK_F10&&(GetKeyState(VK_SHIFT)&0x8000))){Menu(MAKELPARAM(-1,-1));return 0;}
                 if((w==VK_RETURN||w==VK_F2)&&titleFocused){BeginEditor(TitleEditor);return 0;}
+                if(w==VK_F2){
+                    pendingRename.reset();
+                    if(const auto target=RenameTarget())ShowRename(*target);
+                    return 0;
+                }
                 if((w==VK_RETURN||w==VK_SPACE)&&view.selected){Open(*view.selected);return 0;}
                 if(w==VK_DELETE&&!interaction.Selected().empty()){RemoveSelection();return 0;}
                 if(w==VK_TAB&&(GetKeyState(VK_CONTROL)&0x8000)){CycleTab((GetKeyState(VK_SHIFT)&0x8000)!=0);return 0;}
@@ -1619,6 +1695,7 @@ struct OrganizerSession::Impl {
         HWND editor=nullptr;UINT editorKind=0;WNDPROC editorProcedure=nullptr;HFONT font=nullptr;
         unsigned editorDpi=0;UINT editorCaretInterval=0;COLORREF editorMatte=0;
         bool editorPaintPending=false,editorPainting=false,editorCaretVisible=true;
+        std::optional<OrganizerRenameTarget> pendingRename;
         OrganizerIconCache icons{{},true,MaxOrganizerViewportIconPaths,OrganizerImagePurpose::MediaThumbnail};
         bool missingIcons=false,iconRetryArmed=false;unsigned iconRetryChecks=0;
         std::atomic_bool iconUpdatePosted{false};NativeWidgetWindow window;
@@ -1645,8 +1722,8 @@ struct OrganizerSession::Impl {
         };
         if(!this->shellContextMenu){
             ownsShellContextMenuHost=true;
-            this->shellContextMenu=[](HWND hwnd,POINT point,const std::vector<std::wstring>& paths){
-                return ShowOrganizerShellContextMenu(hwnd,point,paths);
+            this->shellContextMenu=[](HWND hwnd,POINT point,const std::vector<std::wstring>& paths,UINT_PTR renameToken){
+                return ShowOrganizerShellContextMenu(hwnd,point,paths,renameToken);
             };
         }
     }
@@ -1892,6 +1969,63 @@ struct OrganizerSession::Impl {
             applying=false;return false;
         }
         loaded.state=organizer::LoadState::Loaded;error.clear();applying=false;return true;
+    }
+    ItemRenameResult RenameFileReference(const OrganizerRenameTarget& target,std::wstring_view edited){
+        if(stopped||applying)return {true,{}};
+        const auto* collection=organizer::Find(state,target.collection);
+        if(!collection||std::none_of(collection->items.begin(),collection->items.end(),[&](const auto& item){
+            return item.id==target.item&&item.path==target.path;
+        })||IsManagedShellLocationShortcut(target.path))
+            return {true,L"该项目已变化，请重新选择。"};
+        const auto source=Wide(target.path);
+        const bool directory=target.identity.Directory();
+        const auto destination=ItemRenameTarget(source,edited,!directory&&RenameShortcutPath(source));
+        if(!destination)return {false,L"请输入有效的文件名称。"};
+        const auto newPath=OrganizerUtf8(*destination);
+        if(newPath==target.path)return {true,{}};
+        auto proposed=state;
+        std::string encoded;
+        if(organizer::RenameItemPaths(proposed,target.path,newPath,directory,PathKey)!=organizer::Change::Changed||
+            !organizer::Encode(proposed,encoded))
+            return {false,L"目标名称与收纳中的现有引用冲突，或超出存储限制。"};
+        const auto updateReferences=[&](auto& current){
+            for(auto& c:current.collections)if(const auto* replacement=organizer::Find(proposed,c.id)){
+                c.items=replacement->items;c.dismissed=replacement->dismissed;
+            }
+            current.newEntries.ignored=proposed.newEntries.ignored;
+        };
+        ItemRenameFile file(source,target.identity);
+        if(!file)return {false,L"原文件已变化或正被占用，请重新选择文件。"};
+        if(!file.RenameTo(*destination))return {false,L"请检查文件占用或是否有同名文件。"};
+        const auto forget=[&]{
+            for(auto& pair:entries)pair.second->icons.ForgetRenamedPath(source,*destination,directory);
+        };
+        const auto refresh=[&]{
+            forget();
+            for(auto& pair:entries)if(pair.second->window.Handle())pair.second->RefreshIcons();
+        };
+        forget();
+        if(Apply(updateReferences))return {true,{}};
+        // Keep the selected entry pinned by the same handle through the save
+        // and any rollback. No other handle may delete/rename it meanwhile.
+        // The old name is restored only if it remains unoccupied.
+        const bool restored=file.RenameTo(source);
+        if(restored){file.Close();refresh();return {false,L"保存收纳引用失败，原文件名称已恢复。"};}
+        // Filesystem interference can prevent rollback. Do not retarget
+        // references unless the original selected entry is still verified.
+        const auto remaining=ReadItemRenameIdentity(*destination);
+        if(!remaining||!remaining->Same(target.identity)){
+            for(auto& pair:entries)pair.second->Stop();
+            error="rollback";
+            return {true,L"重命名后文件位置发生了变化，无法确认原文件的新位置。收纳已暂停，请核对原文件和目标名称。"};
+        }
+        // A second save may succeed if the first was a transient failure.
+        if(Apply(updateReferences))return {true,{}};
+        updateReferences(state);
+        if(!Runtime())for(auto& pair:entries)pair.second->Stop();
+        error="rollback";refresh();
+        return {true,L"文件已重命名为：\n"+*destination+
+            L"\n收纳配置未能保存，原位置也无法安全恢复。请核对文件位置后重新保存收纳配置。"};
     }
     bool TransferItems(std::string_view source,std::string_view target,const std::vector<std::string>& ids){
         auto checked=state;

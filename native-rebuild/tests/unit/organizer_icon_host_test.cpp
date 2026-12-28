@@ -148,8 +148,8 @@ std::wstring QuoteArgument(std::wstring_view value) {
     result.append(slashes*2,L'\\');result.push_back(L'\"');return result;
 }
 void ProbeShellContextMenu(const std::wstring& helper,const std::vector<std::filesystem::path>& paths,
-                           const char* label,DWORD expectedExitCode=0,bool dock=false) {
-    auto command=QuoteArgument(helper)+(dock?L" --probe-dock-context-menu":L" --probe-context-menu");
+                           const char* label,DWORD expectedExitCode=0,bool dock=false,bool rename=false) {
+    auto command=QuoteArgument(helper)+(dock?L" --probe-dock-context-menu":rename?L" --probe-organizer-rename-menu":L" --probe-context-menu");
     for(const auto& path:paths)command+=L" "+QuoteArgument(path.wstring());
     STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
     Check(CreateProcessW(helper.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
@@ -173,6 +173,8 @@ void VerifyShellContextMenuSupport(const std::filesystem::path& directory,const 
     std::filesystem::create_directories(folder);
     WriteOpenShortcut(shortcut,file.wstring());
     ProbeShellContextMenu(helper,{file},"file");
+    ProbeShellContextMenu(helper,{file},"Organizer rename action",0,false,true);
+    ProbeShellContextMenu(helper,{file,folder},"Organizer multi-selection rename rejected",12,false,true);
     ProbeShellContextMenu(helper,{folder},"folder");
     ProbeShellContextMenu(helper,{shortcut},"shortcut");
     ProbeShellContextMenu(helper,{file,folder,shortcut},"same-folder multi-selection");

@@ -2,6 +2,8 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/organizer_view.h"
 #include "platform/windows/organizer/organizer_icons.h"
+#include "platform/windows/organizer/organizer_icon_protocol.h"
+#include "platform/windows/organizer/item_rename.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/material/material_api.h"
 #include "composed_corners_test.h"
@@ -722,7 +724,7 @@ int DeleteConfirmation(){
     std::vector<std::vector<std::wstring>> shellMenus;
     shell::OrganizerSession session(GetModuleHandleW(nullptr),"delete.json",{},[&]{++settingsOpens;},&files,
         [](HWND,const std::wstring&){return true;},{},false,{directory.wstring()},
-        [&](HWND,POINT,const std::vector<std::wstring>& paths){shellMenus.push_back(paths);return true;});
+        [&](HWND,POINT,const std::vector<std::wstring>& paths,UINT_PTR){shellMenus.push_back(paths);return true;});
     session.HandlePage(ui::PageCommand::OrganizerEnable);
     Expect(session.AddPaths({first.u8string(),second.u8string()}),"collect isolated deletion fixtures");
     const HWND hwnd=session.Handle();
@@ -820,7 +822,7 @@ int ShellContextRouting(){
     Files files;std::vector<std::vector<std::wstring>> shellMenus;
     shell::OrganizerSession session(GetModuleHandleW(nullptr),"shell-context-menu.json",{},[]{},&files,
         [](HWND,const std::wstring&){return true;},{},false,{directory.wstring(),nested.wstring()},
-        [&](HWND,POINT,const std::vector<std::wstring>& paths){shellMenus.push_back(paths);return true;});
+        [&](HWND,POINT,const std::vector<std::wstring>& paths,UINT_PTR){shellMenus.push_back(paths);return true;});
     session.HandlePage(ui::PageCommand::OrganizerEnable);
     Expect(session.AddPaths({first.u8string(),second.u8string(),third.u8string()}),"collect mixed-folder Shell menu fixtures");
     WaitForIconBatch();
@@ -853,6 +855,160 @@ int ShellContextRouting(){
         "removing the narrowed selection leaves its file untouched");
     session.Shutdown();std::filesystem::remove_all(directory);
     std::cout<<"PASS organizer Shell context-menu routing\n";return 0;
+}
+int RenamePathIntegrity(){
+    using namespace platform::windows;
+    namespace ipc=organizer_icon_ipc;
+    const auto directory=UniqueTestDirectory(std::filesystem::temp_directory_path(),"glimm-organizer-rename-");
+    const auto source=directory/L"source",target=directory/L"renamed",occupied=directory/L"occupied";
+    std::filesystem::create_directory(source);std::filesystem::create_directory(occupied);
+    std::ofstream(source/L"child.txt")<<"source";std::ofstream(occupied/L"sentinel.txt")<<"occupied";
+    const auto other=directory/L"other.txt";std::ofstream(other)<<"other";
+    struct RenameFiles:Files{
+        std::function<void()> duringSave;
+        bool Write(const std::string& path,const std::string& value)override{
+            if(duringSave)duringSave();
+            return Files::Write(path,value);
+        }
+    } files;
+    std::vector<UINT_PTR> tokens;
+    std::cout<<"Set up native rename organizer"<<std::endl;
+    shell::OrganizerSession session(GetModuleHandleW(nullptr),"rename-integrity.json",{},[]{},&files,
+        [](HWND,const std::wstring&){return true;},{},false,{directory.wstring()},
+        [&](HWND,POINT,const std::vector<std::wstring>&,UINT_PTR token){tokens.push_back(token);return true;});
+    session.HandlePage(ui::PageCommand::OrganizerEnable);
+    std::cout<<"Collect native rename paths"<<std::endl;
+    Expect(session.AddPaths({source.u8string(),other.u8string()}),"collect rename references");
+    const auto hwnd=session.Handle();Expect(hwnd&&IsWindow(hwnd),"native rename organizer window");
+    SendMessageW(hwnd,WM_COMMAND,3,0);
+    const auto childCollection=session.Snapshot().collections.back().id;
+    Expect(session.AddPaths(childCollection,{(source/L"child.txt").u8string()}),"cross-collection child reference");
+    WaitForIconBatch();
+    const auto before=session.Snapshot();
+    const auto contextAt=[&](unsigned index){
+        RECT frame{};Expect(GetClientRect(hwnd,&frame)!=FALSE,"read actual native rename organizer geometry");
+        const auto dpi=GetDpiForWindow(hwnd);
+        const auto snapshot=session.Snapshot();
+        const auto collection=organizer::Find(snapshot,organizer::DefaultCollectionId);
+        Expect(collection&&dpi,"rename source collection is visible");
+        const auto layout=LayoutOrganizer(static_cast<float>(MulDiv(frame.right-frame.left,96,dpi)),
+            static_cast<float>(MulDiv(frame.bottom-frame.top,96,dpi)),*collection);
+        const auto cell=layout.cells.at(index).bounds;
+        const auto n=tokens.size();
+        std::cout<<"Select native rename reference "<<index<<std::endl;
+        Click(hwnd,cell);
+        // The keyboard context menu acts on the selected item rather than on
+        // screen coordinates (the CI desktop may have a non-default work area).
+        SendMessageW(hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(hwnd),MAKELPARAM(-1,-1));
+        Expect(tokens.size()==n+1&&tokens.back()!=0,"selected reference opens a native rename context token");
+    };
+    // Drive the actual native dialog on its owning message loop. A separate
+    // thread's synchronous SetWindowText/WM_COMMAND can deadlock against modal
+    // activation, so it is not a reliable simulation of normal queued input.
+    struct Response{HWND owner;const wchar_t* name;bool expectDialog,reject,handled=false;ULONGLONG deadline;UINT_PTR timer=0;};
+    static thread_local Response* response=nullptr;
+    const auto invoke=[&](const wchar_t* name,bool expectDialog,bool reject,auto action){
+        Response current{hwnd,name,expectDialog,reject,false,GetTickCount64()+3000};response=&current;
+        const auto timer=SetTimer(nullptr,0,10,[](HWND,UINT,UINT_PTR id,DWORD){
+            if(!response||response->timer!=id)return;
+            auto& pending=*response;
+            const auto dialog=FindWindowW(L"GlimmOrganizerRenameDialog",nullptr);
+            if(!dialog||!IsWindowVisible(dialog)){
+                Expect(GetTickCount64()<pending.deadline,"native rename editor appeared before deadline");return;
+            }
+            KillTimer(nullptr,id);
+            Expect(pending.expectDialog&&GetWindow(dialog,GW_OWNER)==pending.owner,
+                "native editor owns the selected organizer and is not a stale callback");
+            pending.handled=true;
+            Expect(SetDlgItemTextW(dialog,100,pending.name)!=FALSE,"edit target leaf");
+            SendMessageW(dialog,WM_COMMAND,IDOK,0);
+            if(pending.reject){
+                Expect(IsWindow(dialog)&&GetWindowTextLengthW(GetDlgItem(dialog,101))>0,
+                    "failed rename retains the editor with an actionable error");
+                SendMessageW(dialog,WM_COMMAND,IDCANCEL,0);
+            }else Expect(!IsWindow(dialog),"successful rename closes the editor");
+        });
+        Expect(timer!=0,"schedule native dialog input on its owning thread");current.timer=timer;
+        action();
+        KillTimer(nullptr,timer);response=nullptr;
+        Expect(current.handled==expectDialog,"modal input completed exactly when expected");
+    };
+    contextAt(0);contextAt(1);
+    Expect(tokens.size()==2&&tokens[0]&&tokens[1]&&tokens[0]!=tokens[1],"distinct asynchronous identity tokens");
+    std::cout<<"Check stale native rename context token"<<std::endl;
+    invoke(nullptr,false,false,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens[0]);});
+    contextAt(0);
+    std::cout<<"Check native rename collision"<<std::endl;
+    invoke(L"occupied",true,true,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());});
+    Expect(std::filesystem::exists(source/L"child.txt")&&std::filesystem::exists(occupied/L"sentinel.txt"),
+        "existing real target is never overwritten");
+    contextAt(0);files.fail=true;
+    std::cout<<"Check native rename rollback"<<std::endl;
+    invoke(L"renamed",true,true,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());});
+    files.fail=false;
+    Expect(std::filesystem::exists(source/L"child.txt")&&!std::filesystem::exists(target)&&
+        session.Snapshot().collections.front().items.front().path==source.u8string(),"configuration failure restores original file and references");
+    contextAt(0);
+    bool guardedSave=false;const auto interfering=directory/L"interfering";
+    files.duringSave=[&]{
+        guardedSave=true;
+        Expect(!MoveFileExW(target.c_str(),interfering.c_str(),MOVEFILE_WRITE_THROUGH)&&
+            std::filesystem::exists(target)&&!std::filesystem::exists(interfering),
+            "the renamed entry is protected from a second move throughout configuration persistence");
+    };
+    std::cout<<"Check native rename commit"<<std::endl;
+    invoke(L"renamed",true,false,[&]{SendMessageW(hwnd,WM_KEYDOWN,VK_F2,0);});
+    files.duringSave={};
+    Expect(guardedSave,"real rename reached configuration persistence");
+    const auto after=session.Snapshot();
+    const auto& originalChild=organizer::Find(before,childCollection)->items.front();
+    const auto& renamedChild=organizer::Find(after,childCollection)->items.front();
+    Expect(!std::filesystem::exists(source)&&std::filesystem::exists(target/L"child.txt")&&
+        after.collections.front().items.front().id==before.collections.front().items.front().id&&
+        after.collections.front().items.front().path==target.u8string()&&renamedChild.id==originalChild.id&&
+        renamedChild.path==(target/L"child.txt").u8string(),"real directory rename preserves every related reference identity");
+    organizer::Store store(files,OrganizerPathKey);
+    const auto saved=store.Load("rename-integrity.json");
+    Expect(saved.state==organizer::LoadState::Loaded&&
+        organizer::Find(saved.value,childCollection)->items.front().path==renamedChild.path,"renamed child reference persisted");
+    session.Shutdown();
+    {
+        const auto original=directory/L"identity.txt",retired=directory/L"retired.txt";
+        std::ofstream(original)<<"original";
+        const auto identity=ReadItemRenameIdentity(original.wstring());
+        Expect(identity.has_value(),"capture selected file identity");
+        std::filesystem::rename(original,retired);
+        std::ofstream(original)<<"replacement";
+        ItemRenameFile staleIdentity(original.wstring(),*identity);
+        Expect(!staleIdentity,"a replacement path is not the originally selected file");
+        Expect(std::filesystem::exists(original)&&std::filesystem::exists(retired),"both original and replacement survive stale identity rejection");
+    }
+    {
+        const auto oldChild=(source/L"child.txt").wstring(),newChild=(target/L"child.txt").wstring();
+        const auto untouched=other.wstring();
+        const auto stalePixels=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff112233}});
+        const auto freshPixels=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff334455}});
+        std::atomic_bool loading{false},release{false},renamed{false};std::atomic_uint untouchedLoads{0};
+        OrganizerIconCache icons([&](const std::wstring& path,const std::atomic_bool& cancelled,unsigned){
+            if(path==oldChild){loading=true;while(!release&&!cancelled)Sleep(2);return stalePixels;}
+            if(path==untouched)++untouchedLoads;
+            if(path==newChild&&!renamed)return stalePixels;
+            return freshPixels;
+        },true);
+        Expect(icons.SetPaths({untouched,newChild},{}),"prime unrelated and prior target icons");WaitForIconBatch();
+        Expect(icons.Find(newChild)==stalePixels,"target had stale cached pixels");
+        Expect(icons.SetPaths({oldChild,untouched},{}),"begin old descendant extraction");
+        const auto deadline=GetTickCount64()+3000;
+        while(!loading&&GetTickCount64()<deadline)Sleep(2);
+        Expect(loading,"old descendant extraction is in flight");
+        icons.ForgetRenamedPath(source.wstring(),target.wstring(),true);renamed=true;
+        Expect(icons.SetPaths({newChild,untouched},{}),"queue renamed child");
+        release=true;WaitForIconBatch();
+        Expect(!icons.Find(oldChild)&&icons.Find(newChild)==freshPixels&&icons.Find(untouched)==freshPixels&&untouchedLoads==1,
+            "in-flight old descendant is discarded without evicting unrelated bitmap");
+    }
+    std::filesystem::remove_all(directory);
+    std::cout<<"PASS organizer rename path integrity and asynchronous identity\n";return 0;
 }
 int DisplayPreferencesRegression(){
     using ui::PageCommand;
@@ -1101,12 +1257,19 @@ int ExportDragImage(){
 int main(int argc,char** argv){
     using ui::PageCommand;using namespace platform::windows;
     if(argc==2&&std::string(argv[1])=="--return-organizer-drop"){
+        // Bound CI even if a native call or nested dialog stops pumping.
+        std::cout<<std::unitbuf;
+        const auto finished=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        Expect(finished!=nullptr,"create isolated organizer fixture watchdog");
+        std::thread watchdog([&]{Expect(WaitForSingleObject(finished,60000)==WAIT_OBJECT_0,
+            "isolated organizer drag and rename fixture completes within 60 seconds");});
         const auto name=L"LumeOrganizerReturnDrop-"+std::to_wstring(GetCurrentProcessId());
         const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Expect(desktop!=nullptr,"create isolated return-drop desktop");
         int result=1;std::thread run([&]{Expect(SetThreadDesktop(desktop)!=FALSE,"bind isolated return-drop desktop");
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated return-drop OLE");result=ReturnOrganizerDrop();OleUninitialize();});
-        run.join();CloseDesktop(desktop);return result;
+            Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated return-drop OLE");result=ReturnOrganizerDrop();
+            if(!result){std::cout<<"Check organizer rename path integrity\n";result=RenamePathIntegrity();}OleUninitialize();});
+        run.join();CloseDesktop(desktop);SetEvent(finished);watchdog.join();CloseHandle(finished);return result;
     }
     if(argc==2&&std::string(argv[1])=="--export-drag-image"){
         const auto name=L"LumeOrganizerExportImage-"+std::to_wstring(GetCurrentProcessId());
