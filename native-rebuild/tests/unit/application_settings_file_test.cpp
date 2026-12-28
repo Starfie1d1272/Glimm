@@ -1,6 +1,7 @@
 #include "platform/windows/application_settings/application_settings_ports.h"
 #include "platform/windows/product_identity.h"
 #include <windows.h>
+#include <sddl.h>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -79,6 +80,24 @@ public:
         const auto legacy = EnabledStartupEntry(L"\"" + executable.substr(0, executable.find_last_of(L"\\/") + 1) +
                                                  L"lume.exe\" -tray-only");
         seed(product::StableName, legacy);
+        // Deny only SET_VALUE on the private approval key. A failed approval
+        // write must leave the original legacy Run bytes and disabled flag.
+        DWORD aclBytes=0;
+        RegGetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,nullptr,&aclBytes);
+        std::vector<BYTE> originalAcl(aclBytes);
+        Require(aclBytes && RegGetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,
+                reinterpret_cast<PSECURITY_DESCRIPTOR>(originalAcl.data()),&aclBytes)==ERROR_SUCCESS,"read private approval ACL");
+        Require(RegSetValueExW(approval.value,product::StableName,0,REG_BINARY,disabled,sizeof(disabled))==ERROR_SUCCESS,"seed disabled approval");
+        PSECURITY_DESCRIPTOR readOnly=nullptr;
+        Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(D;;0x00000002;;;WD)(A;;KA;;;WD)",SDDL_REVISION_1,&readOnly,nullptr)!=FALSE,"construct private approval denial");
+        const auto aclResult=RegSetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,readOnly);
+        LocalFree(readOnly);
+        Require(aclResult==ERROR_SUCCESS,"deny write on isolated approval key");
+        auto disabledLegacy=legacy;disabledLegacy.disabledByUser=true;
+        const bool rejected=!port->Write(enabled) && port->Read(actual) && SameStartupEntry(actual,disabledLegacy);
+        Require(RegSetKeySecurity(approval.value,DACL_SECURITY_INFORMATION,
+                reinterpret_cast<PSECURITY_DESCRIPTOR>(originalAcl.data()))==ERROR_SUCCESS,"restore private approval ACL");
+        Require(rejected,"approval write denial preserves the original Run and approval");
         Require(port->Write(enabled) && port->Read(actual) && SameStartupEntry(actual, enabled),
                 "同目录旧入口可迁移为原生命令");
         Require(port->Write(legacy) && port->Read(actual) && SameStartupEntry(actual, legacy),
@@ -92,6 +111,9 @@ public:
             Require(!port->Write({}) && port->Read(actual) && SameStartupEntry(actual, unknown),
                     "生产适配器不能删除同名无关程序");
         }
+        int foreignRetirements = 0;
+        const auto conflictReader = CreateApplicationStartupRegistration(false,[&]{++foreignRetirements;return true;});
+        Require(conflictReader->Read(actual) && foreignRetirements==0,"another installation's Run never triggers legacy task retirement");
         const auto verification = CreateApplicationStartupRegistration(true);
         StartupEntry untouched;
         Require(port->Read(untouched) && verification->Read(actual) && !actual.exists &&

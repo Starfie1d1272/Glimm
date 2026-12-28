@@ -214,10 +214,10 @@ void VerifyLegacyStartupMigration() {
         existing.startup.value = legacy;
         Check(existing.service.Load() && existing.service.State().preferences.autostart,
               "只读加载报告旧版入口仍然真实启用");
-        Check(existing.service.Restore() && existing.service.State().preferences.autostart == intent &&
-              SameStartupEntry(existing.startup.value, intent ? native : StartupEntry{}) &&
-              DecodePreferences(existing.file.value.bytes).preferences.autostart == intent,
-              "恢复保留已保存意图：关闭删除旧入口，开启迁移到原生命令");
+        Check(existing.service.Restore() && existing.service.State().preferences.autostart &&
+              SameStartupEntry(existing.startup.value, native) &&
+              DecodePreferences(existing.file.value.bytes).preferences.autostart,
+              "migration preserves Windows enabled legacy entry even when stale preferences say off");
     }
     Fixture nativeDisabled;
     nativeDisabled.file.value = {ReadStatus::Loaded, EncodePreferences(Settings("zh-CN", true, false))};
@@ -232,8 +232,9 @@ void VerifyLegacyStartupMigration() {
     Check(preserveIntent.service.Load() && preserveIntent.service.SetLanguage("en") &&
           !DecodePreferences(preserveIntent.file.value.bytes).preferences.autostart &&
           preserveIntent.service.State().preferences.autostart && preserveIntent.service.Restore() &&
-          !preserveIntent.startup.value.exists,
-          "无关设置保存不能把系统实际开启状态覆盖到用户已保存关闭意图");
+          SameStartupEntry(preserveIntent.startup.value, native) &&
+          DecodePreferences(preserveIntent.file.value.bytes).preferences.autostart,
+          "unrelated settings preserve stored intent until restoration migrates the authoritative Windows entry");
     Fixture explicitOff;
     explicitOff.startup.value = legacy;
     Check(explicitOff.service.Load() && explicitOff.service.SetAutostart(false) &&
@@ -280,10 +281,17 @@ void VerifyConcurrentAutostartIntent() {
     beforeRestore.startup.value = legacy;
     Check(beforeRestore.service.LoadPreferences(), "加载原有开启意图");
     beforeRestore.file.value = {ReadStatus::Loaded, disabledPreferences};
+    beforeRestore.startup.value = {}; // Explicit disable removes the authoritative Run entry.
     Check(beforeRestore.service.Restore() && !beforeRestore.startup.value.exists &&
           !DecodePreferences(beforeRestore.file.value.bytes).preferences.autostart &&
           !beforeRestore.service.State().preferences.autostart,
           "恢复必须尊重其他实例刚保存的关闭，不能按构造阶段旧意图重新开启");
+    Fixture removedDuringRead;
+    removedDuringRead.startup.value = legacy;
+    int reads = 0;
+    removedDuringRead.startup.onRead = [&] { if (++reads == 2) removedDuringRead.startup.value = {}; };
+    Check(removedDuringRead.service.Restore() && !removedDuringRead.startup.value.exists && removedDuringRead.startup.writes == 0,
+          "restore does not re-enable a Run entry removed between observations");
     Fixture duringMigration;
     duringMigration.file.value = {ReadStatus::Loaded, enabledPreferences};
     duringMigration.startup.value = legacy;

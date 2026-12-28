@@ -86,7 +86,7 @@ bool Service::Restore() {
             // Existing Windows startup registration is authoritative. Do not
             // create a registration for a new profile, or remove a current one
             // because an older preview saved a different preference.
-            startupOk = ApplyAutostart(initializeAutostart_ || autostartIntent_, true);
+            startupOk = ApplyAutostart(true, true);
         }
     }
     if (cancellation_ && cancellation_->cancelled) { Fail("cancelled"); return false; }
@@ -260,6 +260,9 @@ bool Service::ApplyAutostart(bool enabled, bool restoring) {
         Fail("autostart-conflict");
         return false;
     }
+    // Restore only migrates an enabled legacy entry. If Startup Apps changed
+    // between the initial observation and this read, respect the new state.
+    if (restoring && (kind != StartupEntryKind::Legacy || previous.disabledByUser)) return true;
     if (cancellation_ && cancellation_->cancelled) { Fail("cancelled"); return false; }
     const auto desired = enabled ? EnabledStartupEntry(*command_) : StartupEntry{};
     bool applied = SameStartupEntry(previous, desired);

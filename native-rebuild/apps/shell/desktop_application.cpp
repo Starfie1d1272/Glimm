@@ -1664,9 +1664,11 @@ int RunDesktopApplication(HINSTANCE instance){
         lume::application_settings::StartupEntry entry;
         if (!startup->Read(entry)) return finish(5);
         const auto kind = lume::application_settings::ClassifyStartupEntry(entry, ApplicationSettingsExecutablePath());
+        // Retire the duplicate task before deleting the authoritative Run
+        // value; failed task cleanup must not disable a still-installed app.
+        if (!RemoveLegacyStartupTask()) return finish(5);
         if ((kind == lume::application_settings::StartupEntryKind::Current ||
              kind == lume::application_settings::StartupEntryKind::Legacy) && !startup->Write({})) return finish(5);
-        if (!RemoveLegacyStartupTask()) return finish(5);
         return finish(0);
     }
     // Both products can be installed. While testing, keep ownership of Explorer

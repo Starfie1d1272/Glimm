@@ -1,4 +1,5 @@
 #include "platform/windows/application_settings/startup_task.h"
+#include "platform/windows/application_settings/application_settings_ports.h"
 #include "platform/windows/product_identity.h"
 #include <windows.h>
 #include <sddl.h>
@@ -103,6 +104,14 @@ bool RemoveLegacyStartupTask() {
         if (!author.length() || (_wcsicmp(author, L"Glimm") && _wcsicmp(author, L"GlazeNook")) ||
             (_wcsicmp(filename.c_str(), L"Glimm.exe") && _wcsicmp(filename.c_str(), L"GlazeNook.exe")) ||
             !arguments.length() || wcscmp(arguments, L"--tray-only")) return true;
+        // A portable candidate may coexist with another installed Glimm.
+        // The task must belong to this executable or the recognised legacy
+        // executable in the same directory, not merely a matching filename.
+        const auto command = application_settings::StartupCommand(executable);
+        const auto installed = ApplicationSettingsExecutablePath();
+        if (!command || installed.empty()) return false;
+        const auto kind = application_settings::ClassifyStartupEntry(application_settings::EnabledStartupEntry(*command), installed);
+        if (kind != application_settings::StartupEntryKind::Current && kind != application_settings::StartupEntryKind::Legacy) return true;
         const auto deleted = root->DeleteTask(_bstr_t(name.c_str()), 0);
         return SUCCEEDED(deleted) || deleted == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     } catch (...) { return false; }

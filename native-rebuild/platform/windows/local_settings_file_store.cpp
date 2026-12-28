@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace lume::platform::windows {
 
@@ -266,11 +267,30 @@ std::string GetUserDataRootPath() {
     return Utf8Path(DataRootWide());
 }
 std::string GetRecordedDataRootForUninstall() {
-    const fs::path configured = ReadRegistry(DataValue);
-    if (!configured.empty()) return configured.is_absolute() ? Utf8Path(configured) : std::string{};
+    // The uninstall guard must distinguish absent registration from a value
+    // that exists but cannot be read or verified. Never fall back to another
+    // profile when the recorded location may hold the recovery journal.
+    HKEY key = nullptr;
+    const auto opened = RegOpenKeyExW(HKEY_CURRENT_USER, DataKey, 0, KEY_QUERY_VALUE, &key);
+    if (opened == ERROR_SUCCESS) {
+        wchar_t value[32768]{};
+        DWORD type = 0, bytes = static_cast<DWORD>(sizeof(value));
+        const auto result = RegQueryValueExW(key, DataValue, nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes);
+        RegCloseKey(key);
+        if (result == ERROR_SUCCESS) {
+            if (type != REG_SZ || bytes < 2 * sizeof(wchar_t) || bytes > sizeof(value) || bytes % sizeof(wchar_t)) return {};
+            const auto length = bytes / sizeof(wchar_t) - 1;
+            if (value[length] != L'\0' || std::wstring_view(value, length).find(L'\0') != std::wstring_view::npos) return {};
+            const fs::path configured{std::wstring(value, length)};
+            std::error_code error;
+            return configured.is_absolute() && fs::is_directory(configured, error) && !error ? Utf8Path(configured) : std::string{};
+        }
+        if (result != ERROR_FILE_NOT_FOUND) return {};
+    } else if (opened != ERROR_FILE_NOT_FOUND && opened != ERROR_PATH_NOT_FOUND) return {};
     const auto legacy = LegacyDataRoot();
     return legacy.empty() ? std::string{} : Utf8Path(legacy);
 }
+
 namespace {
 bool Under(const fs::path& child, const fs::path& parent) {
     auto part = child.begin();
