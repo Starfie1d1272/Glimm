@@ -103,6 +103,10 @@ Change RemoveItem(Collection&,std::string_view);
 // out of a custom collection is dismissed in the desktop collections too, so
 // desktop sync does not bring it back.
 Change RemoveItem(State&,std::string_view collectionId,std::string_view itemId);
+// Rewrites exact references and, for a directory, references to its children.
+// Source and destination are normalized same-parent paths; item IDs, order and
+// user desktop synchronization choices survive. Colliding item references fail atomically.
+Change RenameItemPaths(State&,std::string_view oldPath,std::string_view newPath,bool directory,const TextKey& pathKey);
 // Records that the user took this desktop entry out of every collection.
 void DismissDesktopPath(State&,const std::string& path);
 Change Reorder(Collection&,const std::vector<std::string>& ids);

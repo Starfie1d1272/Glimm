@@ -355,7 +355,7 @@ bool Extract(Message& message) {
     return ExtractImage(factory.value,message);
 }
 constexpr UINT ShellCommandFirst=1,ShellCommandLast=0x7fff;
-constexpr UINT DockCommandBase=0x8000;
+constexpr UINT DockCommandBase=0x8000,OrganizerRenameCommand=0x9000;
 constexpr wchar_t ShellMenuOwnerClass[]=L"LumeShellContextMenuOwner";
 struct PidlList {
     std::vector<PIDLIST_ABSOLUTE> values;
@@ -396,8 +396,9 @@ bool ContainsMenuLabel(HMENU menu,const wchar_t* expected) {
 }
 bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring>& paths,
                           bool probeOnly=false,DockShellMenuOptions dock={},
-                          long* dockPhase=nullptr,std::uint32_t* dockSelected=nullptr) {
-    if((!probeOnly&&!IsWindow(parent))||paths.empty()||paths.size()>MaxShellContextPaths)return false;
+                          long* dockPhase=nullptr,std::uint32_t* dockSelected=nullptr,UINT_PTR renameToken=0) {
+    if((!probeOnly&&!IsWindow(parent))||paths.empty()||paths.size()>MaxShellContextPaths||
+        (renameToken&&(dock.actions||paths.size()!=1)))return false;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
     if(FAILED(initialized))return false;
@@ -431,6 +432,10 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
     if(dock.actions&&(!AppendMenuW(menu,MF_SEPARATOR,0,nullptr)||!AppendDockShellMenu(menu,dock,DockCommandBase))){
         DestroyMenu(menu);return false;
     }
+    if(renameToken&&(!AppendMenuW(menu,MF_SEPARATOR,0,nullptr)||
+        !AppendMenuW(menu,MF_STRING,OrganizerRenameCommand,L"重命名"))){
+        DestroyMenu(menu);return false;
+    }
     if(probeOnly){
         const auto child=dock.actions?GetSubMenu(menu,nativeCount+1):nullptr;
         wchar_t title[32]{};
@@ -439,7 +444,9 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
             GetMenuStringW(menu,nativeCount+1,title,_countof(title),MF_BYPOSITION)>0&&
             lstrcmpW(title,L"Glimm")==0&&
             GetMenuItemCount(child)==1&&GetMenuItemID(child,0)==settingsId);
-        const bool clean=dockMenu&&nativeCount>0&&!ContainsMenuLabel(menu,L"Glimm 菜单")&&
+        const bool renameMenu=!renameToken||(GetMenuItemCount(menu)==nativeCount+2&&
+            GetMenuItemID(menu,nativeCount+1)==OrganizerRenameCommand);
+        const bool clean=dockMenu&&renameMenu&&nativeCount>0&&!ContainsMenuLabel(menu,L"Glimm 菜单")&&
             !ContainsMenuLabel(menu,L"删除设置");
         DestroyMenu(menu);return clean;
     }
@@ -479,7 +486,8 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
     }
     SetWindowLongPtrW(menuOwner,GWLP_USERDATA,0);
     DestroyMenu(menu);DestroyWindow(menuOwner);
-    if(!dock.actions&&IsWindow(parent))PostMessageW(parent,ContextMenuFinishedMessage,0,0);
+    if(!dock.actions&&IsWindow(parent))PostMessageW(parent,ContextMenuFinishedMessage,
+        renameToken&&selected==OrganizerRenameCommand?RenameItem:0,static_cast<LPARAM>(renameToken));
     return true;
 }
 bool ReadShellContextRequest(const Message& message,HWND& owner,POINT& point,
@@ -487,6 +495,8 @@ bool ReadShellContextRequest(const Message& message,HWND& owner,POINT& point,
     if(message.magic!=Magic||message.version!=Version||
        (message.operation!=Operation::ShellContextMenu&&message.operation!=Operation::DockContextMenu)||!message.menuOwner||
        message.menuOwner>static_cast<std::uint64_t>(UINTPTR_MAX)||
+       message.organizerToken>static_cast<std::uint64_t>(UINTPTR_MAX)||
+       (message.organizerToken&&(message.operation!=Operation::ShellContextMenu||message.menuPathCount!=1))||
        !message.menuPathCount||message.menuPathCount>MaxShellContextPaths||
        !message.menuPathLength||message.menuPathLength>=MaxPath||
        message.menuPaths[message.menuPathLength-1]!=L'\0')return false;
@@ -528,7 +538,8 @@ int ServeShellContextMenuRequests(HANDLE mapping,HANDLE request,HANDLE reply,HAN
             bool shown=false;
             if(valid&&(!dock||(paths.size()==1&&ValidDockShellMenuOptions(options))))
                 shown=ShowShellContextMenu(owner,point,paths,false,dock?options:DockShellMenuOptions{},
-                    dock?&message->dockPhase:nullptr,dock?&message->dockSelected:nullptr);
+                    dock?&message->dockPhase:nullptr,dock?&message->dockSelected:nullptr,
+                    static_cast<UINT_PTR>(message->organizerToken));
             message->result=shown?Result::Ready:Result::Missing;
             if(!SetEvent(reply)){result=5;break;}
             continue;
@@ -554,15 +565,19 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
         const auto opened=lume::platform::windows::OpenShellTarget(args[2]);
         LocalFree(args);return opened?0:10;
     }
-    if(args&&count>=6&&_wcsicmp(args[1],L"--context-menu")==0){
+    if(args&&count>=6&&(_wcsicmp(args[1],L"--context-menu")==0||
+        _wcsicmp(args[1],L"--organizer-rename-menu")==0)){
+        const bool rename=_wcsicmp(args[1],L"--organizer-rename-menu")==0;
         const HWND owner=reinterpret_cast<HWND>(Inherited(args[2]));
+        const UINT_PTR renameToken=rename?reinterpret_cast<UINT_PTR>(Inherited(args[5])):0;
+        const int first=rename?6:5;
         POINT point{};std::vector<std::wstring> paths;
         bool valid=owner&&ParseCoordinate(args[3],point.x)&&ParseCoordinate(args[4],point.y)&&
-            count<=5+static_cast<int>(MaxShellContextPaths);
-        for(int index=5;valid&&index<count;++index)paths.emplace_back(args[index]);
+            count<=first+static_cast<int>(MaxShellContextPaths)&&(!rename||(renameToken&&count==7));
+        for(int index=first;valid&&index<count;++index)paths.emplace_back(args[index]);
         LocalFree(args);
         if(!valid)return 2;
-        return ShowShellContextMenu(owner,point,paths)?0:11;
+        return ShowShellContextMenu(owner,point,paths,false,{},nullptr,nullptr,renameToken)?0:11;
     }
     if(args&&count==6&&_wcsicmp(args[1],L"--context-menu-server")==0) {
         const HANDLE mapping=Inherited(args[2]),request=Inherited(args[3]),
@@ -571,15 +586,17 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
         return ServeShellContextMenuRequests(mapping,request,reply,quit);
     }
 #ifdef LUME_ICON_TEST_FIXTURE
-    if(args&&count>=3&&(_wcsicmp(args[1],L"--probe-context-menu")==0||_wcsicmp(args[1],L"--probe-dock-context-menu")==0)){
+    if(args&&count>=3&&(_wcsicmp(args[1],L"--probe-context-menu")==0||_wcsicmp(args[1],L"--probe-dock-context-menu")==0||
+        _wcsicmp(args[1],L"--probe-organizer-rename-menu")==0)){
         std::vector<std::wstring> paths;
         const bool dock=_wcsicmp(args[1],L"--probe-dock-context-menu")==0;
+        const bool rename=_wcsicmp(args[1],L"--probe-organizer-rename-menu")==0;
         const bool valid=count<=2+static_cast<int>(MaxShellContextPaths);
         for(int index=2;valid&&index<count;++index)paths.emplace_back(args[index]);
         LocalFree(args);
         const DockShellMenuOptions options{lume::platform::windows::DockShellMenuBit(DockShellMenuAction::Settings),
                                            DockShellMenuAction::None,true};
-        return valid&&ShowShellContextMenu(nullptr,{},paths,true,dock?options:DockShellMenuOptions{})?0:12;
+        return valid&&ShowShellContextMenu(nullptr,{},paths,true,dock?options:DockShellMenuOptions{},nullptr,nullptr,rename?1:0)?0:12;
     }
 #endif
     if(!args||count!=5){if(args)LocalFree(args);return 2;}

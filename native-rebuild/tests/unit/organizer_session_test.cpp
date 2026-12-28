@@ -2,6 +2,8 @@
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/organizer_view.h"
 #include "platform/windows/organizer/organizer_icons.h"
+#include "platform/windows/organizer/organizer_icon_protocol.h"
+#include "platform/windows/organizer/item_rename.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/material/material_api.h"
 #include "composed_corners_test.h"
@@ -722,7 +724,7 @@ int DeleteConfirmation(){
     std::vector<std::vector<std::wstring>> shellMenus;
     shell::OrganizerSession session(GetModuleHandleW(nullptr),"delete.json",{},[&]{++settingsOpens;},&files,
         [](HWND,const std::wstring&){return true;},{},false,{directory.wstring()},
-        [&](HWND,POINT,const std::vector<std::wstring>& paths){shellMenus.push_back(paths);return true;});
+        [&](HWND,POINT,const std::vector<std::wstring>& paths,UINT_PTR){shellMenus.push_back(paths);return true;});
     session.HandlePage(ui::PageCommand::OrganizerEnable);
     Expect(session.AddPaths({first.u8string(),second.u8string()}),"collect isolated deletion fixtures");
     const HWND hwnd=session.Handle();
@@ -820,7 +822,7 @@ int ShellContextRouting(){
     Files files;std::vector<std::vector<std::wstring>> shellMenus;
     shell::OrganizerSession session(GetModuleHandleW(nullptr),"shell-context-menu.json",{},[]{},&files,
         [](HWND,const std::wstring&){return true;},{},false,{directory.wstring(),nested.wstring()},
-        [&](HWND,POINT,const std::vector<std::wstring>& paths){shellMenus.push_back(paths);return true;});
+        [&](HWND,POINT,const std::vector<std::wstring>& paths,UINT_PTR){shellMenus.push_back(paths);return true;});
     session.HandlePage(ui::PageCommand::OrganizerEnable);
     Expect(session.AddPaths({first.u8string(),second.u8string(),third.u8string()}),"collect mixed-folder Shell menu fixtures");
     WaitForIconBatch();
@@ -853,6 +855,113 @@ int ShellContextRouting(){
         "removing the narrowed selection leaves its file untouched");
     session.Shutdown();std::filesystem::remove_all(directory);
     std::cout<<"PASS organizer Shell context-menu routing\n";return 0;
+}
+int RenamePathIntegrity(){
+    using namespace platform::windows;
+    namespace ipc=organizer_icon_ipc;
+    const auto directory=UniqueTestDirectory(std::filesystem::temp_directory_path(),"glimm-organizer-rename-");
+    const auto source=directory/L"source",target=directory/L"renamed",occupied=directory/L"occupied";
+    std::filesystem::create_directory(source);std::filesystem::create_directory(occupied);
+    std::ofstream(source/L"child.txt")<<"source";std::ofstream(occupied/L"sentinel.txt")<<"occupied";
+    const auto other=directory/L"other.txt";std::ofstream(other)<<"other";
+    Files files;std::vector<UINT_PTR> tokens;
+    shell::OrganizerSession session(GetModuleHandleW(nullptr),"rename-integrity.json",{},[]{},&files,
+        [](HWND,const std::wstring&){return true;},{},false,{directory.wstring()},
+        [&](HWND,POINT,const std::vector<std::wstring>&,UINT_PTR token){tokens.push_back(token);return true;});
+    session.HandlePage(ui::PageCommand::OrganizerEnable);
+    Expect(session.AddPaths({source.u8string(),other.u8string()}),"collect rename references");
+    const auto hwnd=session.Handle();
+    SendMessageW(hwnd,WM_COMMAND,3,0);
+    const auto childCollection=session.Snapshot().collections.back().id;
+    Expect(session.AddPaths(childCollection,{(source/L"child.txt").u8string()}),"cross-collection child reference");
+    const auto before=session.Snapshot();
+    const auto layout=LayoutOrganizer(420,392,before.collections.front());
+    const auto contextAt=[&](unsigned index){
+        const auto cell=layout.cells.at(index).bounds;
+        const auto dpi=static_cast<int>(GetDpiForWindow(hwnd));
+        POINT point{MulDiv(static_cast<int>(cell.x+cell.width/2),dpi,96),
+                    MulDiv(static_cast<int>(cell.y+cell.height/2),dpi,96)};
+        ClientToScreen(hwnd,&point);
+        SendMessageW(hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(hwnd),MAKELPARAM(point.x,point.y));
+    };
+    const auto desktop=GetThreadDesktop(GetCurrentThreadId());
+    const auto respond=[&](const wchar_t* name,bool expectDialog,bool reject){
+        return std::thread([=]{
+            Expect(SetThreadDesktop(desktop)!=FALSE,"use isolated rename fixture desktop");
+            HWND dialog=nullptr;
+            const auto end=GetTickCount64()+(expectDialog?3000:200);
+            while(GetTickCount64()<end){
+                dialog=FindWindowW(L"GlimmOrganizerRenameDialog",nullptr);
+                if(dialog&&IsWindowVisible(dialog))break;
+                dialog=nullptr;Sleep(10);
+            }
+            if(!expectDialog){
+                if(dialog)PostMessageW(dialog,WM_COMMAND,IDCANCEL,0);
+                Expect(!dialog,"stale rename callback must not open a native editor");return;
+            }
+            Expect(dialog&&GetWindow(dialog,GW_OWNER)==hwnd,"native editor owns the selected organizer");
+            Expect(SetDlgItemTextW(dialog,100,name)!=FALSE,"edit target leaf");
+            SendMessageW(dialog,WM_COMMAND,IDOK,0);
+            if(reject){
+                Expect(IsWindow(dialog)&&GetWindowTextLengthW(GetDlgItem(dialog,101))>0,
+                    "failed rename retains the editor with an actionable error");
+                SendMessageW(dialog,WM_COMMAND,IDCANCEL,0);
+            }else Expect(!IsWindow(dialog),"successful rename closes the editor");
+        });
+    };
+    contextAt(0);contextAt(1);
+    Expect(tokens.size()==2&&tokens[0]&&tokens[1]&&tokens[0]!=tokens[1],"distinct asynchronous identity tokens");
+    auto stale=respond(nullptr,false,false);
+    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens[0]);stale.join();
+    contextAt(0);
+    auto collision=respond(L"occupied",true,true);
+    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());collision.join();
+    Expect(std::filesystem::exists(source/L"child.txt")&&std::filesystem::exists(occupied/L"sentinel.txt"),
+        "existing real target is never overwritten");
+    contextAt(0);files.fail=true;
+    auto rollback=respond(L"renamed",true,true);
+    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());rollback.join();
+    files.fail=false;
+    Expect(std::filesystem::exists(source/L"child.txt")&&!std::filesystem::exists(target)&&
+        session.Snapshot().collections.front().items.front().path==source.u8string(),"configuration failure restores original file and references");
+    contextAt(0);
+    auto success=respond(L"renamed",true,false);
+    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());success.join();
+    const auto after=session.Snapshot();
+    const auto& originalChild=organizer::Find(before,childCollection)->items.front();
+    const auto& renamedChild=organizer::Find(after,childCollection)->items.front();
+    Expect(!std::filesystem::exists(source)&&std::filesystem::exists(target/L"child.txt")&&
+        after.collections.front().items.front().id==before.collections.front().items.front().id&&
+        after.collections.front().items.front().path==target.u8string()&&renamedChild.id==originalChild.id&&
+        renamedChild.path==(target/L"child.txt").u8string(),"real directory rename preserves every related reference identity");
+    organizer::Store store(files,OrganizerPathKey);
+    const auto saved=store.Load("rename-integrity.json");
+    Expect(saved.state==organizer::LoadState::Loaded&&
+        organizer::Find(saved.value,childCollection)->items.front().path==renamedChild.path,"renamed child reference persisted");
+    session.Shutdown();
+    {
+        const auto oldChild=(source/L"child.txt").wstring(),newChild=(target/L"child.txt").wstring();
+        const auto untouched=other.wstring();
+        const auto stalePixels=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff112233}});
+        const auto freshPixels=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff334455}});
+        std::atomic_bool loading{false},release{false};
+        OrganizerIconCache icons([&](const std::wstring& path,const std::atomic_bool& cancelled,unsigned){
+            if(path==oldChild){loading=true;while(!release&&!cancelled)Sleep(2);return stalePixels;}
+            return freshPixels;
+        },true);
+        Expect(icons.SetPaths({untouched},{}),"prime unrelated icon");WaitForIconBatch();
+        Expect(icons.SetPaths({oldChild,untouched},{}),"begin old descendant extraction");
+        const auto deadline=GetTickCount64()+3000;
+        while(!loading&&GetTickCount64()<deadline)Sleep(2);
+        Expect(loading,"old descendant extraction is in flight");
+        icons.ForgetRenamedPath(source.wstring(),target.wstring(),true);
+        Expect(icons.SetPaths({newChild,untouched},{}),"queue renamed child");
+        release=true;WaitForIconBatch();
+        Expect(!icons.Find(oldChild)&&icons.Find(newChild)==freshPixels&&icons.Find(untouched)==freshPixels,
+            "in-flight old descendant is discarded without evicting unrelated bitmap");
+    }
+    std::filesystem::remove_all(directory);
+    std::cout<<"PASS organizer rename path integrity and asynchronous identity\n";return 0;
 }
 int DisplayPreferencesRegression(){
     using ui::PageCommand;
@@ -1105,7 +1214,7 @@ int main(int argc,char** argv){
         const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Expect(desktop!=nullptr,"create isolated return-drop desktop");
         int result=1;std::thread run([&]{Expect(SetThreadDesktop(desktop)!=FALSE,"bind isolated return-drop desktop");
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated return-drop OLE");result=ReturnOrganizerDrop();OleUninitialize();});
+            Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated return-drop OLE");result=ReturnOrganizerDrop();if(!result)result=RenamePathIntegrity();OleUninitialize();});
         run.join();CloseDesktop(desktop);return result;
     }
     if(argc==2&&std::string(argv[1])=="--export-drag-image"){
