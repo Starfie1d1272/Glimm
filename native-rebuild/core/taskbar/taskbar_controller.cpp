@@ -1,4 +1,5 @@
 #include "core/taskbar/taskbar_controller.h"
+#include <algorithm>
 #include <utility>
 
 namespace lume::taskbar {
@@ -143,6 +144,14 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
         hideApplied_ = true;
         return true;
     }
+    const bool fullyHidden = preferences.hideBehavior == HideBehavior::FullyHidden;
+    const auto rollback = [this](Error failure) {
+        // A write can take effect before its readback fails. A genuine error
+        // falls back to the original native taskbar, not partial effects.
+        if (record_.ownsAutoHide || !record_.hiddenTaskbars.empty()) RestoreHiding();
+        return Fail(failure);
+    };
+
     bool current = false;
     Appearance owner;
     auto error = port_.ReadAutoHide(current, &owner);
@@ -155,6 +164,16 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
         autoHideOwner_ = owner;
     }
     if (yieldedAutoHide_) return true;
+    // Discovery is a prerequisite to mutation. Preserve the existing journal
+    // during a temporary Start/Explorer enumeration gap; #75's owner identity
+    // above still distinguishes a real Explorer replacement from a user override.
+    std::vector<Visibility> windows;
+    if (fullyHidden) {
+        const auto discovery = port_.ReadVisibility(windows);
+        if (discovery != Error::None) return discovery == Error::Discover ? Fail(discovery) : rollback(discovery);
+        if (windows.empty() || (owner.window && owner.process && owner.processCreated &&
+            !SameTarget(owner, windows.front()))) return Fail(Error::Discover);
+    }
     if (!current && observingAutoHide_) {
         // The OS/user changed a previously confirmed state. Do not fight it on every tick.
         if (record_.ownsAutoHide) {
@@ -169,20 +188,17 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
         auto next = record_; next.ownsAutoHide = true; next.originalAutoHide = current;
         if (!Save(std::move(next))) return false;
     }
-    const auto rollback = [this](Error failure) {
-        // An auto-hide write can take effect before readback fails, and a
-        // secondary taskbar can fail after the primary was already hidden.
-        // Fall back to the user's native taskbar instead of leaving partial
-        // effects in place during backoff. Unrestored entries stay journaled.
-        if (record_.ownsAutoHide || !record_.hiddenTaskbars.empty()) RestoreHiding();
-        return Fail(failure);
-    };
-    if (!current && (error = port_.SetAutoHide(true)) != Error::None) return rollback(error);
+    if (!current && (error = port_.SetAutoHide(true)) != Error::None)
+        return error == Error::Discover ? Fail(error) : rollback(error);
     observingAutoHide_ = true;
-    if (!ApplyVisibility(preferences.hideBehavior == HideBehavior::FullyHidden)) {
+    if (!ApplyVisibility(fullyHidden, windows)) {
+        // A disappearing HWND between discovery and mutation is not a failed
+        // appearance write. Retry when Explorer presents its next taskbar;
+        // do not undo our global ownership during that transition.
+        if (error_ == Error::Discover) return false;
         // An ordinary auto-hide request may be trying to restore visibility
         // from full hiding. That restore is already handled by ApplyVisibility.
-        return preferences.hideBehavior == HideBehavior::FullyHidden ? rollback(error_) : false;
+        return fullyHidden ? rollback(error_) : false;
     }
     hideApplied_ = true;
     return true;
@@ -207,7 +223,7 @@ void Controller::RepairOrphans() {
     if (p.enabled && p.autoHideTaskbar && p.hideBehavior == HideBehavior::FullyHidden) return;
     if (record_.hiddenTaskbars.empty() && !orphansRepaired_) { port_.RepairHidden(); orphansRepaired_ = true; }
 }
-bool Controller::ApplyVisibility(bool fullyHidden) {
+bool Controller::ApplyVisibility(bool fullyHidden, const std::vector<Visibility>& windows) {
     if (!fullyHidden) {
         bool ok = true;
         for (std::size_t i = 0; i < record_.hiddenTaskbars.size();) {
@@ -223,26 +239,26 @@ bool Controller::ApplyVisibility(bool fullyHidden) {
         if (ok && !orphansRepaired_) { port_.RepairHidden(); orphansRepaired_ = true; }
         return ok ? true : Fail(Error::Recovery);
     }
-    std::vector<Visibility> windows;
-    auto error = port_.ReadVisibility(windows);
-    if (error != Error::None) return Fail(error);
     auto next = record_;
-    for (auto it = next.hiddenTaskbars.begin(); it != next.hiddenTaskbars.end();) {
-        bool found = false;
-        for (const auto& window : windows) if (SameTarget(*it, window)) { found = true; break; }
-        if (found) ++it; else it = next.hiddenTaskbars.erase(it);
-    }
-    bool changed = next.hiddenTaskbars.size() != record_.hiddenTaskbars.size();
+    next.hiddenTaskbars.clear();
     for (const auto& window : windows) {
-        bool found = false;
-        for (const auto& original : next.hiddenTaskbars) if (SameTarget(original, window)) { found = true; break; }
-        if (!found) { next.hiddenTaskbars.push_back(window); changed = true; }
+        const auto original = std::find_if(record_.hiddenTaskbars.begin(), record_.hiddenTaskbars.end(),
+            [&](const Visibility& value) { return SameTarget(value, window); });
+        next.hiddenTaskbars.push_back(original == record_.hiddenTaskbars.end() ? window : *original);
     }
+    for (const auto& original : record_.hiddenTaskbars) {
+        const bool found = std::any_of(windows.begin(), windows.end(),
+            [&](const Visibility& window) { return SameTarget(original, window); });
+        if (!found && !port_.VisibilityTargetGone(original)) next.hiddenTaskbars.push_back(original);
+    }
+    const bool changed = next.hiddenTaskbars.size() != record_.hiddenTaskbars.size() ||
+        !std::equal(next.hiddenTaskbars.begin(), next.hiddenTaskbars.end(), record_.hiddenTaskbars.begin(),
+            [](const Visibility& a, const Visibility& b) { return SameTarget(a, b); });
     if (changed && !Save(std::move(next))) return false;
     orphansRepaired_ = false;  // Repair again when full hiding later ends.
-    for (const auto& window : record_.hiddenTaskbars)
-        if ((error = port_.Hide(window)) != Error::None) return Fail(error);
-    return true;
+    for (const auto& window : windows)
+        if (const auto error = port_.Hide(window); error != Error::None) return Fail(error);
+    return record_.hiddenTaskbars.size() == windows.size() ? true : Fail(Error::Discover);
 }
 bool Controller::Tick() {
     if (loaded_ == LoadState::Failed) return Fail(Error::Load);
