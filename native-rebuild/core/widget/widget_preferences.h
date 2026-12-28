@@ -21,6 +21,10 @@ bool Valid(const Preferences&,Limits);
 Preferences Clamped(Preferences,Limits);
 int ScalePercent(const Preferences&,int defaultWidth);
 Preferences Scaled(Preferences,int percent,int defaultWidth,Limits);
+// Absolute percentage for a widget with a known, valid original shape.
+// Both axes use the same attainable scale, rather than the current aspect.
+struct SizeBasis {int width,height;};
+Preferences Scaled(Preferences,int percent,SizeBasis original,Limits);
 bool Decode(const std::string&,Preferences&,Limits);
 bool Encode(const Preferences&,std::string&,Limits);
 }

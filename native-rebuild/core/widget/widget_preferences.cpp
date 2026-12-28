@@ -29,6 +29,17 @@ Preferences Scaled(Preferences value,int percent,int defaultWidth,Limits limits)
     value.height=std::clamp(static_cast<int>(std::lround(value.width*aspect)),limits.minHeight,limits.maxHeight);
     return value;
 }
+Preferences Scaled(Preferences value,int percent,SizeBasis original,Limits limits){
+    if(original.width<=0||original.height<=0||
+       original.width<limits.minWidth||original.width>limits.maxWidth||
+       original.height<limits.minHeight||original.height>limits.maxHeight)return value;
+    const double minimum=std::max(double(limits.minWidth)/original.width,double(limits.minHeight)/original.height);
+    const double maximum=std::min(double(limits.maxWidth)/original.width,double(limits.maxHeight)/original.height);
+    const double scale=std::clamp(std::clamp(percent,MinScalePercent,MaxScalePercent)/100.0,minimum,maximum);
+    value.width=std::clamp(static_cast<int>(std::lround(original.width*scale)),limits.minWidth,limits.maxWidth);
+    value.height=std::clamp(static_cast<int>(std::lround(original.height*scale)),limits.minHeight,limits.maxHeight);
+    return value;
+}
 bool Decode(const std::string& input,Preferences& out,Limits limits){
     if(input.size()>8192)return false;
     settings::Reader reader(input);auto p=Defaults(limits);unsigned seen=0;

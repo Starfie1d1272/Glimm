@@ -60,7 +60,7 @@ jobs:
                 $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/dock/|core/dock/|apps/shell/(dock_session\.cpp|top_bar_session\.(cpp|h))$|platform/windows/control_center/|platform/windows/menu_bar/|platform/windows/widget_ui/(desktop_context|desktop_level|window_layer_policy)\.h$|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|platform/windows/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_(icon_host|icons|desktop|model|session)|window_layer_policy|dynamic_island|dock_(application_layer|model|interaction|context_menu)|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)' }).Count -gt 0
                 $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons|diagnostics)/|apps/shell/(self_check|diagnostic_operations|taskbar_session)\.cpp$|tests/unit/(taskbar_.*|desktop_icons_.*|diagnostic_report)_test\.cpp$)' }).Count -gt 0
                 $installSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(packaging/|apps/setup-shutdown/|apps/shell/(desktop_application|application_settings_session)\.cpp$|platform/windows/(installer_shutdown\.|product_identity\.h$|application_settings/|shell_activation\.|local_settings_file_store\.)|core/application_settings/|tests/(scripts/glimm-installer-smoke\.ps1$|unit/installer_shutdown_test\.cpp$)))' }).Count -gt 0
-                $performanceSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|tests/unit/performance_runtime_test\.cpp$))' }).Count -gt 0
+                $performanceSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|core/widget/widget_preferences\.(cpp|h)$|tests/unit/performance_(runtime|session)_test\.cpp$))' }).Count -gt 0
                 $glassSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(material/|widget_ui/|calendar/|clock/|countdown/|performance/|pomodoro/|weather/|music_desktop_controls\.cpp$)|core/calendar/|apps/shell/(countdown|performance|pomodoro)_session\.cpp$|tests/unit/(calendar_.*|native_calendar_window|material_studio_shader|weather_view|music_desktop_controls)_test\.cpp$|tests/unit/widget_live_ink_probe\.cpp$)' }).Count -gt 0
               }
             }
@@ -129,7 +129,7 @@ jobs:
           }
           if ($env:RUN_PERFORMANCE_FIXTURE -eq 'true') {
             @'
-          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-performance-runtime-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-performance-runtime-test lume-performance-session-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           if ($env:RUN_GLASS_FIXTURES -eq 'true') {
@@ -215,12 +215,12 @@ jobs:
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime)|diagnostic-report)-test$'
           exit $LASTEXITCODE
-      - name: Check native performance runtime sampling
+      - name: Check native performance sampling and session preferences
         if: steps.fixtures.outputs.performance_selected == 'true'
         shell: pwsh
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
-          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-performance-runtime-test$'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-performance-(runtime|session)-test$'
           exit $LASTEXITCODE
       - name: Verify local glass sample and persisted foreground contracts
         if: steps.fixtures.outputs.glass_selected == 'true'

@@ -86,6 +86,21 @@ test('性能设置保留材质和错误恢复，主开关仅在卡片显示确�
   assert.equal(performanceNotice(state,{hasInlineStatus:true}),null);
   assert.doesNotMatch(performancePage(state,'details'),/data-action="performance-toggle"/);
 });
+test('performance size controls reflect the attainable range and allow reapplying a hand-resized shape',()=>{
+  for(const [fields,min,max,reapply] of [
+    [{style:'1',width:400,height:280},80,180,true],
+    [{style:'1',width:400,height:190},80,180,false],
+    [{style:'3',width:190,height:190},80,300,false]
+  ]) {
+    const html=performancePage(reduce(initialState(),{type:'host',message:message(fields)}));
+    const slider=html.match(/<input id="performance-size"[^>]*>/)[0];
+    const number=html.match(/<input class="setting-number" id="performance-size-number"[^>]*>/)[0];
+    assert.match(slider,new RegExp('min="'+min+'" max="'+max+'"'));
+    assert.match(number,new RegExp('min="'+min+'" max="'+max+'"'));
+    assert.equal(slider.includes('data-reapply'),reapply);
+    assert.match(slider,/data-confirmed="100"/);
+  }
+});
 test('legacy resource snapshots do not restore the removed settings overview',()=>{
   const snapshot=resourceMessage({
     processes:[
