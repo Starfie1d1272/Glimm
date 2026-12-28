@@ -31,25 +31,30 @@ jobs:
         shell: pwsh
         run: |
           $selected = $env:GITHUB_REF -eq 'refs/heads/main'
+          $shellSelected = $selected
           if (!$selected) {
             # Compare the whole push, not just its last commit. Only fetch the
             # previous tip when the shallow checkout is missing it.
             $before = (Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json).before
             if ($before -notmatch '^[a-f0-9]{40}$' -or $before -match '^0+$') {
               $selected = $true
+              $shellSelected = $true
             } else {
               git cat-file -e "$before^{commit}" 2>$null
               if ($LASTEXITCODE -ne 0) { git fetch --no-tags --depth=1 origin $before }
               if ($LASTEXITCODE -ne 0) {
                 $selected = $true
+                $shellSelected = $true
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session)_test\.cpp$)' }).Count -gt 0
+                $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
               }
             }
           }
           "selected=$($selected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "shell_selected=$($shellSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned CMake and Ninja
         shell: pwsh
         run: |
@@ -75,6 +80,7 @@ jobs:
         shell: pwsh
         env:
           RUN_PREVIEW_FIXTURES: ${{ steps.fixtures.outputs.selected }}
+          RUN_SHELL_FIXTURES: ${{ steps.fixtures.outputs.shell_selected }}
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -91,6 +97,11 @@ jobs:
           if ($env:RUN_PREVIEW_FIXTURES -eq 'true') {
             @'
           "%GLIMM_CMAKE%" --build --preset windows-release --target lume-organizer-icon-host-test lume-window-layer-policy-test lume-control-center-native-test lume-dock-application-layer-test lume-organizer-model-test lume-organizer-session-test || exit /b 1
+          '@ | Add-Content $build -Encoding ascii
+          }
+          if ($env:RUN_SHELL_FIXTURES -eq 'true') {
+            @'
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-desktop-icons-windows-test lume-desktop-icons-runtime-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           & $build
@@ -113,6 +124,13 @@ jobs:
         shell: pwsh
         run: |
           & ../build-artifacts/native-rebuild/release/lume-organizer-session-test.exe --return-organizer-drop
+          exit $LASTEXITCODE
+      - name: Check Explorer ownership and recovery on private fixtures
+        if: steps.fixtures.outputs.shell_selected == 'true'
+        shell: pwsh
+        run: |
+          $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime))-test$'
           exit $LASTEXITCODE
       - name: Stage Windows preview
         shell: pwsh
