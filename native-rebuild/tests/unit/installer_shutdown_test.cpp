@@ -151,6 +151,30 @@ void Scenarios(const fs::path& self, const fs::path& helper, const fs::path& roo
         Check(GetTickCount64() - started < 1800, "fallback shares one deadline instead of waiting per process");
         Check(otherShell.Live() && otherPlayer.Live(), "fallback does not terminate other Lume or mpv");
     }
+    CopyFixture(self, target / L"Glimm.exe");
+    CopyFixture(self, root / L"other Glimm" / L"Glimm.exe");
+    Child otherGlimm;
+    otherGlimm.Start(root / L"other Glimm" / L"Glimm.exe", L"--fixture stubborn " + Quoted(root / L"other-glimm.ready"));
+    Check(Ready(root / L"other-glimm.ready"), "foreign Glimm fixture ready");
+    {
+        Child shell;
+        const auto marker = root / L"glimm-ready";
+        shell.Start(target / L"Glimm.exe", L"--fixture legacy " + Quoted(marker));
+        Check(Ready(marker), "owned Glimm fixture ready");
+        Check(StopInstalledLume(target, {1200, 1000}, InstallProduct::Glimm) == InstallShutdownResult::Stopped,
+            "Glimm exits through the retained native loop");
+        Check(!shell.Live() && fs::exists(marker.wstring() + L".clean"), "Glimm completed graceful cleanup");
+    }
+    {
+        Child shell;
+        const auto marker = root / L"glimm-stubborn";
+        shell.Start(target / L"Glimm.exe", L"--fixture stubborn " + Quoted(marker));
+        Check(Ready(marker), "unresponsive Glimm fixture ready");
+        Check(StopInstalledLume(target, {300, 1000}, InstallProduct::Glimm) == InstallShutdownResult::Failed,
+            "unresponsive Glimm aborts upgrade instead of forcing exit");
+        Check(shell.Live(), "unresponsive Glimm was not terminated");
+    }
+    Check(otherGlimm.Live() && otherShell.Live() && otherPlayer.Live(), "Glimm shutdown preserves unrelated instances");
     Check(StopInstalledLume(target) == InstallShutdownResult::Stopped, "repeat shutdown is idempotent");
     Check(StopInstalledLume(root / L"not-created") == InstallShutdownResult::Stopped, "first installation has no previous process");
     for (const auto& missing : {root / L"new Lume", root / L"new parent" / L"Lume \u6d4b\u8bd5"}) {
