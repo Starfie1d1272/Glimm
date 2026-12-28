@@ -64,6 +64,9 @@ struct Subtask {
 inline bool operator==(const Subtask &a, const Subtask &b) noexcept {
     return a.id == b.id && a.title == b.title && a.completed == b.completed;
 }
+// Quadrant model adapted from Lume v1.2.0 (AGPL-3.0); independent of the colour tag.
+inline constexpr int DefaultQuadrant = 4;
+constexpr bool ValidQuadrant(std::int64_t value) noexcept { return value >= 1 && value <= 4; }
 struct TaskView {
     std::string id, title, notes;
     bool completed = false;
@@ -79,6 +82,7 @@ struct TaskView {
     bool projected = false;
     Millis createdAt = 0, updatedAt = 0;
     std::int64_t revision = 0;
+    int quadrant = DefaultQuadrant;
 };
 struct TaskPatch {
     std::optional<std::string> title, notes;
@@ -91,6 +95,7 @@ struct TaskPatch {
     std::optional<std::optional<Recurrence>> recurrence;
     // Omit to preserve; at most 100 steps, titles 1..500 UTF-16 units, unique ids.
     std::optional<std::vector<Subtask>> subtasks;
+    std::optional<int> quadrant;
 };
 struct Scope {
     std::string accountKey;

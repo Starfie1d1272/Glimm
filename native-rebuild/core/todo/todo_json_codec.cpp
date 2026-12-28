@@ -163,6 +163,12 @@ Error ReadTask(const Json &source, TaskRecord &task, const ILocalTimePort &port)
     if (source.contains("revision") &&
         (!Integer(source["revision"], task.view.revision) || task.view.revision < 0))
         return Error::InvalidTask;
+    if (const auto field = source.find("quadrant"); field != source.end()) {
+        Millis quadrant = 0;
+        if (!field->is_number_integer() || !Integer(*field, quadrant) || !ValidQuadrant(quadrant))
+            return Error::InvalidTask;
+        task.view.quadrant = static_cast<int>(quadrant);
+    }
     if (source.contains("tags")) {
         if (!source["tags"].is_array() || source["tags"].size() > 30)
             return Error::LimitExceeded;
@@ -199,7 +205,7 @@ Error ReadTask(const Json &source, TaskRecord &task, const ILocalTimePort &port)
         }
     auto metadata = source;
     for (const char *key : {"id", "title", "notes", "status", "dueAt", "reminderAt", "deletedAt",
-                            "completedAt", "createdAt", "updatedAt", "revision", "tags", "sortKey"})
+                            "completedAt", "createdAt", "updatedAt", "revision", "tags", "sortKey", "quadrant"})
         metadata.erase(key);
     task.preservedJson = metadata.dump();
     RefreshView(task, port);
@@ -225,6 +231,7 @@ Json WriteTask(const TaskRecord &task) {
     value["updatedAt"] = t.updatedAt;
     value["revision"] = t.revision;
     value["tags"] = task.tags;
+    if (t.quadrant != DefaultQuadrant) value["quadrant"] = t.quadrant;
     if (!value.contains("sortKey"))
         value["sortKey"] = task.sortKey;
     if (!value.contains("priority"))

@@ -30,7 +30,7 @@ constexpr COLORREF kPaper=RGB(28,28,32),kInput=RGB(38,38,43),kBorder=RGB(51,51,5
 enum Id { Title=101, Notes=105, SaveButton=106, CancelButton, CloseButton,
     Pending=110, Complete, AllDay, Timed, Date, Days, LessDays, MoreDays,
     Reminder, Repeat, More, StepInput, AddStep, DeleteButton, StartTime, EndTime,
-    Today, Tomorrow, Weekend, Monday, ColorFirst=140, CountdownText=160, CountdownBackground=180, CountUp=182, CountDown=183, StepFirst=1000 };
+    Today, Tomorrow, Weekend, Monday, ColorFirst=140, CountdownText=160, CountdownBackground=180, CountUp=182, CountDown=183, Quadrant=184, StepFirst=1000 };
 constexpr std::array<const char*,6> kColorNames{"none","red","orange","yellow","green","blue"};
 constexpr COLORREF kColors[]{CLR_INVALID,RGB(255,105,97),RGB(255,163,72),RGB(245,214,92),RGB(107,216,155),RGB(101,180,255)};
 constexpr std::array<const char*,5> kRepeats{"none","daily","weekdays","weekly","monthly"};
@@ -119,8 +119,9 @@ struct TodoSheetWindow::Impl : std::enable_shared_from_this<Impl> {
         const auto today=TodayDate();auto day=today;
         if(seed.patch.schedule)if(const auto start=time->ToLocal(seed.patch.schedule->startAt))day=start->date;
         draft=existing?todo::SheetRow(*existing,*time):Json{{"id",""},{"title",""},{"notes",""},
-            {"completed",false},{"color","none"},{"date",todo::SheetDate(day)},{"allDay",true},{"days",1},
+            {"completed",false},{"color","none"},{"quadrant",todo::DefaultQuadrant},{"date",todo::SheetDate(day)},{"allDay",true},{"days",1},
             {"time","09:00"},{"end","10:00"},{"reminder",-1},{"frequency","none"},{"subtasks",Json::array()}};
+        if(!existing&&seed.patch.quadrant)draft["quadrant"]=*seed.patch.quadrant;
         if(draft["date"]=="")draft["date"]=todo::SheetDate(day);
         if(draft["time"]=="")draft["time"]="09:00";
         if(draft["end"]=="")draft["end"]="10:00";
@@ -221,7 +222,11 @@ struct TodoSheetWindow::Impl : std::enable_shared_from_this<Impl> {
         const wchar_t* repeatEn[]{L"Never",L"Every day",L"Weekdays",L"Every week",L"Every month"};
         for(int i=0;i<5;++i){choices[Repeat].push_back(en?repeatEn[i]:repeatZh[i]);if(draft["frequency"]==kRepeats[i])selections[Repeat]=i;}
         SelectorText(Reminder);SelectorText(Repeat);
-        Button(More,T(L"更多选项 · 子任务与备注",L"More options · sub-steps and notes"));
+        Button(More,T(L"更多选项 · 四象限与详情",L"More options · quadrant and details"));
+        Button(Quadrant,L"");SetWindowSubclass(Get(Quadrant),SelectorProc,2,reinterpret_cast<DWORD_PTR>(this));
+        choices[Quadrant]={T(L"重要且紧急",L"Important & urgent"),T(L"重要不紧急",L"Important, not urgent"),
+            T(L"紧急不重要",L"Urgent, not important"),T(L"不重要不紧急",L"Neither")};
+        selections[Quadrant]=draft.value("quadrant",todo::DefaultQuadrant)-1;SelectorText(Quadrant);
         for(const auto& step:draft["subtasks"])AddStepRow(step);
         Add(StepInput,L"EDIT",L"",ES_AUTOHSCROLL);SendMessageW(Get(StepInput),EM_SETLIMITTEXT,500,0);
         SendMessageW(Get(StepInput),EM_SETCUEBANNER,FALSE,reinterpret_cast<LPARAM>(en?L"Add a sub-step, then press Enter":L"添加子任务，按回车确认"));
@@ -282,6 +287,8 @@ struct TodoSheetWindow::Impl : std::enable_shared_from_this<Impl> {
             LabelAt(T(L"提醒",L"Reminder"),y,0,half);LabelAt(T(L"重复",L"Repeat"),y,half+14,half);y+=24;
             Move(Get(Reminder),{0,y,half,42});Move(Get(Repeat),{half+14,y,half,42});y+=58;
             moreLine=y;Move(Get(More),{-8,y+15,inner+16,36});y+=65;
+            if(more){LabelAt(T(L"四象限",L"Quadrant"),y);y+=24;}
+            Move(Get(Quadrant),{0,y,inner,42},more);if(more)y+=58;
             if(more){LabelAt(T(L"子任务",L"Sub-steps"),y);y+=24;}
             for(auto& step:steps){Move(step.check,{0,y,28,34},more);edit(GetDlgCtrlID(step.title),{36,y,inner-72,34},more);Move(step.remove,{inner-28,y,28,34},more);if(more)y+=42;}
             edit(StepInput,{0,y,inner-76,42},more);Move(Get(AddStep),{inner-68,y,68,42},more);
@@ -324,6 +331,7 @@ struct TodoSheetWindow::Impl : std::enable_shared_from_this<Impl> {
         const auto reminder=SendMessageW(Get(Reminder),CB_GETCURSEL,0,0),repeat=SendMessageW(Get(Repeat),CB_GETCURSEL,0,0);
         if(reminder>=0&&reminder<9)fields["reminder"]=kReminders[static_cast<std::size_t>(reminder)];
         if(repeat>=0&&repeat<5)fields["frequency"]=kRepeats[static_cast<std::size_t>(repeat)];
+        fields["quadrant"]=selections[Quadrant]+1;
         fields["subtasks"]=Json::array();
         for(const auto& step:steps)fields["subtasks"].push_back({{"id",step.id},{"title",todo_ui::Utf8(todo_ui::Text(step.title))},{"completed",step.completed}});
         return fields;
@@ -365,6 +373,7 @@ struct TodoSheetWindow::Impl : std::enable_shared_from_this<Impl> {
         Json patch=Json::object();
         for(const auto* key:{"title","notes","color","frequency","subtasks"})
             if(!existing||fields[key]!=original[key])patch[key]=fields[key];
+        if(!countdown&&(existing?fields["quadrant"]!=original["quadrant"]:fields["quadrant"]!=todo::DefaultQuadrant))patch["quadrant"]=fields["quadrant"];
         if(countdownAppearance&&originalAppearance&&
             (countdownAppearance->textColor!=originalAppearance->textColor||
              countdownAppearance->backgroundColor!=originalAppearance->backgroundColor||
@@ -541,7 +550,7 @@ struct TodoSheetWindow::Impl : std::enable_shared_from_this<Impl> {
         else if(id>=Today&&id<=Monday){Round(dc,{0,0,w,h},dpi,15,down?RGB(56,56,61):RGB(44,44,48));color=kDim;}
         else if(id==More){
             Icon(dc,More,{8,(h-16)/2,16,16},dpi,kDim);Text(dc,T(L"更多选项",L"More options"),{32,0,w-180,h},dpi,13,kText,DT_LEFT,FW_SEMIBOLD);
-            Text(dc,T(L"子任务与备注",L"Sub-steps and notes"),{w-176,0,148,h},dpi,12,kFaint,DT_RIGHT);Text(dc,more?L"⌃":L"⌄",{w-24,0,16,h},dpi,14,kFaint,DT_CENTER);return;
+            Text(dc,T(L"四象限与详情",L"Quadrant and details"),{w-176,0,148,h},dpi,12,kFaint,DT_RIGHT);Text(dc,more?L"⌃":L"⌄",{w-24,0,16,h},dpi,14,kFaint,DT_CENTER);return;
         }
         else if(id==DeleteButton)color=RGB(255,105,97);
         Text(dc,text,{0,0,w,h},dpi,id>=Today&&id<=Monday?12.f:13.f,color,DT_CENTER);

@@ -179,6 +179,19 @@ test('shared to-do board in the island and to-do list pages',{
         await tab.locator('[data-tb-search]').fill(language==='en'?'bank':'银行');
         await tab.waitForFunction(()=>document.querySelectorAll('[data-tb-card]').length===1);
         assert.equal(await board.locator('[data-tb-card]').count(),1);
+        // Optional matrix in both pages uses the same tasks and dates as the timeline.
+        await tab.locator('[data-tb-search]').fill('');
+        await board.locator('[data-tb-view]').click();
+        assert.equal(await board.locator('[data-tb-column]').count(),4);
+        assert.equal(await board.locator('[data-tb-column="q4"] [data-tb-card]').count(),
+          await tab.evaluate(()=>window.todoFixture.tasks().filter(task=>!task.completed).length),'legacy tasks default to quadrant four');
+        await board.locator('[data-tb-card="d"]').dragTo(board.locator('[data-tb-drop="q1"]'));
+        await tab.waitForFunction(()=>window.todoFixture.tasks().find(task=>task.id==='d').quadrant===1);
+        await board.locator('[data-tb-column="q1"] [data-tb-card="d"]').waitFor({state:"visible"});
+        assert.deepEqual(await tab.evaluate(()=>{const {quadrant,date,color}=window.todoFixture.tasks().find(task=>task.id==='d');return {quadrant,date,color};}),
+          {quadrant:1,date:'2026-11-06',color:'blue'},'drag changes priority, not schedule or colour');
+        await board.locator('[data-tb-view]').click();
+        assert.equal(await board.locator('[data-tb-column="later"] [data-tb-card="d"]').count(),1,'original view remains intact');
         assert.equal(await tab.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'no horizontal page overflow');
         assert.deepEqual(errors,[]);
       }finally{await tab.close();}

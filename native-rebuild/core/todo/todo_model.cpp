@@ -268,6 +268,10 @@ Error ApplyPatch(TaskRecord &target, const TaskPatch &patch, bool creating, cons
         task.view.color = *patch.color;
         ReplaceTag(task.tags, colorPrefix, *patch.color == Color::None ? "" : name);
     }
+    if (patch.quadrant) {
+        if (!ValidQuadrant(*patch.quadrant)) return Error::InvalidTask;
+        task.view.quadrant = *patch.quadrant;
+    }
     if (patch.reminder) {
         const auto reminder = *patch.reminder;
         if (reminder.kind == ReminderKind::None)
