@@ -1658,9 +1658,13 @@ struct DockSession::Impl {
         if (!running) diag::Log("dock","top status bar unavailable");
     }
     void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}, std::size_t displayed = DockWindow::None) {
-        if (displayed==DockWindow::None) displayed=index;
         if (index >= items.size()) return;
         const auto item = items[index];
+        if (displayed == DockWindow::None) {
+            for (std::size_t i = 0; const auto candidate = ActiveDock().ItemAt(i); ++i) {
+                if (dock::MotionKey(*candidate) == dock::MotionKey(item)) { displayed = i; break; }
+            }
+        }
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
@@ -1678,7 +1682,7 @@ struct DockSession::Impl {
         case dock::Kind::StartMenu: OpenWindowsStart(false); return;
         case dock::Kind::Lume:
             launchpad.Hide();
-            ActiveDock().RecordAppClick(index, lumePath);
+            ActiveDock().RecordAppClick(displayed, lumePath, options.managerWindow ? options.managerWindow() : nullptr);
             if (openManager) openManager();
             return;
         case dock::Kind::Pinned: {
@@ -1690,8 +1694,8 @@ struct DockSession::Impl {
             }
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
                 !item.target.empty() ? item.target : item.path;
-            ActiveDock().RecordAppClick(index, target);
-            if (dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click, item.comparisonIdentity) ==
+            if (dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click, item.comparisonIdentity,
+                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, target, selected); }) ==
                 dock_sources::ActivationResult::NotFound) {
                 // Do not launch a second copy while the legacy pin is being
                 // resolved against the registered default shortcut.
@@ -1699,6 +1703,7 @@ struct DockSession::Impl {
                     SetTimer(helper, SettleTimer, 100, nullptr);
                     return;
                 }
+                ActiveDock().RecordAppClick(displayed, target);
                 if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
                 else OpenDesktopApplication(OrganizerWide(item.path));
             }
@@ -1707,17 +1712,20 @@ struct DockSession::Impl {
         }
         case dock::Kind::Running:
             launchpad.Hide();
-            ActiveDock().RecordAppClick(index, item.path);
             // A running entry only switches windows. A stale entry or a focus
             // refusal must never start another instance.
-            if (IsLumePath(item.path)) { if (openManager) openManager(); }
-            else dock_sources::ActivateProgram(item.path, AnimationEnabled(), item.appId, click, item.comparisonIdentity);
+            if (IsLumePath(item.path)) {
+                ActiveDock().RecordAppClick(displayed, item.path, options.managerWindow ? options.managerWindow() : nullptr);
+                if (openManager) openManager();
+            }
+            else dock_sources::ActivateProgram(item.path, AnimationEnabled(), item.appId, click, item.comparisonIdentity,
+                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, item.path, selected); });
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Window:
             launchpad.Hide();
-            ActiveDock().RecordAppClick(index, item.path);
-            dock_sources::ActivateWindow(item.window,AnimationEnabled(),click);
+            dock_sources::ActivateWindow(item.window,AnimationEnabled(),click,
+                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, item.path, selected); });
             SetTimer(helper, SettleTimer, 40, nullptr);
             return;
         case dock::Kind::Separator: return;

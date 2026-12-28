@@ -1,6 +1,7 @@
 #pragma once
 #include "core/dock/dock_model.h"
 #include <windows.h>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -49,18 +50,20 @@ enum class ActivationResult { NotFound, Confirmed, Requested, Denied };
 // The foreground state at both ends of a single physical Dock click. A
 // window brought forward in between must not be immediately minimized.
 struct ActivationClick { HWND pressed = nullptr, foreground = nullptr; };
+using ActivationAnchor = std::function<void(HWND)>;
 HWND MinimizeCandidate(HWND foreground, std::optional<DWORD> pressedAt = {});
 // Restores and focuses an existing window; a program already in front is
 // minimized, and one with several windows cycles to the next.
 ActivationResult ActivateProgram(const std::string& executable, bool animateActivation = false, std::string_view appId = {},
-                                 std::optional<ActivationClick> click = {}, std::string_view comparisonIdentity = {});
+                                 std::optional<ActivationClick> click = {}, std::string_view comparisonIdentity = {},
+                                 const ActivationAnchor& anchor = {});
 bool CloseProgram(const std::string& executable, std::string_view appId = {}, std::string_view comparisonIdentity = {});
 // Taskbar-style windows in first-seen order, each marked minimized or not.
 std::vector<dock::ProgramWindow> ProgramWindows();
 std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, std::string_view appId = {}, std::string_view comparisonIdentity = {});
 // Restores and focuses a window; a window already in front is minimized.
 ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation = false,
-                                std::optional<ActivationClick> click = {});
+                                std::optional<ActivationClick> click = {}, const ActivationAnchor& anchor = {});
 // Selecting a preview always restores/focuses; it never toggles minimization.
 ActivationResult FocusWindow(std::uint64_t handle);
 // True when `path` is the Recycle Bin, or a shortcut to it.

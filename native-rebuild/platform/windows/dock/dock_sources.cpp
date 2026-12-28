@@ -966,13 +966,14 @@ bool RequestRestore(HWND window) {
 // Use Windows' normal activation contract. It is allowed to refuse foreground
 // focus. Never join the application's input queue, move its window, change its
 // Z-order band or launch another instance to compensate for that refusal.
-ActivationResult BringForward(HWND window, bool animateActivation = false) {
+ActivationResult BringForward(HWND window, bool animateActivation = false, const ActivationAnchor& anchor = {}) {
     if (!IsWindow(window) || IsHungAppWindow(window)) return ActivationResult::Denied;
     HWND target = GetLastActivePopup(window);
     if (!target || !IsWindowVisible(target) || !IsWindowEnabled(target)) target = window;
     if (IsForegroundTarget(window, target)) return ActivationResult::Confirmed;
     if (IsHungAppWindow(target)) return ActivationResult::Denied;
     if (animateActivation) {
+        if (anchor) anchor(window);
         // Queue the existing animation notification before requesting restore.
         // Activation never depends on the animation acknowledging it.
         SendNotifyMessageW(window, dock_animation::ActivatedMessage(), 0, 0);
@@ -1007,21 +1008,23 @@ ActivationResult FocusWindow(std::uint64_t handle) {
     return IsWindow(window) ? BringForward(window) : ActivationResult::NotFound;
 }
 
-ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation, std::optional<ActivationClick> click) {
+ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation, std::optional<ActivationClick> click,
+                                const ActivationAnchor& anchor) {
     const auto window = reinterpret_cast<HWND>(handle);
     if (!IsWindow(window)) return ActivationResult::NotFound;
     const HWND foreground = click ? click->foreground : GetForegroundWindow();
     if (!IsIconic(window) && foreground == window) {
         if (click && (click->pressed != window || GetForegroundWindow() != window))
-            return BringForward(window, animateActivation);
+            return BringForward(window, animateActivation, anchor);
         if (!MinimizeCandidate(window)) return ActivationResult::Confirmed;
         return MinimizeFromDock(window, animateActivation);
     }
-    return BringForward(window, animateActivation);
+    return BringForward(window, animateActivation, anchor);
 }
 
 ActivationResult ActivateProgram(const std::string& executable, bool animateActivation, std::string_view appId,
-                                 std::optional<ActivationClick> click, std::string_view comparisonIdentity) {
+                                 std::optional<ActivationClick> click, std::string_view comparisonIdentity,
+                                 const ActivationAnchor& anchor) {
     const auto key = dock::ProgramKey(executable, appId, PathKey, comparisonIdentity);
     std::vector<HWND> mine;
     for (const auto& window : Windows())
@@ -1032,7 +1035,7 @@ ActivationResult ActivateProgram(const std::string& executable, bool animateActi
     HWND target = mine.front();
     if (current != mine.end() && !IsIconic(foreground)) {
         if (click && (click->pressed != foreground || GetForegroundWindow() != foreground))
-            return BringForward(foreground, animateActivation);
+            return BringForward(foreground, animateActivation, anchor);
         if (!MinimizeCandidate(foreground)) return ActivationResult::Confirmed;
         if (mine.size() == 1) return MinimizeFromDock(foreground, animateActivation);
         // EnumWindows is top-down: the next window is the one behind the current.
@@ -1040,7 +1043,7 @@ ActivationResult ActivateProgram(const std::string& executable, bool animateActi
     }
     // Even if the matched HWND is gone by now, do not turn a failed switch
     // into another launch. Refresh will reconcile the actual inventory.
-    return BringForward(target, animateActivation);
+    return BringForward(target, animateActivation, anchor);
 }
 
 bool CloseProgram(const std::string& executable, std::string_view appId, std::string_view comparisonIdentity) {

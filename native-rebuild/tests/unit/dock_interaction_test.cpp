@@ -1,6 +1,7 @@
 // Regress the user-visible running Dock path, on a private desktop by default.
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_slots.h"
+#include "platform/windows/dock/dock_animation_targets.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include <windowsx.h>
 #include <objbase.h>
@@ -418,7 +419,92 @@ void Scenario(bool visual) {
     SetTimer(nullptr, 0, 30, ChooseFirst);
     Check(LumeWidgetMenu::ShowDockItem(dock.Handle(), {300, 300}, true, false, false, true) == 40,
         "pinned Dock menu starts with new collection instead of open location");
-    dock.Stop(); DestroyWindow(first); DestroyWindow(second); CoUninitialize();
+    dock.Stop();
+    // Same executable, distinct real HWNDs: a browser PWA and its sibling
+    // must not consume one another's click or use the generic browser tile.
+    const auto screen = MonitorFromWindow(first, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    Check(GetMonitorInfoW(screen, &info), "read anchor fixture monitor");
+    const RECT a{info.rcWork.right-170,info.rcWork.bottom-100,info.rcWork.right-110,info.rcWork.bottom-40};
+    const RECT b{a.right+10,a.top,a.right+70,a.bottom};
+    HWND tile=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+        L"STATIC",L"Dock anchor fixture",WS_POPUP|WS_VISIBLE,
+        a.left,a.top,b.right-a.left,a.bottom-a.top,nullptr,nullptr,wc.hInstance,nullptr);
+    Check(tile!=nullptr,"create private Dock anchor surface");
+    wchar_t exe[32768]{};
+    Check(GetModuleFileNameW(nullptr,exe,32768)!=0,"read fixture executable");
+    const auto program=dock_slots::ProgramKey(exe);
+    dock_animation::Targets table{};
+    table.icons=table.bar=HandleToLong(tile);
+    table.count=2;
+    table.slots[0]={dock_slots::ProgramSlot,dock_animation::RunningArea,program,a.left,a.top,a.right,a.bottom};
+    table.slots[1]={dock_slots::WindowSlot,0,reinterpret_cast<UINT_PTR>(second),b.left,b.top,b.right,b.bottom};
+    dock_animation::Publisher publisher;
+    publisher.Publish(screen,table);
+    dock_animation::Destination destination{};
+    // WindowFromPhysicalPoint can only observe the active desktop. Seed the
+    // fixture's own shared mapping exactly as a validated click publisher does.
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_WRITE,FALSE,
+        dock_animation::Mapping(screen,GetCurrentProcessId()).c_str());
+    auto* shared=mapping ? static_cast<dock_animation::Targets*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,
+        sizeof(dock_animation::Targets))) : nullptr;
+    Check(shared!=nullptr,"read private click fixture mapping");
+    const auto seedAnchorClick=[&](ULONGLONG window) {
+        shared->clickProgram=program; shared->clickWindow=window; shared->clickAppId=0;
+        shared->clickDestination={a,0}; shared->clickTime=GetTickCount();
+        InterlockedExchange(&shared->click,1);
+    };
+    seedAnchorClick(reinterpret_cast<UINT_PTR>(first));
+    Check(!dock_animation::Find(second,GetCurrentProcessId(),destination,true,true),
+          "same-executable sibling cannot consume another HWND's click");
+    Check(dock_animation::Find(first,GetCurrentProcessId(),destination,true,true) && EqualRect(&destination.rect,&a),
+          "actual clicked HWND still consumes its own anchor");
+    seedAnchorClick(0);
+    Check(!dock_animation::Find(second,GetCurrentProcessId(),destination,true,true),
+          "program-only stale click cannot steal a different exact PWA anchor");
+    Check(dock_animation::TargetPriority(table.slots[1],reinterpret_cast<UINT_PTR>(second),program) <
+          dock_animation::TargetPriority(table.slots[0],reinterpret_cast<UINT_PTR>(second),program),
+          "exact direct HWND takes precedence over generic running executable");
+    Check(dock_animation::Find(first,GetCurrentProcessId(),destination,true,true) && EqualRect(&destination.rect,&a),
+          "ordinary program-only launch still uses its clicked anchor");
+    // Cold PWA launch: a fresh hidden HWND has its own explicit window
+    // AppUserModelID. Recreate it, rather than restore either prior HWND.
+    const auto createPwa=[&](const wchar_t* id) {
+        HWND window=CreateWindowExW(0,wc.lpszClassName,L"Cold PWA",WS_OVERLAPPEDWINDOW,
+            100,100,620,360,nullptr,nullptr,wc.hInstance,nullptr);
+        Check(window && !IsWindowVisible(window),"new PWA is still before its first show");
+        if (id) {
+            IPropertyStore* properties=nullptr;
+            Check(SUCCEEDED(SHGetPropertyStoreForWindow(window,IID_PPV_ARGS(&properties))),"get real window property store");
+            PROPVARIANT value{}; value.vt=VT_LPWSTR; value.pwszVal=const_cast<wchar_t*>(id);
+            Check(SUCCEEDED(properties->SetValue(PKEY_AppUserModel_ID,value)) && SUCCEEDED(properties->Commit()),
+                  "set explicit AUMID before first show");
+            properties->Release();
+        }
+        return window;
+    };
+    constexpr auto pwaId=L"Fixture.Browser._crx_zashboard";
+    const HWND oldPwa=createPwa(pwaId);
+    DestroyWindow(oldPwa);
+    const HWND sibling=createPwa(L"Fixture.Browser._crx_other"), unknown=createPwa(nullptr), relaunched=createPwa(pwaId);
+    const auto appId=dock_animation::AppIdKey(pwaId);
+    Check(dock_animation::WindowAppId(relaunched)==appId,"real pre-show AUMID is available for recreated PWA");
+    table.count=3;
+    table.slots[2]={dock_animation::AppIdSlot,0,appId,b.left,b.top,b.right,b.bottom};
+    publisher.Publish(screen,table);
+    shared->clickWindow=0; shared->clickProgram=0; shared->clickAppId=appId;
+    shared->clickDestination={b,0}; shared->clickTime=GetTickCount(); InterlockedExchange(&shared->click,1);
+    Check(!dock_animation::Find(sibling,GetCurrentProcessId(),destination,true,true),"cold sibling AUMID cannot steal PWA click");
+    Check(!dock_animation::Find(unknown,GetCurrentProcessId(),destination,true,true),"no-ID window cannot steal PWA click");
+    Check(dock_animation::Find(relaunched,GetCurrentProcessId(),destination,true,true) && EqualRect(&destination.rect,&b),
+          "recreated PWA starts from its own explicit AUMID tile before showing");
+    Check(dock_animation::TargetPriority(table.slots[2],reinterpret_cast<UINT_PTR>(relaunched),program,appId) <
+          dock_animation::TargetPriority(table.slots[0],reinterpret_cast<UINT_PTR>(relaunched),program,appId),
+          "PWA AUMID anchor wins over browser process anchor");
+    DestroyWindow(relaunched); DestroyWindow(unknown); DestroyWindow(sibling);
+    UnmapViewOfFile(shared); CloseHandle(mapping);
+    publisher.Reset(); DestroyWindow(tile);
+    DestroyWindow(first); DestroyWindow(second); CoUninitialize();
     std::puts("PASS single/multiple previews, unified cards on a scaled left Dock, preview selection, gap transition, running reorder/refresh/cancel/identity, drag-out/back, section isolation, bottom menu actions");
 }
 }
