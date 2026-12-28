@@ -963,8 +963,7 @@ struct DockSession::Impl {
         RaiseDock(activeSlot, true);
     }
     bool FullscreenOnDisplay(const window_layer::Context& front, std::size_t slot) const {
-        return slot < projected.size() && std::any_of(front.fullscreen.begin(), front.fullscreen.end(),
-            [&](const RECT& bounds) { return window_layer::Intersects(bounds, projected[slot].bounds); });
+        return slot < projected.size() && window_layer::ToolbarFullscreenOn(projected[slot].bounds,front);
     }
     void ObserveFullscreenEdge(const window_layer::Context& front, bool protectDockEdge) {
         if (helper && topStatusBar.Running()) {
@@ -974,14 +973,15 @@ struct DockSession::Impl {
         }
         if (!helper || !edgeSummoned || fullscreenEdgeDismissQueued) return;
         const bool fullscreen = FullscreenOnDisplay(front, summonedSlot);
-        if (!protectDockEdge && (OwnsSummonedUi(front.foreground) || pendingMenu ||
+        const bool passive = summonedSlot < projected.size() && window_layer::PassiveFullscreenOn(projected[summonedSlot].bounds,front);
+        if (!passive && !protectDockEdge && (OwnsSummonedUi(front.foreground) || pendingMenu ||
             OwnsSummonedUi(GetCapture()) || IsTrayOverflow(front.foreground))) return;
         // An edge summon made over a windowed app must not carry its
         // topmost state into a newly entered fullscreen app.
         const bool withdraw = fullscreenEdgeForeground
             ? front.foreground != fullscreenEdgeForeground || !fullscreen
             : fullscreen;
-        if (protectDockEdge || withdraw) {
+        if (passive || protectDockEdge || withdraw) {
             // The shared foreground observer is running inside a layer
             // refresh: defer Z-order changes until that refresh returns.
             fullscreenEdgeDismissQueued = PostMessageW(helper, SummonedDockDismissed, 1, 0) != FALSE;
@@ -1005,7 +1005,7 @@ struct DockSession::Impl {
         const auto front = window_layer::ReadContext();
         const auto& display = projected[slot];
         const bool fullscreen = FullscreenOnDisplay(front, slot);
-        if (front.exclusive || (front.foreignForeground && options.configuredGame && options.configuredGame(front.foreground)) ||
+        if (front.exclusive || window_layer::PassiveFullscreenOn(display.bounds,front) || (front.foreignForeground && options.configuredGame && options.configuredGame(front.foreground)) ||
             (fullscreen && !FullscreenEdgeOptIn()) ||
             (!fullscreen && (!DockSummonEdge::AtEdge(cursor, display, prefs.edge) || gameIdle))) {
             CancelEdgeSummon();

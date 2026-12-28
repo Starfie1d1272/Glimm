@@ -295,9 +295,7 @@ struct TopStatusBar::Impl {
             // Reuse the shell's existing foreground observer; no second hook.
             const bool hide=context.allDisplays ||
                 (context.foreignForeground && window_layer::configuredGame && window_layer::configuredGame(context.foreground)) ||
-                std::any_of(context.fullscreen.begin(),context.fullscreen.end(),[&](const RECT& display){
-                    return window_layer::Intersects(display,bar->monitor.bounds);
-                });
+                window_layer::ToolbarFullscreenOn(bar->monitor.bounds,context);
             if (hide!=bar->hidden) {
                 bar->hidden=hide;
                 if (hide) { bar->pressed.reset();ShowWindow(bar->window,SW_HIDE);bar->appBar.Reset(); }
