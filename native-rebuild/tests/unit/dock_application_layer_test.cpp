@@ -479,9 +479,17 @@ int Scenario(bool toolbarOnly) {
         left.work=left.bounds;left.primary=true;left.device=L"fixture-left";
         right.bounds=info.rcWork;right.bounds.left=left.bounds.right;
         right.work=right.bounds;right.device=L"fixture-right";
-        unsigned clicks=0;
+        unsigned clicks=0,nativeReveals=0;
+        const auto firstArtwork=std::make_shared<WidgetBitmap>(WidgetBitmap{1,1,{0xff336699}});
+        const auto secondArtwork=std::make_shared<WidgetBitmap>(WidgetBitmap{1,1,{0xff993366}});
+        std::vector<control_center::PromotedTrayIcon> trayRows{{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};
+        std::vector<std::pair<std::wstring,bool>> trayClicks;
+        bool acceptTray=true;
         Check(status.Apply(GetModuleHandleW(nullptr),{left,right},true,false,
-              [&](TopStatusBar::Action,HWND,RECT){++clicks;},{}),"create optional native top status bars");
+              [&](TopStatusBar::Action action,HWND,RECT){++clicks;if(action==TopStatusBar::Action::NativeTray)++nativeReveals;},{},
+              [&](bool active){return control_center::PromotedTraySnapshot{active?trayRows:std::vector<control_center::PromotedTrayIcon>{},false};},
+              [&](const std::wstring& id,bool context){trayClicks.emplace_back(id,context);return acceptTray;}),
+              "create optional native top status bars with isolated tray icon source");
         status.Observe({});
         Check(status.Covers(left,TopStatusBar::Action::Tray)&&status.Covers(right,TopStatusBar::Action::Controls),
               "visible status controls cover each corresponding Dock display");
@@ -508,6 +516,27 @@ int Scenario(bool toolbarOnly) {
         SendMessageW(bar,WM_LBUTTONDOWN,0,MAKELPARAM(hit.x,hit.y));
         SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(hit.x,hit.y));
         Check(clicks==1,"a press and release in the same control activate once");
+        Check(status.Covers(left,TopStatusBar::Action::PromotedTray)&&!status.Covers(right,TopStatusBar::Action::PromotedTray),
+            "promoted tray icons belong to only the primary native bar");
+        const POINT firstTray{occupied.left+MulDiv(14,GetDpiForWindow(bar),96),hit.y};
+        const POINT secondTray{firstTray.x+MulDiv(28,GetDpiForWindow(bar),96),hit.y};
+        Check(PtInRegion(region,firstTray.x,firstTray.y)&&PtInRegion(region,secondTray.x,secondTray.y),
+            "both promoted app icons have real native hit targets");
+        const auto press=[&](POINT point,bool context){SendMessageW(bar,context?WM_RBUTTONDOWN:WM_LBUTTONDOWN,0,MAKELPARAM(point.x,point.y));};
+        const auto release=[&](POINT point,bool context){SendMessageW(bar,context?WM_RBUTTONUP:WM_LBUTTONUP,0,MAKELPARAM(point.x,point.y));};
+        press(firstTray,false);release(firstTray,false);
+        press(secondTray,true);release(secondTray,true);
+        Check(trayClicks==std::vector<std::pair<std::wstring,bool>>{{L"fixture-a",false},{L"fixture-b",true}},
+            "each promoted icon sends its own identity and left/right action");
+        press(firstTray,false);release(secondTray,false);
+        Check(trayClicks.size()==2,"press and release on different promoted icons never dispatches");
+        acceptTray=false;press(firstTray,true);release(firstTray,true);acceptTray=true;
+        Check(nativeReveals==1,"unavailable native icon action exposes complete native tray");
+        press(firstTray,false);trayRows.erase(trayRows.begin());SendMessageW(bar,WM_TIMER,1,0);release(firstTray,false);
+        Check(trayClicks.size()==3,"removed or shifted icon cannot receive a stale press");
+        trayRows.clear();SendMessageW(bar,WM_TIMER,1,0);
+        Check(!status.Covers(left,TopStatusBar::Action::PromotedTray)&&status.Covers(left,TopStatusBar::Action::Tray),
+            "empty live projection removes app targets without losing native overflow");
         const auto island=Window(L"GlimmIslandLayoutFixture",screen0);
         island_layout::Publish(island,screen0);
         Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y)&&

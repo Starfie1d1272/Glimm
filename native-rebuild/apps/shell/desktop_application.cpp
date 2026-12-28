@@ -509,6 +509,7 @@ struct DesktopApplication::State {
                 value.animationScope=AnimationScope(this->options);
                 value.managerWindow=[this]{return window.Handle();};
                 value.configuredGame=[this](HWND foreground){return gamePolicy.IsConfiguredGame(foreground);};
+                value.revealNativeTray=[this]{return !this->options.verification&&taskbar.RevealForTray();};
                 if(!value.nowPlaying)value.nowPlaying=[this]{return NowPlayingCover();};return value;}(),
             Notifier(ManagerPage::Dock),
             [this]{Open(ManagerPage::Home);},[this]{Open(ManagerPage::Dock);},[this]{return visible;}),

@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/windows/display_monitors.h"
+#include "platform/windows/control_center/promoted_tray.h"
 #include <windows.h>
 #include <functional>
 #include <memory>
@@ -22,13 +23,15 @@ struct TopStatusLabels {
 // the optional per-display presentation and AppBar lifetime.
 class TopStatusBar final {
 public:
-    enum class Action { Controls, Tray, Input, Clock, Network, Volume, Battery };
+    enum class Action { Controls, Tray, Input, Clock, Network, Volume, Battery, PromotedTray, NativeTray };
     using Activate = std::function<void(Action, HWND, RECT)>;
     using Status = std::function<TopStatusLabels(HWND)>;
+    using TrayStatus=std::function<control_center::PromotedTraySnapshot(bool)>;
+    using TrayActivate=std::function<bool(const std::wstring&,bool)>;
     TopStatusBar();
     ~TopStatusBar();
     bool Apply(HINSTANCE, const std::vector<DisplayMonitor>&, bool reserve, bool systemEffects,
-               Activate, Status);
+               Activate, Status, TrayStatus={}, TrayActivate={});
     void Observe(const window_layer::Context&);
     void Stop();
     bool Running() const;

@@ -72,7 +72,7 @@ struct TopStatusBar::Impl {
         LayeredSurface surface;
         WindowsThemeColors theme;
         bool highContrast=false;
-        std::array<Ink,7> inkStyles{};
+        std::vector<Ink> inkStyles=std::vector<Ink>(7);
         void UpdateTheme() {
             theme=WindowsTheme();
             HIGHCONTRASTW contrast{sizeof(contrast)};
@@ -81,10 +81,11 @@ struct TopStatusBar::Impl {
             for(auto& ink:inkStyles)ink={!theme.dark,0};
             InvalidateRect(window,nullptr,FALSE);
         }
-        using Cell = std::pair<Action,RECT>;
-        std::array<Cell,7> candidates{},hits{};
-        std::array<std::wstring,7> texts{};
-        std::optional<Action> pressed;
+        struct Cell {Action first{};RECT second{};control_center::PromotedTrayIcon tray;};
+        std::vector<Cell> candidates=std::vector<Cell>(7),hits=std::vector<Cell>(7);
+        std::vector<std::wstring> texts=std::vector<std::wstring>(7);
+        struct Pressed {Action action;std::wstring id;bool context=false;};
+        std::optional<Pressed> pressed;
         bool regionReady=false;
         HFONT Font() const {
             return CreateFontW(-Px(12,Dpi()),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
@@ -98,10 +99,10 @@ struct TopStatusBar::Impl {
                 for (const auto& island:island_layout::rectangles)
                     if (window_layer::Intersects(screen,island.second)) { cell.second={};break; }
             }
-            bool same=regionReady;
+            bool same=regionReady&&next.size()==hits.size();
             for (std::size_t i=0;i<next.size()&&same;++i)
-                same=next[i].first==hits[i].first&&EqualRect(&next[i].second,&hits[i].second);
-            if (same) return true;
+                same=next[i].first==hits[i].first&&next[i].tray.id==hits[i].tray.id&&EqualRect(&next[i].second,&hits[i].second);
+            if (same) {hits=std::move(next);return true;}
             const auto region=CreateRectRgn(0,0,0,0);
             if (!region) return RegionFailed();
             for (const auto& cell:next) {
@@ -114,7 +115,7 @@ struct TopStatusBar::Impl {
             // The window region contains controls only. Blank space is
             // genuinely pass-through, including the Island's expanded area.
             if (!SetWindowRgn(window,region,TRUE)) { DeleteObject(region);return RegionFailed(); }
-            hits=next;regionReady=true;pressed.reset();
+            hits=std::move(next);inkStyles.resize(hits.size(),Ink{!theme.dark,0});regionReady=true;pressed.reset();
             InvalidateRect(window,nullptr,FALSE);
             return true;
         }
@@ -130,13 +131,14 @@ struct TopStatusBar::Impl {
             const auto& state=parent->labels;
             texts={parent->clock,L"",L"",parent->input.empty()?L"⋯":parent->input,L"",
                 state.batteryAvailable?std::to_wstring(state.batteryPercent)+L"%":L"",L""};
+            candidates.resize(7);
             constexpr std::array<Action,7> actions{Action::Clock,Action::Tray,Action::Controls,Action::Input,Action::Volume,Action::Battery,Action::Network};
             const std::array<bool,7> available{true,true,true,true,state.audioAvailable,state.batteryAvailable,state.networkAvailable};
             const LONG width=actual.right-actual.left,height=actual.bottom-actual.top;
             LONG right=width-Px(8,Dpi());
             const LONG leftLimit=width/2;
             for (std::size_t i=0;i<texts.size();++i) {
-                candidates[i]={actions[i],{}};
+                candidates[i]={actions[i],{}, {}};
                 if(!available[i])continue;
                 SIZE extent{};GetTextExtentPoint32W(dc,texts[i].c_str(),static_cast<int>(texts[i].size()),&extent);
                 const bool icon=actions[i]!=Action::Clock&&actions[i]!=Action::Input;
@@ -145,6 +147,18 @@ struct TopStatusBar::Impl {
                 const LONG left=std::max(leftLimit+minimumRemaining,right-desired);
                 if (left>=right||right-left<Px(22,Dpi())) continue;
                 candidates[i].second={left,0,right,height};right=left;
+            }
+            // One Explorer notification area, only on the primary display.
+            // Preserve the fixed controls and their hit targets; fill remaining
+            // space in native visual order. The chevron's right click always
+            // reaches the complete native tray if some cells cannot fit.
+            if(monitor.primary){
+                for(auto it=parent->trayIcons.rbegin();it!=parent->trayIcons.rend();++it){
+                    const LONG left=right-Px(28,Dpi());
+                    if(left<leftLimit)break;
+                    candidates.push_back({Action::PromotedTray,{left,0,right,height},*it});
+                    texts.push_back({});right=left;
+                }
             }
             if (old) SelectObject(dc,old);
             if (font) DeleteObject(font);
@@ -274,7 +288,9 @@ struct TopStatusBar::Impl {
                     opaque?theme.foreground:style.dark?0x16181cu:0xfafafau;
                 canvas.Rounded({left,top,width,height},0,highContrast?Rgb(GetSysColor(COLOR_WINDOW)):opaque?theme.background:0,opaque?1.f:1.f/255.f);
                 if(!opaque&&style.tint)canvas.Rounded({left+3,top+3,width-6,height-6},5,style.dark?0xffffff:0x000000,style.tint/100.f);
-                if(cell.first==Action::Clock||cell.first==Action::Input){
+                if(cell.first==Action::PromotedTray){
+                    if(cell.tray.artwork)canvas.ImageBitmap(cell.tray.artwork,{left+(width-16)/2,top+(height-16)/2,16,16});
+                }else if(cell.first==Action::Clock||cell.first==Action::Input){
                     canvas.Text(texts[i],{left+2,top,width-4,height},12,foreground,1,WidgetTextWeight::Medium,WidgetTextAlign::Center);
                 }else if(cell.first==Action::Battery&&!texts[i].empty()){
                     const float textWidth=canvas.MeasureText(texts[i],12,WidgetTextWeight::Medium)+2;
@@ -291,21 +307,25 @@ struct TopStatusBar::Impl {
             PAINTSTRUCT ps{};BeginPaint(window,&ps);EndPaint(window,&ps);
             if(regionReady&&!IsRectEmpty(&bounds))DrawSurface(bounds);
         }
-        void Press(POINT point) {
+        void Press(POINT point,bool context=false) {
             pressed.reset();
             for (const auto& entry:hits) if (PtInRect(&entry.second,point)) {
-                pressed=entry.first;
+                if(context&&entry.first!=Action::Tray&&entry.first!=Action::PromotedTray)return;
+                pressed=Pressed{entry.first,entry.tray.id,context};
                 TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,window,0};TrackMouseEvent(&leave);
                 break;
             }
         }
-        void Click(POINT point) {
+        void Click(POINT point,bool context=false) {
             const auto action=std::exchange(pressed,std::nullopt);
-            if (!action) return;
-            for (const auto& entry:hits) if (entry.first==*action && PtInRect(&entry.second,point)) {
+            if (!action||action->context!=context) return;
+            for (const auto& entry:hits) if (entry.first==action->action&&entry.tray.id==action->id&&PtInRect(&entry.second,point)) {
                 RECT anchor=entry.second;
                 MapWindowPoints(window,nullptr,reinterpret_cast<POINT*>(&anchor),2);
-                if (parent->activate) parent->activate(entry.first,window,anchor);
+                if(entry.first==Action::PromotedTray){
+                    if(parent->trayActivate&&parent->trayActivate(entry.tray.id,context))return;
+                    if(parent->activate)parent->activate(Action::NativeTray,window,anchor);
+                }else if(parent->activate)parent->activate(context?Action::NativeTray:entry.first,window,anchor);
                 return;
             }
         }
@@ -328,6 +348,8 @@ struct TopStatusBar::Impl {
             case WM_LBUTTONDOWN:self->Press({GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;
             case WM_MOUSELEAVE:case WM_CANCELMODE:case WM_CAPTURECHANGED:self->pressed.reset();return 0;
             case WM_LBUTTONUP:self->Click({GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;
+            case WM_RBUTTONDOWN:self->Press({GET_X_LPARAM(l),GET_Y_LPARAM(l)},true);return 0;
+            case WM_RBUTTONUP:self->Click({GET_X_LPARAM(l),GET_Y_LPARAM(l)},true);return 0;
             case WM_TIMER:if (w==StatusTimer) self->parent->ReadStatus();return 0;
             case WM_DPICHANGED:case WM_DISPLAYCHANGE:self->QueuePosition();return 0;
             case WM_SETTINGCHANGE:self->QueuePosition();self->UpdateTheme();return 0;
@@ -351,7 +373,8 @@ struct TopStatusBar::Impl {
     };
     std::vector<std::unique_ptr<Bar>> bars;
     bool reserve=false,effects=false;
-    Activate activate; Status status;
+    Activate activate; Status status;TrayStatus trayStatus;TrayActivate trayActivate;
+    std::vector<control_center::PromotedTrayIcon> trayIcons;
     HWND timer=nullptr;
     TopStatusLabels labels;
     std::wstring clock,input;
@@ -378,6 +401,7 @@ struct TopStatusBar::Impl {
     void Stop() {
         if (timer) KillTimer(timer,StatusTimer);
         timer=nullptr;
+        if(trayStatus)trayStatus(false);trayIcons.clear();
         island_layout::changed={};
         bars.clear();
     }
@@ -386,7 +410,13 @@ struct TopStatusBar::Impl {
         auto next=labels;
         try { if (status) next=status(timer); } catch (...) {}
         auto nextClock=ClockLabel(); auto nextInput=ReadInput();
-        if (!(next==labels) || nextClock!=clock || nextInput!=input) {
+        const bool trayDemand=std::any_of(bars.begin(),bars.end(),[](const auto& bar){return bar->monitor.primary&&!bar->hidden;});
+        control_center::PromotedTraySnapshot nextTray;
+        if(trayStatus)nextTray=trayStatus(trayDemand);
+        if(nextTray.revealNative&&activate)activate(Action::NativeTray,timer,{});
+        const bool trayChanged=trayIcons!=nextTray.icons;
+        if(trayChanged)trayIcons=std::move(nextTray.icons);
+        if (!(next==labels) || nextClock!=clock || nextInput!=input || trayChanged) {
             labels=std::move(next); clock=std::move(nextClock);input=std::move(nextInput);
             for (const auto& bar:bars) if (!bar->hidden && !bar->Layout(bar->bounds)) bar->QueuePosition();
         }
@@ -412,13 +442,14 @@ struct TopStatusBar::Impl {
             if (timer) KillTimer(timer,StatusTimer);
             timer=visible;
             if (timer) { SetTimer(timer,StatusTimer,1000,nullptr); ReadStatus(); }
+            else {if(trayStatus)trayStatus(false);trayIcons.clear();}
         }
     }
     bool Apply(HINSTANCE instance,const std::vector<DisplayMonitor>& screens,bool useReserve,bool systemEffects,
-               Activate a, Status s) {
+               Activate a, Status s,TrayStatus t,TrayActivate click) {
         bool same=bars.size()==screens.size();
         for (std::size_t i=0;same && i<screens.size();++i) same=bars[i]->window && IsWindow(bars[i]->window) && SameDisplay(bars[i]->monitor,screens[i]);
-        activate=std::move(a);status=std::move(s);
+        activate=std::move(a);status=std::move(s);trayStatus=std::move(t);trayActivate=std::move(click);
         if (same && reserve==useReserve && effects==systemEffects && !bars.empty()) return true;
         Stop();reserve=useReserve;effects=systemEffects;
         if (screens.empty()) return false;
@@ -446,7 +477,7 @@ struct TopStatusBar::Impl {
 TopStatusBar::TopStatusBar():impl_(std::make_unique<Impl>()){}
 TopStatusBar::~TopStatusBar(){Stop();}
 bool TopStatusBar::Apply(HINSTANCE instance,const std::vector<DisplayMonitor>& screens,bool reserve,bool effects,
-                         Activate a,Status s){return impl_->Apply(instance,screens,reserve,effects,std::move(a),std::move(s));}
+                         Activate a,Status s,TrayStatus t,TrayActivate click){return impl_->Apply(instance,screens,reserve,effects,std::move(a),std::move(s),std::move(t),std::move(click));}
 void TopStatusBar::Observe(const window_layer::Context& context){impl_->Observe(context);}
 void TopStatusBar::Stop(){impl_->Stop();}
 bool TopStatusBar::Running() const{return !impl_->bars.empty();}
