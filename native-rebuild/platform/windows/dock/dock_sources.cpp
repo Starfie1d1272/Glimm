@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <set>
 
@@ -86,7 +87,7 @@ std::wstring HostedSettings(HWND frame, DWORD hostPid, const std::wstring& appId
     }, reinterpret_cast<LPARAM>(&search));
     return search.found ? WindowsSettingsImage() : std::wstring{};
 }
-std::wstring Description(const std::wstring& path) {
+std::wstring VersionField(const std::wstring& path, std::initializer_list<const wchar_t*> fields) {
     DWORD ignored = 0;
     const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
     if (!size) return {};
@@ -96,7 +97,7 @@ std::wstring Description(const std::wstring& path) {
     UINT bytes = 0;
     if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&translations), &bytes) ||
         bytes < sizeof(Translation)) return {};
-    for (const auto* field : {L"FileDescription", L"ProductName"}) {
+    for (const auto* field : fields) {
         wchar_t query[96]{};
         swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\%s", translations[0].language, translations[0].codePage, field);
         wchar_t* value = nullptr;
@@ -105,6 +106,51 @@ std::wstring Description(const std::wstring& path) {
             return std::wstring(value, wcsnlen(value, length));
     }
     return {};
+}
+std::wstring Description(const std::wstring& path) {
+    return VersionField(path, {L"FileDescription", L"ProductName"});
+}
+// Browser hosts can publish several independent apps; only the ordinary
+// browser's exact generic AUMID may use its executable as fallback artwork.
+bool AllowsExecutableArtwork(std::string_view executable, std::string_view appId) {
+    const auto file = std::filesystem::path(OrganizerWide(executable)).filename().wstring();
+    auto id = OrganizerWide(appId);
+    std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    if (id.find(L"._crx_") != id.npos || id.find(L"._app_") != id.npos) return false;
+    if (_wcsicmp(file.c_str(), L"chrome.exe") == 0) return id == L"chrome";
+    if (_wcsicmp(file.c_str(), L"msedge.exe") == 0) return id == L"msedge";
+    for (const auto* browser : {L"chrome_proxy.exe", L"msedge_proxy.exe", L"brave.exe", L"brave_proxy.exe",
+                                L"vivaldi.exe", L"opera.exe", L"opera_gx.exe", L"firefox.exe", L"chromium.exe",
+                                L"arc.exe", L"thorium.exe", L"browser.exe", L"yandex.exe"})
+        if (_wcsicmp(file.c_str(), browser) == 0) return false;
+    return true;
+}
+std::string ResolveRelaunchExecutable(std::wstring path, const std::wstring& process) {
+    // A window's relaunch command is artwork evidence only: one local EXE,
+    // no arguments, same vendor and install tree. Never execute this value.
+    if (path.size() > 2 && path.front() == L'"' && path.back() == L'"') path = path.substr(1, path.size() - 2);
+    if (path.find(L'"') != std::wstring::npos) return {};
+    const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(path));
+    if (!normalized) return {};
+    path = OrganizerWide(*normalized);
+    const auto candidate = std::filesystem::path(path);
+    if (_wcsicmp(candidate.extension().c_str(), L".exe") != 0 || GetDriveTypeW(candidate.root_path().c_str()) != DRIVE_FIXED) return {};
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
+    const auto folder = candidate.parent_path().wstring();
+    if (folder.size() < 4 || process.size() <= folder.size() || process[folder.size()] != L'\\' ||
+        _wcsnicmp(process.c_str(), folder.c_str(), folder.size()) != 0) return {};
+    const auto company = VersionField(path, {L"CompanyName"});
+    const auto processCompany = VersionField(process, {L"CompanyName"});
+    if (company.empty() || processCompany.empty() || _wcsicmp(company.c_str(), processCompany.c_str()) != 0) return {};
+    return *normalized;
+}
+std::string RelaunchExecutable(const std::wstring& command, const std::wstring& process) {
+    static thread_local std::map<std::pair<std::wstring, std::wstring>, std::string> cache;
+    if (cache.size() >= 512) cache.clear();
+    const auto [entry, fresh] = cache.try_emplace(std::make_pair(command, process));
+    if (fresh) entry->second = ResolveRelaunchExecutable(command, process);
+    return entry->second;
 }
 bool TaskbarWindow(HWND window) {
     if (!IsWindowVisible(window)) return false;
@@ -117,6 +163,12 @@ bool TaskbarWindow(HWND window) {
         // Keep the same Dock item while its real window is hidden behind
         // the Genie surface. Shell cloaks (e.g. another desktop) still win.
         if (cloaked != DWM_CLOAKED_APP || !GetPropW(window,window_ids::AnimationOwnerProperty)) return false;
+    }
+    if (!IsIconic(window) && !GetPropW(window, window_ids::AnimationOwnerProperty)) {
+        RECT bounds{};
+        // A titled 1–2px launcher helper is not a task window; minimized or
+        // animation-owned real windows retain their position in the Dock.
+        if (GetWindowRect(window, &bounds) && (bounds.right - bounds.left <= 2 || bounds.bottom - bounds.top <= 2)) return false;
     }
     if (!GetWindowTextLengthW(window)) return false;
     wchar_t name[64]{};
@@ -255,6 +307,10 @@ std::vector<Window> Windows() {
         // A no-ID shortcut may prove its launch via an exact resource, but a
         // live window lacking identity must not impersonate another app.
         auto profile = ChromeProfileIdentity(*normalized, appId, iconPath);
+        if (properties && !appId.empty() && iconPath.empty() && !nativePackage && AllowsExecutableArtwork(*normalized, appId)) {
+            const auto command = StringProperty(*properties.Get(), PKEY_AppUserModel_RelaunchCommand);
+            if (!command.empty()) iconPath = RelaunchExecutable(command, image);
+        }
         state.first->push_back({window, dock::ProgramKey(*normalized, appId, PathKey, profile), *normalized,
                                 std::move(label), std::move(appId), std::move(iconPath), folder, nativePackage, std::move(profile)});
         return TRUE;
@@ -268,7 +324,9 @@ std::string PathKey(std::string_view path) { return OrganizerPathKey(path); }
 std::string ChromeProfileIdentity(std::string_view executable, std::string_view appId,
                                   std::string_view iconPath, std::wstring_view requestedProfile) {
     if (iconPath.empty()) return {};
-    const auto exe = std::filesystem::path(OrganizerWide(executable)).filename().wstring();
+    const auto executablePath = organizer::NormalizeLocalPath(executable);
+    if (!executablePath) return {};
+    const auto exe = std::filesystem::path(OrganizerWide(*executablePath)).filename().wstring();
     if (_wcsicmp(exe.c_str(), L"chrome.exe") != 0) return {};
     auto id = OrganizerWide(appId);
     std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
@@ -282,6 +340,14 @@ std::string ChromeProfileIdentity(std::string_view executable, std::string_view 
     if (_wcsicmp(folder.parent_path().filename().c_str(), L"User Data") != 0 ||
         _wcsicmp(folder.filename().c_str(), L"Default") == 0) return {};
     if (!requestedProfile.empty() && _wcsicmp(folder.filename().c_str(), std::wstring(requestedProfile).c_str()) != 0) return {};
+    // Chromium profile AUMIDs use sanitized User Data and profile basenames.
+    // Only a known compatible suffix (or generic browser ID) may join.
+    auto profile = folder.filename().wstring();
+    profile.erase(std::remove_if(profile.begin(), profile.end(), [](wchar_t c) {
+        return !(c >= L'A' && c <= L'Z') && !(c >= L'a' && c <= L'z') && !(c >= L'0' && c <= L'9') && c != L'.';
+    }), profile.end());
+    std::transform(profile.begin(), profile.end(), profile.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    if (profile.empty() || (!id.empty() && id != L"chrome" && id != L"chrome." + profile && id != L"chrome.userdata." + profile)) return {};
     if (GetDriveTypeW(icon.root_path().c_str()) != DRIVE_FIXED) return {};
     for (const auto& path : {icon, folder, folder.parent_path()}) {
         const auto attrs = GetFileAttributesW(path.c_str());
@@ -289,8 +355,10 @@ std::string ChromeProfileIdentity(std::string_view executable, std::string_view 
         if (path == icon && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
         if (path != icon && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
     }
-    // Use the exact normalized resource in memory, not a lossy hash or AUMID.
-    return PathKey(*normalized);
+    // Scope the opaque key to the exact executable and resource, not a lossy
+    // hash or AUMID. Length-prefix the install path so distinct pairs cannot collide.
+    const auto installation = PathKey(*executablePath);
+    return std::to_string(installation.size()) + ":" + installation + PathKey(*normalized);
 }
 
 std::string SearchKey(std::string_view text) { return OrganizerSearchKey(text); }
@@ -465,12 +533,12 @@ std::string ShellName(IShellItem& item) {
     return result;
 }
 
-// Shell names and version resources are stable across window enumeration.
-// Key registrations by their exact ID, never by a shared browser executable.
-const dock::ProgramIdentity& ProgramDetails(const std::string& path, const std::string& appId) {
-    static thread_local std::map<std::string, dock::ProgramIdentity> cache;
+// Artwork is scoped to both the registration and the exact executable image.
+struct DisplayDetails { std::string name, iconPath, executableIcon; };
+const DisplayDetails& ProgramDetails(const std::string& path, const std::string& appId) {
+    static thread_local std::map<std::pair<std::string, std::string>, DisplayDetails> cache;
     if (cache.size() >= 512) cache.clear();
-    const auto [it, fresh] = cache.try_emplace(dock::ProgramKey(path, appId, PathKey));
+    const auto [it, fresh] = cache.try_emplace(std::make_pair(PathKey(path), appId));
     auto& details = it->second;
     if (!fresh) return details;
     if (appId.empty()) {
@@ -485,6 +553,18 @@ const dock::ProgramIdentity& ProgramDetails(const std::string& path, const std::
         AppIdKey(ItemString(*item.Get(), PKEY_AppUserModel_ID)) == appId) {
         details.iconPath = OrganizerUtf8(parsing);
         details.name = ShellName(*item.Get());
+        if (AllowsExecutableArtwork(path, appId)) {
+            const auto target = organizer::NormalizeLocalPath(OrganizerUtf8(ItemString(*item.Get(), PKEY_Link_TargetParsingPath)));
+            ComPtr<IShellItem2> properties;
+            PROPVARIANT args{};
+            const bool noArgs = SUCCEEDED(item.As(&properties)) &&
+                SUCCEEDED(properties->GetProperty(PKEY_Link_Arguments, &args)) &&
+                (args.vt == VT_EMPTY || (args.vt == VT_LPWSTR && args.pwszVal && !*args.pwszVal));
+            PropVariantClear(&args);
+            if (target && noArgs && PathKey(*target) == PathKey(path) &&
+                _wcsicmp(std::filesystem::path(OrganizerWide(path)).extension().c_str(), L".exe") == 0)
+                details.executableIcon = path;
+        }
     }
     return details;
 }
@@ -770,6 +850,8 @@ std::vector<dock::RunningApp> RunningApps() {
         auto name = !window.comparisonIdentity.empty() && !window.name.empty() ? window.name : details.name;
         auto icon = !window.comparisonIdentity.empty() || details.iconPath.empty() ? window.iconPath : details.iconPath;
         auto fallback = icon == window.iconPath ? std::string{} : window.iconPath;
+        if (window.comparisonIdentity.empty() && fallback.empty() && icon != details.executableIcon)
+            fallback = details.executableIcon;
         if (name.empty()) name = window.name;
         if (name.empty() && !window.appId.empty()) name = ProgramDetails(window.target, {}).name;
         ordered.push_back({sequence->second, {window.target, std::move(name), false, frontWindow, {frontWindow},
