@@ -3,6 +3,8 @@
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
+#include "platform/windows/menu_bar/top_status_bar.h"
+#include "platform/windows/widget_ui/island_layout_registry.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include <objbase.h>
 #include <commctrl.h>
@@ -268,6 +270,63 @@ int Scenario(bool toolbarOnly) {
     Check(!dock.IsTemporarilySummoned(), "dismissing summon ends the session");
     AboveApplication(dock, browser, "dismissing summon preserves normal toolbar placement");
     Check(GetForegroundWindow() == foreground, "initial placement preserves foreground");
+    // The real native topbar uses two bounded fixture screens on this
+    // isolated desktop. No AppBar or user settings are touched.
+    {
+        TopStatusBar status;
+        DisplayMonitor left,right;
+        left.bounds=info.rcWork;left.bounds.right=(left.bounds.left+left.bounds.right)/2;
+        left.work=left.bounds;left.primary=true;left.device=L"fixture-left";
+        right.bounds=info.rcWork;right.bounds.left=left.bounds.right;
+        right.work=right.bounds;right.device=L"fixture-right";
+        unsigned clicks=0;
+        Check(status.Apply(GetModuleHandleW(nullptr),{left,right},true,false,
+              [&](TopStatusBar::Action,HWND,RECT){++clicks;},{}),"create optional native top status bars");
+        status.Observe({});
+        std::vector<HWND> bars;
+        EnumThreadWindows(GetCurrentThreadId(),[](HWND window,LPARAM data)->BOOL {
+            wchar_t name[64]{};GetClassNameW(window,name,64);
+            if (!wcscmp(name,L"GlimmTopStatusBar")) reinterpret_cast<std::vector<HWND>*>(data)->push_back(window);
+            return TRUE;
+        },reinterpret_cast<LPARAM>(&bars));
+        Check(bars.size()==2&&GetForegroundWindow()==foreground,"both status bars are created without stealing focus");
+        RECT screen0{},screen1{};GetWindowRect(bars[0],&screen0);GetWindowRect(bars[1],&screen1);
+        if (screen0.left>screen1.left) {std::swap(bars[0],bars[1]);std::swap(screen0,screen1);}
+        auto bar=bars[0],other=bars[1];
+        const auto region=CreateRectRgn(0,0,0,0);
+        RECT occupied{},client{};
+        Check(region&&status.Owns(bar)&&GetClientRect(bar,&client)&&GetWindowRgn(bar,region)!=ERROR&&
+              GetRgnBox(region,&occupied)!=ERROR&&!IsRectEmpty(&occupied)&&
+              !PtInRegion(region,client.right/2,client.bottom/2),
+              "the bar owns only visible controls, with the middle pass-through");
+        const POINT hit{occupied.right-1,(occupied.top+occupied.bottom)/2};
+        Check(PtInRegion(region,hit.x,hit.y),"native region contains a real control");
+        SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(hit.x,hit.y));
+        Check(clicks==0,"a release arriving without a press does not activate a control");
+        SendMessageW(bar,WM_LBUTTONDOWN,0,MAKELPARAM(hit.x,hit.y));
+        SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(hit.x,hit.y));
+        Check(clicks==1,"a press and release in the same control activate once");
+        const auto island=Window(L"GlimmIslandLayoutFixture",screen0);
+        island_layout::Publish(island,screen0);
+        Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y),
+              "an expanded Island withdraws intersecting controls");
+        RECT otherRegion{};
+        Check(GetWindowRgn(other,region)!=ERROR&&GetRgnBox(region,&otherRegion)!=ERROR&&!IsRectEmpty(&otherRegion),
+              "the Island cannot hide controls on the unaffected display");
+        const RECT compact{screen0.left,screen0.top,screen0.left+20,screen0.bottom};
+        island_layout::Publish(island,compact);
+        Check(GetWindowRgn(bar,region)!=ERROR&&PtInRegion(region,hit.x,hit.y),
+              "shrinking the Island restores controls immediately");
+        island_layout::Release(island);DestroyWindow(island);
+        DeleteObject(region);
+        window_layer::Context full;full.fullscreen.push_back(left.bounds);
+        status.Observe(full);
+        Check(!IsWindowVisible(bar)&&IsWindowVisible(other),"fullscreen hides only the covered display's bar");
+        status.Observe({});
+        Check(IsWindowVisible(bar)&&IsWindowVisible(other),"top bars return after fullscreen");
+        status.Stop();
+        Check(!status.Running()&&!IsWindow(bar)&&!IsWindow(other),"disabling releases both native HWNDs");
+    }
     HWND settings=Window(L"LumeProbeWindowedSettings",{100,100,700,600},WS_OVERLAPPEDWINDOW);
     ShowWindow(settings,SW_SHOW);SetForegroundWindow(settings);
     desktop_level::Watcher::ForegroundChanged(settings);

@@ -1553,16 +1553,9 @@ struct DockSession::Impl {
                         control_center::TrayPlacement::Below,MonitorFromWindow(owner,MONITOR_DEFAULTTONULL));
                 } else if (!options.verification) {
                     if (action==TopStatusBar::Action::Input) {
-                        // Explicit click only. Let the native language switcher
-                        // choose the profile; do not intercept keyboard input.
-                        for (const int key:{VK_LWIN,VK_RWIN,VK_CONTROL,VK_MENU,VK_SHIFT,VK_SPACE})
-                            if (GetAsyncKeyState(key)&0x8000) return;
-                        INPUT keys[4]{};
-                        for (auto& key:keys) key.type=INPUT_KEYBOARD;
-                        keys[0].ki.wVk=VK_LWIN;keys[1].ki.wVk=VK_SPACE;
-                        keys[2].ki.wVk=VK_SPACE;keys[3].ki.wVk=VK_LWIN;
-                        keys[2].ki.dwFlags=keys[3].ki.dwFlags=KEYEVENTF_KEYUP;
-                        SendInput(ARRAYSIZE(keys),keys,sizeof(INPUT));
+                        // Native language settings are the safe initial
+                        // entry; do not inject Win+Space and cycle layouts.
+                        ShellExecuteW(owner,L"open",L"ms-settings:regionlanguage",nullptr,nullptr,SW_SHOWNORMAL);
                     } else ShellExecuteW(owner,L"open",L"ms-settings:dateandtime",nullptr,nullptr,SW_SHOWNORMAL);
                 }
             },[this](HWND owner) {

@@ -266,7 +266,7 @@ export function dockPage(state,tab='dock') {
     `<div class="setting-row"><label>${t('为 Dock 预留空间','Reserve space for the Dock')}</label>${toggle(state.dock.reserveWorkArea??false,t('为 Dock 预留空间','Reserve space for the Dock'),'dock-reserve-work-area',disabled)}</div>`,t('显示','Display'))+
     settingsGroup(`<div class="setting-row"><label>${t('顶部状态栏','Top status bar')}</label>${toggle(state.dock.topStatusBar??false,t('顶部状态栏','Top status bar'),'dock-top-status-bar',disabled)}</div>`+
     `<div class="setting-row" data-dock-top-reserve${state.dock.topStatusBar?'':' hidden'}><label>${t('为顶部栏预留空间','Reserve space for the top bar')}</label>${toggle(state.dock.topStatusBarReserve??true,t('为顶部栏预留空间','Reserve space for the top bar'),'dock-top-status-bar-reserve',disabled)}</div>`+
-    `<p>${t('跟随 Dock 的显示器，顶部集中显示时间、输入语言和系统状态，中央为灵动岛保留空间。','Uses the Dock displays to show time, input language and system status, leaving the middle free for the Dynamic Island.')}</p>`,t('顶部状态栏','Top status bar'))+
+    `<p>${t('跟随 Dock 的显示器，顶部集中显示时间、输入语言和系统状态，点击输入语言打开 Windows 语言设置，灵动岛展开时自动避让。','Uses the Dock displays to show time, input language and system status, opens Windows language settings when the input indicator is clicked, and yields to the expanded Dynamic Island.')}</p>`,t('顶部状态栏','Top status bar'))+
     settingsGroup(`<div class="setting-row"><label>${t('启用唤出','Enable summon')}</label>${toggle(state.dock.summonEnabled,t('Dock 栏唤出','Summon Dock'),'dock-summon-enabled',disabled)}</div>`+
     summonModeRows(state.dock,disabled)+summonShortcutRow(state),t('Dock 栏唤出','Summon Dock'))+
     settingsReset('dock-reset',disabled,{currentStyle:true}):

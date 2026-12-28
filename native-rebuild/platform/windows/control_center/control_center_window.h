@@ -43,6 +43,6 @@ class ControlCenterWindow final {
     std::shared_ptr<control_center::PanelWorker> worker_;
     std::shared_ptr<control_center::PanelWorker> bluetoothWorker_;
     std::function<bool(HWND,const wchar_t*)> openSettings_;
-    ULONGLONG lastStatusRead_ = 0;
+    ULONGLONG lastStatusRead_ = 0, statusReadStarted_ = 0;
 };
 }  // namespace lume::platform::windows

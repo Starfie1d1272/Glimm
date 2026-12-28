@@ -27,6 +27,7 @@
 #include "platform/windows/widget_ui/layered_surface.h"
 #include "platform/windows/widget_ui/text_fit.h"
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "platform/windows/widget_ui/island_layout_registry.h"
 #include "platform/windows/dock/frame_clock.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/material/acrylic_background.h"
@@ -725,7 +726,7 @@ struct IslandWindow::Impl {
         if(!show)StopClockFlip();
         visible = show;
         Pulse();
-        if (!show) { DetachGlass(); ForgetAcrylicWindow(hwnd); window_layer::WantHidden(hwnd); ShowWindow(hwnd, SW_HIDE); return; }
+        if (!show) { DetachGlass(); ForgetAcrylicWindow(hwnd); window_layer::WantHidden(hwnd); ShowWindow(hwnd, SW_HIDE); island_layout::Release(hwnd); return; }
         Place();
         if (AboveApplications())
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -752,8 +753,15 @@ struct IslandWindow::Impl {
                  static_cast<LONG>(std::lround(shown + (tucked - shown) * std::clamp(tuck.x, 0.f, 1.2f)))};
         if (!Draw(&at)) return false;
         const auto opacity = static_cast<BYTE>(std::lround(std::clamp(presence.x, 0.f, 1.f) * 255));
-        if (!surface.Upload(bitmap, static_cast<unsigned>(liveWidth), static_cast<unsigned>(liveHeight)) ||
-            !surface.Compose(hwnd, at, {liveWidth, liveHeight}, {}, opacity)) return false;
+        if (!surface.Upload(bitmap, static_cast<unsigned>(liveWidth), static_cast<unsigned>(liveHeight))) return false;
+        // Withdraw overlapping top-bar controls before presenting this frame.
+        if (!window_layer::Suppressed(hwnd)) island_layout::Publish(hwnd,{at.x,at.y,at.x+liveWidth,at.y+liveHeight});
+        if (!surface.Compose(hwnd, at, {liveWidth, liveHeight}, {}, opacity)) {
+            RECT previous{};
+            if (IsWindowVisible(hwnd) && GetWindowRect(hwnd,&previous)) island_layout::Publish(hwnd,previous);
+            else island_layout::Release(hwnd);
+            return false;
+        }
         SubmitGlass();
         return true;
     }
@@ -3338,6 +3346,19 @@ struct IslandWindow::Impl {
             if (message == WM_WINDOWPOSCHANGING) desktop_level::Changing(l);
         }
         switch (message) {
+        case WM_SHOWWINDOW:
+            if (!w) island_layout::Release(hwnd);
+            else {
+                RECT bounds{};
+                if (GetWindowRect(hwnd,&bounds)) island_layout::Publish(hwnd,bounds);
+            }
+            break;
+        case WM_WINDOWPOSCHANGED:
+            if (IsWindowVisible(hwnd) && !window_layer::Suppressed(hwnd)) {
+                RECT bounds{};
+                if (GetWindowRect(hwnd,&bounds)) island_layout::Publish(hwnd,bounds);
+            } else island_layout::Release(hwnd);
+            break;
         case WM_DROPFILES: {
             const auto drop=reinterpret_cast<HDROP>(w);
             std::vector<std::wstring> paths;
@@ -3578,6 +3599,7 @@ struct IslandWindow::Impl {
             return 0;
         case WM_CLOSE: if (self->act) self->act(dynamic_island::Action::Close); return 0;
         case WM_NCDESTROY:
+            island_layout::Release(hwnd);
             ForgetAcrylicWindow(hwnd);
             if (!self->display.topmost) desktop_level::Forget(hwnd);
             RemovePropW(hwnd, lume::window_ids::DesktopWidgetProp);

@@ -3,6 +3,9 @@
 #include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/dock/dock_appbar.h"
 #include "platform/windows/widget_ui/window_layer_policy.h"
+#include "platform/windows/widget_ui/windows_theme.h"
+#include "platform/windows/widget_ui/island_layout_registry.h"
+#include <optional>
 #include <windowsx.h>
 #include <imm.h>
 #include <shellapi.h>
@@ -66,7 +69,88 @@ struct TopStatusBar::Impl {
         DockAppBar appBar;
         bool hidden = true, queued = false;
         RECT bounds{};
-        std::array<std::pair<Action, RECT>, 4> hits{};
+        COLORREF background=RGB(32,33,36),foreground=RGB(255,255,255);
+        void UpdateTheme() {
+            const auto theme=WindowsTheme();
+            const auto color=[](std::uint32_t value) { return RGB((value>>16)&255,(value>>8)&255,value&255); };
+            HIGHCONTRASTW contrast{sizeof(contrast)};
+            const bool highContrast=SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0) &&
+                (contrast.dwFlags&HCF_HIGHCONTRASTON);
+            background=highContrast?GetSysColor(COLOR_WINDOW):color(theme.background);
+            foreground=highContrast?GetSysColor(COLOR_WINDOWTEXT):color(theme.foreground);
+            SetLayeredWindowAttributes(window,0,theme.transparency&&!highContrast?242:255,LWA_ALPHA);
+            InvalidateRect(window,nullptr,FALSE);
+        }
+        using Cell = std::pair<Action,RECT>;
+        std::array<Cell,4> candidates{},hits{};
+        std::array<std::wstring,4> texts{};
+        std::optional<Action> pressed;
+        bool regionReady=false;
+        HFONT Font() const {
+            return CreateFontW(-Px(12,Dpi()),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        }
+        bool Region(const RECT& actual) {
+            auto next=candidates;
+            for (auto& cell:next) {
+                RECT screen=cell.second;
+                OffsetRect(&screen,actual.left,actual.top);
+                for (const auto& island:island_layout::rectangles)
+                    if (window_layer::Intersects(screen,island.second)) { cell.second={};break; }
+            }
+            bool same=regionReady;
+            for (std::size_t i=0;i<next.size()&&same;++i)
+                same=next[i].first==hits[i].first&&EqualRect(&next[i].second,&hits[i].second);
+            if (same) return true;
+            const auto region=CreateRectRgn(0,0,0,0);
+            if (!region) return RegionFailed();
+            for (const auto& cell:next) {
+                if (IsRectEmpty(&cell.second)) continue;
+                const auto piece=CreateRectRgnIndirect(&cell.second);
+                const bool combined=piece&&CombineRgn(region,region,piece,RGN_OR)!=ERROR;
+                if (piece) DeleteObject(piece);
+                if (!combined) { DeleteObject(region); return RegionFailed(); }
+            }
+            // The window region contains controls only. Blank space is
+            // genuinely pass-through, including the Island's expanded area.
+            if (!SetWindowRgn(window,region,TRUE)) { DeleteObject(region);return RegionFailed(); }
+            hits=next;regionReady=true;pressed.reset();
+            InvalidateRect(window,nullptr,FALSE);
+            return true;
+        }
+        bool RegionFailed() {
+            regionReady=false;pressed.reset();
+            ShowWindow(window,SW_HIDE);return false;
+        }
+        bool Layout(const RECT& actual) {
+            const auto dc=GetDC(window);
+            if (!dc) return RegionFailed();
+            const auto font=Font();
+            const auto old=font?SelectObject(dc,font):nullptr;
+            auto summary=parent->labels.network;
+            for (const auto* value:{&parent->labels.volume,&parent->labels.battery})
+                if (!value->empty()) { if (!summary.empty()) summary+=L"  ";summary+=*value; }
+            if (summary.empty()) summary=L"⚙";
+            texts={parent->clock,parent->input.empty()?L"⋯":parent->input,L"⌃",summary};
+            constexpr std::array<Action,4> actions{Action::Clock,Action::Input,Action::Tray,Action::Controls};
+            const LONG width=actual.right-actual.left,height=actual.bottom-actual.top;
+            LONG right=width-Px(8,Dpi());
+            const LONG leftLimit=width/2;
+            for (std::size_t i=0;i<texts.size();++i) {
+                SIZE extent{};GetTextExtentPoint32W(dc,texts[i].c_str(),static_cast<int>(texts[i].size()),&extent);
+                const LONG minimumRemaining=Px(static_cast<int>(texts.size()-i-1)*28,Dpi());
+                const LONG left=std::max(leftLimit+minimumRemaining,right-extent.cx-Px(14,Dpi()));
+                candidates[i]={actions[i],{}};
+                if (left>=right||right-left<Px(22,Dpi())) continue;
+                candidates[i].second={left,0,right,height};right=left;
+            }
+            if (old) SelectObject(dc,old);
+            if (font) DeleteObject(font);
+            ReleaseDC(window,dc);
+            if (!Region(actual)) return false;
+            InvalidateRect(window,nullptr,FALSE);
+            return true;
+        }
         explicit Bar(Impl* owner, DisplayMonitor screen): parent(owner), monitor(std::move(screen)) {}
         ~Bar() { appBar.Reset(); if (window) DestroyWindow(window); }
         UINT Dpi() const { return GetDpiForWindow(window); }
@@ -84,26 +168,17 @@ struct TopStatusBar::Impl {
                 // Keep an accessible overlay while the shell is unavailable.
                 // The visible timer retries the reservation.
             } else appBar.Reset();
-            if (!EqualRect(&next, &bounds)) {
-                if (!SetWindowPos(window, HWND_TOPMOST, next.left, next.top, next.right-next.left,
-                    next.bottom-next.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER)) return false;
-                bounds = next;
-                // Leave the middle untouched by hit testing and painting, so
-                // a top-attached or expanded Dynamic Island remains usable.
-                const auto width = next.right-next.left;
-                const auto center = std::min<LONG>(width/3, Px(440,Dpi()));
-                auto region = CreateRectRgn(0,0,width,next.bottom-next.top);
-                auto gap = CreateRectRgn((width-center)/2,0,(width+center)/2,next.bottom-next.top);
-                if (region && gap && CombineRgn(region,region,gap,RGN_DIFF)!=ERROR && SetWindowRgn(window,region,TRUE))
-                    region=nullptr;
-                if (region) DeleteObject(region);
-                if (gap) DeleteObject(gap);
-                InvalidateRect(window,nullptr,FALSE);
+            if (!EqualRect(&next,&bounds) || !regionReady) {
+                if (!SetWindowPos(window,HWND_TOPMOST,next.left,next.top,next.right-next.left,
+                    next.bottom-next.top,SWP_NOACTIVATE|SWP_NOOWNERZORDER)) return RegionFailed();
+                if (!Layout(next)) return false;
+                bounds=next;
             }
             if (appBar.Registered()) appBar.LayoutPresented();
             return true;
         }
         RECT motherScreen() const {
+            if (!parent->effects && !IsRectEmpty(&monitor.work)) return monitor.work;
             MONITORINFO info{sizeof(info)};
             const POINT reference{monitor.bounds.left+1, monitor.bounds.top+1};
             RECT result=monitor.bounds;
@@ -117,41 +192,32 @@ struct TopStatusBar::Impl {
             PAINTSTRUCT ps{}; const auto dc=BeginPaint(window,&ps);
             if (!dc) return;
             RECT client{}; GetClientRect(window,&client);
-            auto bg=CreateSolidBrush(RGB(24,25,31));
+            auto bg=CreateSolidBrush(background);
             FillRect(dc,&client,bg); DeleteObject(bg);
-            const auto font=CreateFontW(-Px(12,Dpi()),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-            auto previous=font?SelectObject(dc,font):nullptr;
-            SetTextColor(dc,RGB(239,240,244)); SetBkMode(dc,TRANSPARENT);
-            // Keep all controls on the right; the left side is intentionally
-            // quiet. Width is measured in actual pixels, not assumed DIPs.
-            auto summary=parent->labels.network;
-            for (const auto* value:{&parent->labels.volume,&parent->labels.battery})
-                if (!value->empty()) { if (!summary.empty()) summary+=L"  "; summary+=*value; }
-            if (summary.empty()) summary=L"⚙";
-            const std::array<std::pair<Action,std::wstring>,4> cells{{
-                {Action::Clock,parent->clock},{Action::Input,parent->input.empty()?L"⋯":parent->input},
-                {Action::Tray,L"⌃"},{Action::Controls,summary}}};
-            LONG right=client.right-Px(8,Dpi());
-            const LONG leftLimit=(client.right+std::min<LONG>(client.right/3,Px(440,Dpi())))/2;
-            for (std::size_t i=0;i<cells.size();++i) {
-                const auto& cell=cells[i];
-                SIZE extent{}; GetTextExtentPoint32W(dc,cell.second.c_str(),static_cast<int>(cell.second.size()),&extent);
-                const LONG minimumRemaining=Px(static_cast<int>(cells.size()-i-1)*28,Dpi());
-                const LONG left=std::max(leftLimit+minimumRemaining,right-extent.cx-Px(14,Dpi()));
-                RECT area{left,0,right,client.bottom};
-                if (left>=right || right-left<Px(22,Dpi())) { hits[i]={cell.first,{}}; continue; }
-                hits[i]={cell.first,area};
-                DrawTextW(dc,cell.second.c_str(),static_cast<int>(cell.second.size()),&area,
+            const auto font=Font();
+            const auto old=font?SelectObject(dc,font):nullptr;
+            SetTextColor(dc,foreground); SetBkMode(dc,TRANSPARENT);
+            for (std::size_t i=0;i<hits.size();++i) {
+                auto area=hits[i].second;
+                if (!IsRectEmpty(&area)) DrawTextW(dc,texts[i].c_str(),static_cast<int>(texts[i].size()),&area,
                     DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
-                right=left;
             }
-            if (previous) SelectObject(dc,previous);
+            if (old) SelectObject(dc,old);
             if (font) DeleteObject(font);
             EndPaint(window,&ps);
         }
-        void Click(POINT point) {
+        void Press(POINT point) {
+            pressed.reset();
             for (const auto& entry:hits) if (PtInRect(&entry.second,point)) {
+                pressed=entry.first;
+                TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,window,0};TrackMouseEvent(&leave);
+                break;
+            }
+        }
+        void Click(POINT point) {
+            const auto action=std::exchange(pressed,std::nullopt);
+            if (!action) return;
+            for (const auto& entry:hits) if (entry.first==*action && PtInRect(&entry.second,point)) {
                 RECT anchor=entry.second;
                 MapWindowPoints(window,nullptr,reinterpret_cast<POINT*>(&anchor),2);
                 if (parent->activate) parent->activate(entry.first,window,anchor);
@@ -174,9 +240,13 @@ struct TopStatusBar::Impl {
             case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
             case WM_ERASEBKGND:return 1;
             case WM_PAINT:self->Paint();return 0;
+            case WM_LBUTTONDOWN:self->Press({GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;
+            case WM_MOUSELEAVE:case WM_CANCELMODE:case WM_CAPTURECHANGED:self->pressed.reset();return 0;
             case WM_LBUTTONUP:self->Click({GET_X_LPARAM(l),GET_Y_LPARAM(l)});return 0;
             case WM_TIMER:if (w==StatusTimer) self->parent->ReadStatus();return 0;
-            case WM_DPICHANGED:case WM_DISPLAYCHANGE:case WM_SETTINGCHANGE:self->QueuePosition();return 0;
+            case WM_DPICHANGED:case WM_DISPLAYCHANGE:self->QueuePosition();return 0;
+            case WM_SETTINGCHANGE:self->QueuePosition();self->UpdateTheme();return 0;
+            case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:case WM_DWMCOLORIZATIONCOLORCHANGED:self->UpdateTheme();return 0;
             case Reposition:
                 if (!self->hidden) {
                     if (self->Position()) ShowWindow(self->window,SW_SHOWNOACTIVATE);
@@ -203,16 +273,18 @@ struct TopStatusBar::Impl {
     void Stop() {
         if (timer) KillTimer(timer,StatusTimer);
         timer=nullptr;
+        island_layout::changed={};
         bars.clear();
     }
     void ReadStatus() {
         if (!timer) return;
-        auto next=status?status(timer):TopStatusLabels{};
+        auto next=labels;
+        try { if (status) next=status(timer); } catch (...) {}
         auto nextClock=ClockLabel(); auto nextInput=LanguageBadge();
         if (nextInput.empty()) nextInput=input;
         if (!(next==labels) || nextClock!=clock || nextInput!=input) {
             labels=std::move(next); clock=std::move(nextClock);input=std::move(nextInput);
-            for (const auto& bar:bars) if (!bar->hidden) InvalidateRect(bar->window,nullptr,FALSE);
+            for (const auto& bar:bars) if (!bar->hidden && !bar->Layout(bar->bounds)) bar->QueuePosition();
         }
         for (const auto& bar:bars) if (!bar->hidden && (!IsWindowVisible(bar->window) ||
             (reserve && effects && !bar->appBar.Registered()))) bar->QueuePosition();
@@ -228,7 +300,7 @@ struct TopStatusBar::Impl {
                 });
             if (hide!=bar->hidden) {
                 bar->hidden=hide;
-                if (hide) { ShowWindow(bar->window,SW_HIDE);bar->appBar.Reset(); }
+                if (hide) { bar->pressed.reset();ShowWindow(bar->window,SW_HIDE);bar->appBar.Reset(); }
                 else if (bar->Position()) ShowWindow(bar->window,SW_SHOWNOACTIVATE);
             }
             if (!hide && !visible) visible=bar->window;
@@ -242,7 +314,7 @@ struct TopStatusBar::Impl {
     bool Apply(HINSTANCE instance,const std::vector<DisplayMonitor>& screens,bool useReserve,bool systemEffects,
                Activate a, Status s) {
         bool same=bars.size()==screens.size();
-        for (std::size_t i=0;same && i<screens.size();++i) same=SameDisplay(bars[i]->monitor,screens[i]);
+        for (std::size_t i=0;same && i<screens.size();++i) same=bars[i]->window && IsWindow(bars[i]->window) && SameDisplay(bars[i]->monitor,screens[i]);
         activate=std::move(a);status=std::move(s);
         if (same && reserve==useReserve && effects==systemEffects && !bars.empty()) return true;
         Stop();reserve=useReserve;effects=systemEffects;
@@ -256,9 +328,14 @@ struct TopStatusBar::Impl {
                 WS_POPUP,screen.bounds.left,screen.bounds.top,1,1,nullptr,nullptr,instance,bar.get())) {
                 Stop();return false;
             }
-            SetLayeredWindowAttributes(bar->window,0,242,LWA_ALPHA);
+            bar->UpdateTheme();
+            desktop_peek::SetExcluded(bar->window,true);
             bars.push_back(std::move(bar));
         }
+        island_layout::changed=[this] {
+            for (const auto& bar:bars) if (!bar->hidden && !IsRectEmpty(&bar->bounds))
+                if (!bar->Region(bar->bounds)) bar->QueuePosition();
+        };
         Observe(window_layer::ReadContext());
         return true;
     }

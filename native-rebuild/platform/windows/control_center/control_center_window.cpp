@@ -696,13 +696,25 @@ bool ControlCenterWindow::Toggle(HINSTANCE instance,HWND owner,RECT anchor,Mater
 TopStatusLabels ControlCenterWindow::RefreshStatus(HINSTANCE instance, HWND owner, Material look) {
     TopStatusLabels labels;
     const auto now=GetTickCount64();
+    if (!IsOpen() && impl_ && impl_->workerGeneration && statusReadStarted_ && now-statusReadStarted_>=10000) {
+        impl_->worker->Unbind(std::exchange(impl_->workerGeneration,0));
+        statusReadStarted_=0;
+    }
     if (!IsOpen() && (!lastStatusRead_ || now-lastStatusRead_>=5000)) {
         lastStatusRead_=now;
         if (!impl_ || !impl_->window || impl_->owner!=owner || impl_->look!=look)
             Create(instance,owner,{},look,false);
         if (impl_ && impl_->window && !impl_->workerGeneration) {
-            impl_->BindWorker();
-            impl_->worker->Push(impl_->workerGeneration,{"status",false});
+            statusReadStarted_=now;
+            bool accepted=false;
+            try {
+                impl_->BindWorker();
+                accepted=impl_->worker->Push(impl_->workerGeneration,{"status",false});
+            } catch (...) {}
+            if (!accepted) {
+                if (impl_->workerGeneration) impl_->worker->Unbind(std::exchange(impl_->workerGeneration,0));
+                statusReadStarted_=0;
+            }
         }
     }
     if (!impl_) return labels;
