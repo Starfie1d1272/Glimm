@@ -64,6 +64,18 @@ void BmpPixels() {
            "BMP preserves opaque color channels and top-down row order");
 }
 
+std::vector<char> StreamBytes(IStream* stream) {
+    STATSTG stat{};
+    HGLOBAL global = nullptr;
+    Expect(SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
+           SUCCEEDED(GetHGlobalFromStream(stream, &global)), "read fixture size");
+    const auto* memory = static_cast<const char*>(GlobalLock(global));
+    Expect(memory != nullptr, "lock fixture bytes");
+    std::vector<char> bytes(memory, memory + static_cast<std::size_t>(stat.cbSize.QuadPart));
+    GlobalUnlock(global);
+    return bytes;
+}
+
 std::vector<char> Png(unsigned width, unsigned height,
                       const std::vector<std::uint32_t>& pixels) {
     ComPtr<IWICImagingFactory> factory;
@@ -86,15 +98,7 @@ std::vector<char> Png(unsigned width, unsigned height,
         static_cast<UINT>(pixels.size() * 4), reinterpret_cast<BYTE*>(
             const_cast<std::uint32_t*>(pixels.data())))) && SUCCEEDED(frame->Commit()) &&
            SUCCEEDED(encoder->Commit()), "encode owned fixture PNG pixels");
-    STATSTG stat{};
-    HGLOBAL global = nullptr;
-    Expect(SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) &&
-           SUCCEEDED(GetHGlobalFromStream(stream.Get(), &global)), "read PNG fixture size");
-    const auto* memory = static_cast<const char*>(GlobalLock(global));
-    Expect(memory != nullptr, "lock PNG fixture bytes");
-    std::vector<char> bytes(memory, memory + static_cast<std::size_t>(stat.cbSize.QuadPart));
-    GlobalUnlock(global);
-    return bytes;
+    return StreamBytes(stream.Get());
 }
 
 std::vector<char> Tiff(unsigned width, unsigned height,
@@ -135,6 +139,63 @@ StaticImage Decode(const std::vector<char>& bytes, int width, int height, bool c
         throw std::runtime_error("fixture decode failed: " + error);
     Expect(error.empty(), "successful decode clears a prior error");
     return image;
+}
+
+// Generate a bounded-memory fixture just above the ordinary 64M decode limit.
+// A clockwise EXIF rotation turns its left/right color bands into top/bottom.
+std::vector<char> BandedJpeg(UINT width, UINT height) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    Expect(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+               IID_PPV_ARGS(&factory))) &&
+           SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) &&
+           SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) &&
+           SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+           SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+           SUCCEEDED(frame->SetSize(width, height)), "initialize JPEG fixture");
+    auto format = GUID_WICPixelFormat24bppBGR;
+    Expect(SUCCEEDED(frame->SetPixelFormat(&format)) && format == GUID_WICPixelFormat24bppBGR,
+           "JPEG fixture uses BGR rows");
+    constexpr UINT rows = 16;
+    const auto stride = width * 3;
+    std::vector<BYTE> band(rows * stride);
+    for (UINT y = 0; y < rows; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+            auto* pixel = band.data() + y * stride + x * 3;
+            pixel[x < width / 2 ? 2 : 0] = 255;
+        }
+    }
+    for (UINT top = 0; top < height; top += rows) {
+        const auto count = (std::min)(rows, height - top);
+        Expect(SUCCEEDED(frame->WritePixels(count, stride, count * stride, band.data())),
+               "write a bounded JPEG fixture band");
+    }
+    Expect(SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit()), "finish JPEG fixture");
+    auto bytes = StreamBytes(stream.Get());
+    // APP1 Exif containing TIFF IFD0 entry 274 (orientation 6).
+    const unsigned char exif[] = {
+        0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
+        'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0,
+        0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0
+    };
+    const auto* metadata = reinterpret_cast<const char*>(exif);
+    bytes.insert(bytes.begin() + 2, metadata, metadata + sizeof(exif));
+    return bytes;
+}
+
+void NativeJpegReduction() {
+    const auto check = [](const auto& image, unsigned width, unsigned height) {
+        const auto top = image.pixels[image.width / 2];
+        const auto bottom = image.pixels[(image.height - 1) * image.width + image.width / 2];
+        Expect(image.sourceWidth == height && image.sourceHeight == width &&
+               image.width == 80 && image.height == 100 && (top & 0x00ff0000u) > 0x00e00000u &&
+               (top & 0xffu) < 16 && (bottom & 0xffu) > 224 && (bottom & 0x00ff0000u) < 0x00100000u,
+               "JPEG keeps exact cover size and rotated colors");
+    };
+    check(Decode(BandedJpeg(9001, 7601), 80, 100, true), 9001, 7601);
+    check(Decode(BandedJpeg(101, 77), 80, 100, true), 101, 77);
 }
 
 void Aspect() {
@@ -525,10 +586,10 @@ int main() {
     const auto initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(initialized)) return 2;
     int failures = 0;
-    const std::array<std::pair<const char*, void (*)()>, 10> tests{{
+    const std::array<std::pair<const char*, void (*)()>, 11> tests{{
         {"BMP pixels", BmpPixels}, {"aspect and crop", Aspect}, {"uniform cover scale", CoverScale},
         {"PNG alpha", Alpha},
-        {"EXIF orientations", Orientations}, {"bounded random stream", Streams},
+        {"native JPEG reduction", NativeJpegReduction}, {"EXIF orientations", Orientations}, {"bounded random stream", Streams},
         {"cancellation and limits", CancellationAndLimits},
         {"unsupported and corrupt", UnsupportedAndCorrupt}, {"format hints", FormatHints},
         {"local file and paint", PaintAndFile}
