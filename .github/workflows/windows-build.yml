@@ -34,6 +34,7 @@ jobs:
           $shellSelected = $selected
           $installSelected = $selected
           $performanceSelected = $selected
+          $glassSelected = $selected
           if (!$selected) {
             # Compare the whole push, not just its last commit. Only fetch the
             # previous tip when the shallow checkout is missing it.
@@ -43,6 +44,7 @@ jobs:
               $shellSelected = $true
               $installSelected = $true
               $performanceSelected = $true
+              $glassSelected = $true
             } else {
               git cat-file -e "$before^{commit}" 2>$null
               if ($LASTEXITCODE -ne 0) { git fetch --no-tags --depth=1 origin $before }
@@ -51,6 +53,7 @@ jobs:
                 $shellSelected = $true
                 $installSelected = $true
                 $performanceSelected = $true
+                $glassSelected = $true
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -58,6 +61,7 @@ jobs:
                 $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
                 $installSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(packaging/|apps/setup-shutdown/|apps/shell/(desktop_application|application_settings_session)\.cpp$|platform/windows/(installer_shutdown\.|product_identity\.h$|application_settings/|shell_activation\.|local_settings_file_store\.)|core/application_settings/|tests/(scripts/glimm-installer-smoke\.ps1$|unit/installer_shutdown_test\.cpp$)))' }).Count -gt 0
                 $performanceSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|tests/unit/performance_runtime_test\.cpp$))' }).Count -gt 0
+                $glassSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(material/|widget_ui/|calendar/|clock/|countdown/|performance/|pomodoro/|weather/|music_desktop_controls\.cpp$)|core/calendar/|apps/shell/(countdown|performance|pomodoro)_session\.cpp$|tests/unit/(calendar_.*|native_calendar_window|material_studio_shader|weather_view|music_desktop_controls)_test\.cpp$|tests/unit/widget_live_ink_probe\.cpp$)' }).Count -gt 0
               }
             }
           }
@@ -65,6 +69,7 @@ jobs:
           "shell_selected=$($shellSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "install_selected=$($installSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "performance_selected=$($performanceSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "glass_selected=$($glassSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned CMake and Ninja
         shell: pwsh
         run: |
@@ -93,6 +98,7 @@ jobs:
           RUN_SHELL_FIXTURES: ${{ steps.fixtures.outputs.shell_selected }}
           RUN_INSTALL_FIXTURES: ${{ steps.fixtures.outputs.install_selected }}
           RUN_PERFORMANCE_FIXTURE: ${{ steps.fixtures.outputs.performance_selected }}
+          RUN_GLASS_FIXTURES: ${{ steps.fixtures.outputs.glass_selected }}
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -124,6 +130,11 @@ jobs:
           if ($env:RUN_PERFORMANCE_FIXTURE -eq 'true') {
             @'
           "%GLIMM_CMAKE%" --build --preset windows-release --target lume-performance-runtime-test || exit /b 1
+          '@ | Add-Content $build -Encoding ascii
+          }
+          if ($env:RUN_GLASS_FIXTURES -eq 'true') {
+            @'
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-material-studio-shader-test lume-native-calendar-window-test lume-calendar-controller-test lume-calendar-preferences-codec-test lume-weather-view-test lume-music-desktop_controls-test lume-widget-live-ink-probe || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           & $build
@@ -175,6 +186,36 @@ jobs:
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-performance-runtime-test$'
           exit $LASTEXITCODE
+      - name: Verify local glass sample and persisted foreground contracts
+        if: steps.fixtures.outputs.glass_selected == 'true'
+        shell: pwsh
+        run: |
+          $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(material-studio-shader|calendar-controller|calendar-preferences-codec)-test$'
+          exit $LASTEXITCODE
+      - name: Capture default foreground on contrasting glass
+        if: steps.fixtures.outputs.glass_selected == 'true'
+        shell: pwsh
+        run: |
+          $out = $env:LUME_CALENDAR_PROBE_OUTPUT = Join-Path $env:RUNNER_TEMP 'calendar-ink'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          & ../build-artifacts/native-rebuild/release/lume-native-calendar-window-test.exe --glass-ink
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/tests/unit/lume-weather-view-test.exe --glass-ink $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/tests/unit/lume-music-desktop_controls-test.exe $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/lume-widget-live-ink-probe.exe $out
+          exit $LASTEXITCODE
+      - name: Upload glass foreground comparisons
+        if: always() && steps.fixtures.outputs.glass_selected == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: calendar-ink
+          path: |
+            ${{ runner.temp }}/calendar-ink/*.bmp
+            ${{ runner.temp }}/calendar-ink/live-widget-ink.json
+          retention-days: 3
       - name: Stage Windows preview
         shell: pwsh
         run: |

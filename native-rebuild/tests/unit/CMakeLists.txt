@@ -1433,6 +1433,13 @@ set_tests_properties(lume-widget-layer-stress-test PROPERTIES TIMEOUT 60 RUN_SER
 
 # Explicit visual probe: fixed inputs reach production painters. No service or
 # test-only dependency is shipped, and capture does not run in normal ctest.
+add_executable(lume-widget-live-ink-probe EXCLUDE_FROM_ALL widget_live_ink_probe.cpp)
+target_compile_definitions(lume-widget-live-ink-probe PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(lume-widget-live-ink-probe PRIVATE lume-widget-window lume-weather-view lume-performance-view lume-music-desktop-controls lume-native-calendar ole32 dwmapi)
+set_target_properties(lume-widget-live-ink-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_dependencies(lume-widget-live-ink-probe lume-material-dll)
+lume_enable_native_warnings(lume-widget-live-ink-probe)
+
 add_executable(lume-widget-foreground-capture EXCLUDE_FROM_ALL widget_foreground_capture.cpp)
 target_compile_definitions(lume-widget-foreground-capture PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_link_libraries(lume-widget-foreground-capture PRIVATE lume-almanac-view lume-performance-view lume-organizer-view ole32)
