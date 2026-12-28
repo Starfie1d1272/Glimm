@@ -48,7 +48,7 @@ jobs:
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session)_test\.cpp$)' }).Count -gt 0
+                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session|application_settings_(service|session|file))_test\.cpp$)' }).Count -gt 0
                 $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
               }
             }
@@ -96,7 +96,7 @@ jobs:
           '@ | Set-Content $build -Encoding ascii
           if ($env:RUN_PREVIEW_FIXTURES -eq 'true') {
             @'
-          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-organizer-icon-host-test lume-window-layer-policy-test lume-control-center-native-test lume-dock-application-layer-test lume-organizer-model-test lume-organizer-session-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-organizer-icon-host-test lume-window-layer-policy-test lume-control-center-native-test lume-dock-application-layer-test lume-organizer-model-test lume-organizer-session-test lume-application-settings-service-test lume-application-settings-session-test lume-application-settings-file-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           if ($env:RUN_SHELL_FIXTURES -eq 'true') {
@@ -118,6 +118,13 @@ jobs:
         shell: pwsh
         run: |
           & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --toolbar-only
+          exit $LASTEXITCODE
+      - name: Check application settings and startup ownership
+        if: steps.fixtures.outputs.selected == 'true'
+        shell: pwsh
+        run: |
+          $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-application-settings-(service|session|file)-test$'
           exit $LASTEXITCODE
       - name: Check organizer drag and drop on an isolated desktop
         if: steps.fixtures.outputs.selected == 'true'
