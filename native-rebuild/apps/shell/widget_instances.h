@@ -90,7 +90,7 @@ public:
                 items_[index] = Created(index);
                 items_[index]->Restore();
                 // A closed widget's file stays until its slot is reused.
-                if (!enabled_(*items_[index])) items_[index].reset();
+                if (!Selectable(index)) items_[index].reset();
             }
         } else {
             for (std::size_t index = 1; index < Limit; ++index) if (items_[index]) items_[index]->Restore();
@@ -111,7 +111,7 @@ public:
             // The page counts the widgets on the desktop; closed slots are skipped.
             int seen = 0;
             for (std::size_t index = 0; index < Limit; ++index) {
-                if (!Active(index)) continue;
+                if (!Selectable(index)) continue;
                 if (seen++ == choice) { selected_ = index; break; }
             }
             Announce();
@@ -143,7 +143,7 @@ public:
     // 打开设置 was chosen).
     void Show(const std::string& path) {
         for (std::size_t index = 0; index < Limit; ++index) {
-            if (!Active(index) || Path(index) != path) continue;
+            if (!Selectable(index) || Path(index) != path) continue;
             if (index == selected_) return;
             selected_ = index;
             Announce();
@@ -155,8 +155,8 @@ public:
     // 新建 in any widget's menu: the first free slot starts from the defaults.
     void Create() {
         for (std::size_t index = 1; index < Limit; ++index) {
-            // A paused widget keeps its slot: it comes back with the kind.
-            if (Active(index) || paused_[index]) continue;
+            // A paused or recovery-blocked widget keeps its slot.
+            if (Selectable(index) || paused_[index]) continue;
             // Never the widget whose menu is open: that one is on the desktop.
             items_[index].reset();
             if (!path_.empty()) {
@@ -167,7 +167,7 @@ public:
             items_[index] = Created(index);
             items_[index]->Restore();
             Page(*items_[index], enable_, nullptr, 0);
-            if (!enabled_(*items_[index])) items_[index].reset();
+            if (!Selectable(index)) items_[index].reset();
             if (notify_) notify_(State(), false);
             return;
         }
@@ -188,18 +188,26 @@ private:
         // A first-save interruption may have left only the recovery marker.
         // Construct that session too so it can finish recovery before reuse.
         return std::filesystem::exists(std::filesystem::u8path(path), error) ||
-            std::filesystem::exists(std::filesystem::u8path(path + widget::PreferencesTransactionSuffix), error);
+            widget_instance_files::PendingPreferenceRecovery(path);
     }
     bool Active(std::size_t index) const {
         return index < Limit && items_[index] && enabled_(*items_[index]);
     }
+    bool PendingRecovery(std::size_t index) const {
+        return !path_.empty()&&widget_instance_files::PendingPreferenceRecovery(Path(index));
+    }
+    bool Selectable(std::size_t index) const {
+        return Active(index)||(index<Limit&&items_[index]&&PendingRecovery(index));
+    }
+    // A recovery-blocked instance remains selectable even if it cannot run,
+    // so its own error/enable command can retry instead of losing the slot.
     // The widget the page shows: the chosen one while it is on the desktop,
     // else the first that is, so that the list's switch reads "on" as long as
     // any widget of the kind is there.
     std::size_t Shown() const {
-        if (Active(selected_)) return selected_;
+        if (Selectable(selected_)) return selected_;
         for (std::size_t index = 0; index < Limit; ++index)
-            if (items_[index] && enabled_(*items_[index])) return index;
+            if (Selectable(index)) return index;
         return 0;
     }
     // Off for the kind: `command` took `done` from the desktop; the same is
@@ -225,7 +233,10 @@ private:
             // After a restart a paused widget has no session yet; its file is still there.
             if (!items_[index]) { items_[index] = Created(index); items_[index]->Restore(); }
             Page(*items_[index], enable_, owner_ ? owner_() : nullptr, 0);
-            if (!enabled_(*items_[index])) items_[index].reset();
+            if (!enabled_(*items_[index])) {
+                if (PendingRecovery(index)) paused_[index]=true;
+                else items_[index].reset();
+            }
         }
         if (any) SavePaused();
     }
@@ -258,7 +269,7 @@ private:
         if (!notify_) return;
         // Another widget of the kind moved or closed: the page keeps showing
         // the selected one, with the count as it is now.
-        if (index == selected_ && Active(index)) notify_(Tagged(state), attention);
+        if (index == selected_ && Selectable(index)) notify_(Tagged(state), attention);
         else { Announce(); notify_(State(), false); }
     }
     // Tells the owner when the page's widget is another one than last time.
@@ -277,7 +288,7 @@ private:
         int count = 0, position = 1;
         const std::size_t shown = Shown();
         for (std::size_t index = 0; index < Limit; ++index) {
-            if (!Active(index)) continue;
+            if (!Selectable(index)) continue;
             ++count;
             if (index == shown) position = count;
         }

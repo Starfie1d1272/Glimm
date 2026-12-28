@@ -1,6 +1,7 @@
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/product_identity.h"
 #include "platform/windows/user_data_files.h"
+#include "core/widget/widget_preferences_store.h"
 
 #include <windows.h>
 
@@ -40,6 +41,50 @@ bool LocalSettingsFileStore::Exists(const std::string& path) const {
     if (path.empty()) return false;
     std::error_code error;
     return std::filesystem::exists(std::filesystem::u8path(path), error);
+}
+
+settings::FilePresence LocalSettingsFileStore::Inspect(const std::string& path) const {
+    using settings::FilePresence;
+    if(path.empty())return FilePresence::Unavailable;
+    const auto attributes=GetFileAttributesW(std::filesystem::u8path(path).c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES){
+        const auto error=GetLastError();
+        return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND?FilePresence::Missing:FilePresence::Unavailable;
+    }
+    return attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE)
+        ?FilePresence::Other:FilePresence::Regular;
+}
+
+bool LocalSettingsFileStore::CreateNew(const std::string& path,const std::string& value) {
+    if(path.empty()||value.size()>MAXDWORD)return false;
+    const HANDLE file=CreateFileW(std::filesystem::u8path(path).c_str(),GENERIC_WRITE|DELETE,0,nullptr,
+        CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(file==INVALID_HANDLE_VALUE)return false;
+    DWORD written=0;
+    const bool ok=WriteFile(file,value.data(),static_cast<DWORD>(value.size()),&written,nullptr)&&
+        written==value.size()&&FlushFileBuffers(file);
+    // Only this caller's exclusively created handle can retire a failed write.
+    if(!ok){
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        SetFileInformationByHandle(file,FileDispositionInfo,&disposition,sizeof(disposition));
+    }
+    CloseHandle(file);
+    return ok;
+}
+bool LocalSettingsFileStore::RemoveRegular(const std::string& path) {
+    if(path.empty())return false;
+    const HANDLE file=CreateFileW(std::filesystem::u8path(path).c_str(),DELETE|FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(file==INVALID_HANDLE_VALUE){
+        const auto error=GetLastError();
+        return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};FILE_DISPOSITION_INFO disposition{TRUE};
+    const bool ok=GetFileInformationByHandle(file,&info)&&
+        !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DEVICE))&&
+        SetFileInformationByHandle(file,FileDispositionInfo,&disposition,sizeof(disposition));
+    CloseHandle(file);
+    return ok;
 }
 
 bool LocalSettingsFileStore::Write(const std::string& path, const std::string& value) {
@@ -321,6 +366,18 @@ std::string CheckDestination(const fs::path& current, const fs::path& target, bo
 // succeed. Never replace existing destination files, including files created
 // after the picker closed. This works identically on and across volumes.
 std::string TransferData(const fs::path& from, const fs::path& to) {
+    // This runs before any desktop session is constructed. Recover pending
+    // Performance records in their authoritative directory first; if a stage
+    // is inaccessible or its ownership cannot be proved, move nothing.
+    const auto attributes=GetFileAttributesW(from.c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES||!(attributes&FILE_ATTRIBUTE_DIRECTORY)||
+       (attributes&FILE_ATTRIBUTE_REPARSE_POINT))return "data-move";
+    LocalSettingsFileStore storage;
+    for(unsigned slot=0;slot<16;++slot){
+        std::wstring name=L"performance-preferences.json";
+        if(slot)name+=L".instance-"+std::to_wstring(slot)+L".json";
+        if(!widget::RecoverPreferenceWrites(storage,Utf8Path(from/name),".look"))return "data-move";
+    }
     std::vector<fs::path> files;
     if (!user_data::Inventory(from, files)) return "data-move";
     std::error_code ec;

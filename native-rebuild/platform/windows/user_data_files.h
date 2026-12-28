@@ -20,6 +20,27 @@ inline bool Strip(std::wstring_view& name, std::wstring_view suffix) {
     name.remove_suffix(suffix.size());
     return true;
 }
+// Recovery files never travel independently of their widget preferences.
+// Presence also makes a marker-only legacy profile nonempty and prevents
+// foreign staging names from being overwritten in a chosen destination.
+inline bool PerformanceTransactionFile(std::wstring_view name) {
+    constexpr std::wstring_view marker=L".prefs-txn",primary=L"performance-preferences.json",instance=L".instance-";
+    const auto at=name.find(marker);
+    if(at==name.npos)return false;
+    auto base=name.substr(0,at);
+    const auto tail=name.substr(at+marker.size());
+    if(!tail.empty()&&tail!=L".tmp"&&tail!=L".0.new"&&tail!=L".0.old"&&
+        tail!=L".1.new"&&tail!=L".1.old"&&tail!=L".2.new"&&tail!=L".2.old")return false;
+    if(base==primary)return true;
+    if(base.substr(0,primary.size())!=primary)return false;
+    base.remove_prefix(primary.size());
+    if(base.substr(0,instance.size())!=instance||!Strip(base,L".json"))return false;
+    base.remove_prefix(instance.size());
+    if(base.empty()||base.size()>2||base.front()==L'0'||!Digits(base))return false;
+    unsigned slot=0;
+    for(const wchar_t digit:base)slot=slot*10+static_cast<unsigned>(digit-L'0');
+    return slot<16;
+}
 inline bool OwnedFile(std::wstring_view name, std::wstring_view folder) {
     // A quarantined to-do store is also a durable "do not create a blank
     // replacement" marker, even when no main file survived.
@@ -80,6 +101,7 @@ inline bool Inventory(const fs::path& root, std::vector<fs::path>& files) {
             const auto leaf = it->path().filename();
             auto name = leaf.wstring();
             CharLowerBuffW(name.data(), static_cast<DWORD>(name.size()));
+            if (!*folder&&PerformanceTransactionFile(name)) return false;
             if (!OwnedFile(name, folder)) continue;
             const auto attributes = GetFileAttributesW(it->path().c_str());
             if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))

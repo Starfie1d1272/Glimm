@@ -2,6 +2,8 @@
 #include "platform/windows/product_identity.h"
 #include "core/settings/json_settings_codec.h"
 #include "core/settings/settings_store.h"
+#include "core/widget/widget_preferences_store.h"
+#include "platform/windows/user_data_files.h"
 #include <windows.h>
 #include <filesystem>
 #include <iostream>
@@ -53,6 +55,25 @@ struct IsolatedProfile {
         if (user) RegCloseKey(user);
         if (changed) SetEnvironmentVariableW(L"LOCALAPPDATA", original.empty() ? nullptr : original.c_str());
     }
+};
+
+class InterruptedPreferenceStore final : public lume::settings::IFileStore {
+public:
+    explicit InterruptedPreferenceStore(std::string target):target_(std::move(target)){}
+    bool Exists(const std::string& p)const override{return files_.Exists(p);}
+    lume::settings::FilePresence Inspect(const std::string& p)const override{return files_.Inspect(p);}
+    bool Read(const std::string& p,std::string& value)const override{return files_.Read(p,value);}
+    bool Write(const std::string& p,const std::string& value)override{return files_.Write(p,value);}
+    bool CreateNew(const std::string& p,const std::string& value)override{return files_.CreateNew(p,value);}
+    bool Remove(const std::string& p)override{return files_.Remove(p);}
+    bool RemoveRegular(const std::string& p)override{return files_.RemoveRegular(p);}
+    bool Rename(const std::string& from,const std::string& to)override{
+        if(to==target_&&from.find(".prefs-txn.")!=std::string::npos)throw std::runtime_error("interrupt sidecar publication");
+        return files_.Rename(from,to);
+    }
+private:
+    LocalSettingsFileStore files_;
+    std::string target_;
 };
 
 void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files, const IsolatedProfile& profile) {
@@ -157,6 +178,53 @@ void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files
     Expect(!moved && !error.empty() && PendingDataDirectory().empty() && GetUserDataRootPath() == legacy.u8string() &&
            contains(locked, "todos") && contains(legacy / "application-settings.json", "{\"changed\":true}") &&
            !fs::exists(blocked / "application-settings.json"), "a locked source leaves the working profile intact");
+
+    // This move is requested before the next startup, when one real instance
+    // has already published two files but not its feature sidecar.
+    const std::string instanceName="performance-preferences.json.instance-2.json";
+    const auto instance=legacy/instanceName;
+    const auto instancePath=instance.u8string(),marker=instancePath+lume::widget::PreferencesTransactionSuffix;
+    const auto moveTarget=root/"transaction-move";
+    fs::create_directory(moveTarget);
+    write(instance,"original window");write(fs::u8path(instancePath+".bak"),"original backup");
+    write(fs::u8path(instancePath+".look"),"original look");
+    InterruptedPreferenceStore interrupted(instancePath+".look");
+    bool interruption=false;
+    try{
+        lume::widget::CommitPreferenceWrites(interrupted,instancePath,".look",{
+            {".bak","interrupted backup"},{"","interrupted window"},{".look","interrupted look"}});
+    }catch(const std::runtime_error&){interruption=true;}
+    Expect(interruption&&contains(instance,"interrupted window")&&files.Exists(marker),
+           "physical source contains partially committed instance records");
+    Expect(choose(moveTarget).empty(),"schedule data move before the next startup");
+    const auto oldImage=fs::u8path(marker+".1.old");
+    const auto recoveryLock=CreateFileW(oldImage.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    Expect(recoveryLock!=INVALID_HANDLE_VALUE,"hold recovery image against rename");
+    const bool movedWhileLocked=start();
+    CloseHandle(recoveryLock);
+    Expect(!movedWhileLocked&&error=="data-move"&&GetUserDataRootPath()==legacy.u8string()&&
+           fs::exists(fs::u8path(marker))&&!fs::exists(moveTarget/instanceName)&&
+           !fs::exists(moveTarget/"application-settings.json"),"incomplete recovery prevents any source data move");
+    Expect(choose(moveTarget).empty()&&start()&&GetUserDataRootPath()==moveTarget.u8string()&&
+           contains(moveTarget/instanceName,"original window")&&contains(moveTarget/(instanceName+".bak"),"original backup")&&
+           contains(moveTarget/(instanceName+".look"),"original look")&&
+           !fs::exists(fs::u8path(marker))&&!fs::exists(instance),
+           "startup recovers instance bytes before moving the matched profile");
+
+    const auto orphan=root/"orphan-target";
+    fs::create_directory(orphan);
+    const auto orphanName="performance-preferences.json.prefs-txn.0.new";
+    write(orphan/orphanName,"unrelated stage-name conflict");
+    Expect(choose(orphan)=="data-directory-conflict"&&contains(orphan/orphanName,"unrelated stage-name conflict"),
+           "markerless target collision is preserved and blocks selection");
+    write(moveTarget/orphanName,"unowned source");
+    Expect(choose(blocked).empty()&&!start()&&GetUserDataRootPath()==moveTarget.u8string()&&
+           contains(moveTarget/orphanName,"unowned source")&&!fs::exists(blocked/instanceName),
+           "markerless source collision prevents migration without deletion");
+    const auto markerOnly=root/"marker-only";
+    write(markerOnly/"performance-preferences.json.prefs-txn","GlimmPrefs2 P 0\n0 -\n0 .look\n");
+    std::vector<fs::path> inventory;
+    Expect(!user_data::Inventory(markerOnly,inventory),"a marker-only profile is not mistaken for empty data");
 }
 
 void Run(const fs::path& root) {
@@ -188,6 +256,15 @@ void Run(const fs::path& root) {
     Expect(files.Write(path+".empty","")&&files.ReadBounded(path+".empty",0,retained)&&retained.empty(),"zero-byte files remain readable within zero limit");
     Expect(!files.Write({}, "value") && !files.Rename(path, {}) && !files.Exists({}),
            "empty configuration path cannot write into the working directory");
+    const auto exclusive=path+".exclusive";
+    Expect(files.CreateNew(exclusive,"first")&&!files.CreateNew(exclusive,"second")&&
+           files.Read(exclusive,retained)&&retained=="first","exclusive file creation cannot replace its target");
+    const auto emptyDirectory=root/"reserved-directory";
+    fs::create_directory(emptyDirectory);
+    Expect(files.Inspect(emptyDirectory.u8string())==lume::settings::FilePresence::Other&&
+           !files.RemoveRegular(emptyDirectory.u8string())&&fs::is_directory(emptyDirectory),
+           "regular-file cleanup never deletes an empty directory");
+    Expect(files.RemoveRegular(exclusive),"remove only the test's owned regular file");
     const auto program = root / "program";
     std::filesystem::create_directories(program);
     const auto wallpaperRoot = GetWallpaperRootPathFor(program.wstring());

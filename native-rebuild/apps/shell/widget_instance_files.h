@@ -12,6 +12,15 @@ inline std::string Path(const std::string& primary, std::size_t slot) {
     return slot ? primary + ".instance-" + std::to_string(slot) + ".json" : primary;
 }
 
+inline bool PresentOrUnknown(const std::filesystem::path& path) {
+    if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES)return true;
+    const DWORD error=GetLastError();
+    return error!=ERROR_FILE_NOT_FOUND&&error!=ERROR_PATH_NOT_FOUND;
+}
+inline bool PendingPreferenceRecovery(const std::string& path) {
+    return PresentOrUnknown(std::filesystem::u8path(path+widget::PreferencesTransactionSuffix));
+}
+
 // Delete only the preference store's exact recovery/staging paths and the
 // caller's own sidecar. Quarantined and unknown files are never part of reset.
 inline bool ClearForReuse(const std::string& path, std::string_view sidecar = {}) {
@@ -27,11 +36,10 @@ inline bool ClearForReuse(const std::string& path, std::string_view sidecar = {}
     };
     // A closed widget with an interrupted preference transaction still owns
     // its recovery images. Never reset that slot before recovery.
-    const auto marker=std::filesystem::u8path(path+widget::PreferencesTransactionSuffix);
-    if(GetFileAttributesW(marker.c_str())!=INVALID_FILE_ATTRIBUTES)
-        return failed("pending instance preference recovery",ERROR_BUSY);
-    const DWORD markerError=GetLastError();
-    if(!missing(markerError))return failed("cannot inspect instance recovery marker",markerError);
+    const auto marker=path+widget::PreferencesTransactionSuffix;
+    for(const auto* suffix:{"",".tmp",".0.new",".0.old",".1.new",".1.old",".2.new",".2.old"})
+        if(PresentOrUnknown(std::filesystem::u8path(marker+suffix)))
+            return failed("pending or conflicting instance preference recovery",ERROR_BUSY);
     // Check every exact path before clearing anything. Never remove a directory,
     // link or read-only file; try the next free slot instead.
     std::array<std::filesystem::path, 6> existing{};

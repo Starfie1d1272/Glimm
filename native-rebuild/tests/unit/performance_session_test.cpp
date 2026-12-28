@@ -19,13 +19,17 @@ public:
         if(fail||(rejectWrite&&rejectWrite(p)))return false;
         values[p]=text;return true;
     }
+    bool CreateNew(const std::string& p,const std::string& text)override{return !Exists(p)&&Write(p,text);}
     bool Rename(const std::string& a,const std::string& b)override{
         if(fail||!values.count(a)||(rejectRename&&rejectRename(a,b)))return false;
         values[b]=values[a];values.erase(a);return true;
     }
-    bool Remove(const std::string& p)override{values.erase(p);return true;}
+    bool Remove(const std::string& p)override{
+        if(rejectRemove&&rejectRemove(p))return false;
+        values.erase(p);return true;
+    }
     std::map<std::string,std::string> values;bool fail=false;
-    std::function<bool(const std::string&)> rejectWrite;
+    std::function<bool(const std::string&)> rejectWrite,rejectRemove;
     std::function<bool(const std::string&,const std::string&)> rejectRename;
 };
 void Pump(unsigned ms){
@@ -65,6 +69,17 @@ void PreferenceTransactionScenario(HINSTANCE instance){
         Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&unchanged(),
                "new-sidecar staging failure leaves every disk record and native window unchanged");
         files.rejectWrite={};
+        // Another writer winning an exclusive stage name after marker creation
+        // cannot be treated as ours when the transaction abandons preparation.
+        files.rejectWrite=[&](const std::string& p){
+            if(p!=marker+".1.new")return false;
+            files.values[p]="foreign after preflight";return true;
+        };
+        Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&
+               files.values[marker+".1.new"]=="foreign after preflight"&&!files.Exists(marker),
+               "concurrent stage-name collision is not erased during abandon");
+        files.values.erase(marker+".1.new");files.rejectWrite={};
+        Expect(unchanged(),"all actually owned preparation files were retired");
         files.rejectRename=[&](const std::string& a,const std::string& b){return a==marker+".1.new"&&b==path;};
         Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&unchanged(),
                "failed primary publication restores the already published backup and original strip");
@@ -72,10 +87,17 @@ void PreferenceTransactionScenario(HINSTANCE instance){
         Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&unchanged(),
                "failed sidecar publication restores exact primary, backup, look and native bounds");
         files.rejectRename={};
+        files.rejectRemove=[&](const std::string& p){return p==marker+".0.old";};
         Expect(Saved(session.HandlePage(PageCommand::PerformanceStyle3))&&session.Running()&&
                session.Snapshot().width==190&&session.Snapshot().height==190&&
-               session.State().find(L"\"style\":\"3\"")!=std::wstring::npos,
-               "success persists compatible square style and its geometry together");
+               session.State().find(L"\"style\":\"3\"")!=std::wstring::npos&&
+               files.values.at(marker).rfind("GlimmPrefs2 C ",0)==0,
+               "success persists the new pair, and retains ownership if cleanup is blocked");
+        const auto committedWindow=files.values.at(path),committedLook=files.values.at(lookPath);
+        files.rejectRemove={};
+        Expect(lume::widget::RecoverPreferenceWrites(files,path,".look")&&!files.Exists(marker)&&
+               files.values.at(path)==committedWindow&&files.values.at(lookPath)==committedLook,
+               "retrying completed cleanup keeps the committed records rather than rolling back");
         Expect(Saved(session.HandlePage(static_cast<PageCommand>(static_cast<int>(PageCommand::PerformanceScaleFirst)+130-50))),
                "custom square size is saved");
         const auto beforeReset=files.values;RECT beforeResetBounds{};
@@ -121,7 +143,7 @@ void PreferenceTransactionScenario(HINSTANCE instance){
            "transaction failure preserves corrupt original, prior quarantine, backup, and absent sidecar");
     {
         Files preparing;
-        preparing.values[marker]="P\n0 -\n0 .look\n";
+        preparing.values[marker]="GlimmPrefs2 P 1\n0 -\n0 .look\n";
         preparing.values[marker+".0.new"]="first write not yet published";
         lume::shell::PerformanceSession missing(instance,path,{},[]{},&preparing);
         Expect(missing.Restore()&&!missing.Running()&&preparing.values.empty(),
@@ -133,6 +155,9 @@ public:
     explicit InterruptedFiles(std::string target):target_(std::move(target)){}
     bool Read(const std::string& p,std::string& out)const override{return files_.Read(p,out);}
     bool Exists(const std::string& p)const override{return files_.Exists(p);}
+    lume::settings::FilePresence Inspect(const std::string& p)const override{return files_.Inspect(p);}
+    bool CreateNew(const std::string& p,const std::string& text)override{return files_.CreateNew(p,text);}
+    bool RemoveRegular(const std::string& p)override{return files_.RemoveRegular(p);}
     bool Write(const std::string& p,const std::string& text)override{return files_.Write(p,text);}
     bool Rename(const std::string& a,const std::string& b)override{
         if(b==target_&&a.find(".prefs-txn.")!=std::string::npos)ExitProcess(77);
@@ -193,6 +218,30 @@ void LockedSidecarScenario(HINSTANCE instance){
             std::string actual;Expect(files.Read(name,actual)&&actual==text,"physical file rollback preserves original bytes");
         }
         Expect(std::distance(fs::directory_iterator(dir),fs::directory_iterator{})==3,"transaction artifacts have been cleared");
+
+        // A name alone does not confer ownership; neither a regular file nor
+        // a directory or link at an unowned staging name may be removed.
+        const auto collision=path+lume::widget::PreferencesTransactionSuffix+".0.new";
+        Expect(files.Write(collision,"foreign stage-name file"),"create an unknown exact-name collision");
+        std::string collisionText;
+        Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&SameGeometry(session.Handle(),before)&&
+               files.Read(collision,collisionText)&&collisionText=="foreign stage-name file",
+               "foreign stage survives failed preference command");
+        Expect(files.RemoveRegular(collision),"retire test-owned foreign stage for next case");
+        const auto collisionDirectory=fs::u8path(collision);
+        Expect(fs::create_directory(collisionDirectory),"create an empty directory with the exact stage name");
+        Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&fs::is_directory(collisionDirectory),
+               "unowned empty stage-name directory survives");
+        Expect(fs::remove(collisionDirectory),"retire only test-owned empty directory");
+        const auto linkedTarget=dir/"unrelated.txt";
+        Expect(files.Write(linkedTarget.u8string(),"unrelated target"),"create a link target");
+        if(CreateSymbolicLinkW(collisionDirectory.c_str(),linkedTarget.c_str(),SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)){
+            Expect(Failure(session.HandlePage(PageCommand::PerformanceStyle3))&&fs::is_symlink(collisionDirectory)&&
+                   files.Read(linkedTarget.u8string(),collisionText)&&collisionText=="unrelated target",
+                   "unowned stage-name reparse point and its target survive");
+            Expect(fs::remove(collisionDirectory),"retire only test-owned link");
+        }else std::cout<<"unprivileged symlink unavailable; reparse check is not exercised\n";
+        Expect(files.RemoveRegular(linkedTarget.u8string()),"retire link target fixture");
         session.Shutdown();
     }
     // This time terminate a real child process after two physical replacements
@@ -221,7 +270,7 @@ void LockedSidecarScenario(HINSTANCE instance){
         const auto primary=(dir/"group.json").u8string();
         const auto slot=lume::shell::widget_instance_files::Path(primary,1);
         const auto marker=slot+lume::widget::PreferencesTransactionSuffix;
-        Expect(files.Write(marker,"P\n0 -\n0 .look\n")&&files.Write(marker+".0.new","unpublished first write"),
+        Expect(files.Write(marker,"GlimmPrefs2 P 1\n0 -\n0 .look\n")&&files.Write(marker+".0.new","unpublished first write"),
                "first added instance has only an interrupted preparation");
         Expect(!lume::shell::widget_instance_files::ClearForReuse(slot,".look")&&files.Exists(marker),
                "slot reuse preserves pending preference recovery");
@@ -231,6 +280,27 @@ void LockedSidecarScenario(HINSTANCE instance){
             [](const Session& value){return value.Snapshot().enabled;},".look");
         Expect(group.Restore()&&!group.HasWindow()&&!files.Exists(slot)&&!files.Exists(marker)&&!files.Exists(marker+".0.new"),
                "a marker-only additional instance recovers on group startup without creating defaults");
+    }
+    {
+        const auto primary=(dir/"blocked-group.json").u8string();
+        const auto slot=lume::shell::widget_instance_files::Path(primary,1);
+        const auto marker=slot+lume::widget::PreferencesTransactionSuffix;
+        const auto conflictingStage=fs::u8path(marker+".0.new");
+        Expect(files.Write(marker,"GlimmPrefs2 P 1\n0 -\n0 .look\n")&&fs::create_directory(conflictingStage),
+               "blocked added instance owns a marker but its stage name cannot be trusted");
+        using Session=lume::shell::PerformanceSession;
+        lume::shell::WidgetInstances<Session> group(primary,PageCommand::PerformanceInstanceFirst,PageCommand::PerformanceEnable,{},
+            [&](std::string file,Session::Notify notify){return std::make_unique<Session>(instance,std::move(file),std::move(notify),[]{},&files);},
+            [](const Session& value){return value.Snapshot().enabled;},".look");
+        Expect(group.Restore()&&!group.HasWindow()&&files.Exists(marker)&&
+               group.Selected().State().find(L"\"error\":\"rollback\"")!=std::wstring::npos,
+               "unrecoverable added widget remains a selectable error instead of being discarded");
+        Expect(group.HandlePage(PageCommand::PerformanceInstanceFirst).has_value(),"select the recovery-blocked instance explicitly");
+        Expect(fs::remove(conflictingStage),"resolve only the test's stage-name conflict");
+        Expect(Saved(group.HandlePage(PageCommand::PerformanceEnable))&&group.Selected().Running()&&!files.Exists(marker),
+               "the retained instance can retry recovery and enable directly");
+        group.Shutdown();
+        Expect(files.RemoveRegular(primary)&&files.RemoveRegular(slot),"retire only the new group fixture records");
     }
     for(const auto& [name,text]:original){(void)text;Expect(files.Remove(name),"remove only owned fixture record");}
     Expect(fs::remove(dir),"physical fixture directory is empty");

@@ -23,6 +23,7 @@ struct Files:settings::IFileStore {
     bool Read(const std::string& p,std::string& out)const override{auto it=data.find(p);if(it==data.end())return false;out=it->second;return true;}
     bool Exists(const std::string& p)const override{return data.count(p)!=0;}
     bool Write(const std::string& p,const std::string& v)override{if(fail)return false;data[p]=v;return true;}
+    bool CreateNew(const std::string& p,const std::string& text)override{return !Exists(p)&&Write(p,text);}
     bool Rename(const std::string& a,const std::string& b)override{if(fail||!Exists(a))return false;data[b]=data[a];data.erase(a);return true;}
     bool Remove(const std::string& p)override{data.erase(p);return true;}
 };
