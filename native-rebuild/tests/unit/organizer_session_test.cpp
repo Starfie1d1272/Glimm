@@ -864,7 +864,14 @@ int RenamePathIntegrity(){
     std::filesystem::create_directory(source);std::filesystem::create_directory(occupied);
     std::ofstream(source/L"child.txt")<<"source";std::ofstream(occupied/L"sentinel.txt")<<"occupied";
     const auto other=directory/L"other.txt";std::ofstream(other)<<"other";
-    Files files;std::vector<UINT_PTR> tokens;
+    struct RenameFiles:Files{
+        std::function<void()> duringSave;
+        bool Write(const std::string& path,const std::string& value)override{
+            if(duringSave)duringSave();
+            return Files::Write(path,value);
+        }
+    } files;
+    std::vector<UINT_PTR> tokens;
     shell::OrganizerSession session(GetModuleHandleW(nullptr),"rename-integrity.json",{},[]{},&files,
         [](HWND,const std::wstring&){return true;},{},false,{directory.wstring()},
         [&](HWND,POINT,const std::vector<std::wstring>&,UINT_PTR token){tokens.push_back(token);return true;});
@@ -925,8 +932,17 @@ int RenamePathIntegrity(){
     Expect(std::filesystem::exists(source/L"child.txt")&&!std::filesystem::exists(target)&&
         session.Snapshot().collections.front().items.front().path==source.u8string(),"configuration failure restores original file and references");
     contextAt(0);
+    bool guardedSave=false;const auto interfering=directory/L"interfering";
+    files.duringSave=[&]{
+        guardedSave=true;
+        Expect(!MoveFileExW(target.c_str(),interfering.c_str(),MOVEFILE_WRITE_THROUGH)&&
+            std::filesystem::exists(target)&&!std::filesystem::exists(interfering),
+            "the renamed entry is protected from a second move throughout configuration persistence");
+    };
     auto success=respond(L"renamed",true,false);
     SendMessageW(hwnd,WM_KEYDOWN,VK_F2,0);success.join();
+    files.duringSave={};
+    Expect(guardedSave,"real rename reached configuration persistence");
     const auto after=session.Snapshot();
     const auto& originalChild=organizer::Find(before,childCollection)->items.front();
     const auto& renamedChild=organizer::Find(after,childCollection)->items.front();
@@ -946,8 +962,8 @@ int RenamePathIntegrity(){
         Expect(identity.has_value(),"capture selected file identity");
         std::filesystem::rename(original,retired);
         std::ofstream(original)<<"replacement";
-        ItemRenameFile stale(original.wstring(),*identity);
-        Expect(!stale,"a replacement path is not the originally selected file");
+        ItemRenameFile staleIdentity(original.wstring(),*identity);
+        Expect(!staleIdentity,"a replacement path is not the originally selected file");
         Expect(std::filesystem::exists(original)&&std::filesystem::exists(retired),"both original and replacement survive stale identity rejection");
     }
     {

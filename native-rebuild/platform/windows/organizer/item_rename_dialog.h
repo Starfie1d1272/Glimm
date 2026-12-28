@@ -133,6 +133,10 @@ private:
             }
             return 0;
         }
+        // A synchronous command from another window/thread can destroy this
+        // editor while GetMessage is dispatching sent messages. Wake its modal
+        // loop even when no ordinary queued input follows the destruction.
+        if(message==WM_DESTROY)PostThreadMessageW(GetCurrentThreadId(),WM_NULL,0,0);
         if(self&&!self->submitting&&((message==WM_COMMAND&&LOWORD(w)==IDCANCEL)||message==WM_CLOSE)){
             DestroyWindow(window);return 0;
         }
