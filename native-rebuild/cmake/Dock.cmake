@@ -1,6 +1,13 @@
-add_library(lume-dock-runtime STATIC
+add_library(lume-top-bar-runtime STATIC
   platform/windows/menu_bar/top_status_bar.cpp
-  platform/windows/control_center/promoted_tray.cpp
+  platform/windows/control_center/promoted_tray.cpp)
+target_include_directories(lume-top-bar-runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(lume-top-bar-runtime PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(lume-top-bar-runtime PUBLIC lume-widget-ui
+  PRIVATE user32 gdi32 shell32 ole32 oleaut32 uuid dwmapi comctl32 shcore imm32 advapi32 windowscodecs)
+lume_enable_native_warnings(lume-top-bar-runtime)
+
+add_library(lume-dock-runtime STATIC
   platform/windows/dock/dock_sources.cpp
   platform/windows/dock/dock_desktop_layer.cpp
   platform/windows/dock/dock_window.cpp
@@ -27,4 +34,11 @@ target_compile_definitions(lume-control-center PRIVATE UNICODE _UNICODE WIN32_LE
 target_link_libraries(lume-control-center PRIVATE lume-core lume-window-surface lume-widget-ui lume-widget-material lume-native-calendar
   lume-platform-windows user32 ole32 oleaut32 shell32 dwmapi wlanapi dxva2 wbemuuid iphlpapi runtimeobject uuid)
 lume_enable_native_warnings(lume-control-center)
-target_link_libraries(lume-dock-session PRIVATE lume-control-center)
+# The optional top-bar resource owner participates in the shell's shared panel
+# and display policy without owning the Dock or the taskbar takeover.
+add_library(lume-top-bar-session STATIC apps/shell/top_bar_session.cpp)
+target_include_directories(lume-top-bar-session PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(lume-top-bar-session PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(lume-top-bar-session PUBLIC lume-top-bar-runtime PRIVATE lume-control-center shell32)
+lume_enable_native_warnings(lume-top-bar-session)
+target_link_libraries(lume-dock-session PRIVATE lume-control-center lume-top-bar-session)

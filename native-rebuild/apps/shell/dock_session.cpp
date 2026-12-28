@@ -2,9 +2,8 @@
 #include <iptypes.h>
 #include "apps/shell/dock_session.h"
 #include "platform/windows/control_center/control_center_window.h"
-#include "platform/windows/control_center/system_status_monitor.h"
+#include "apps/shell/top_bar_session.h"
 #include "platform/windows/control_center/system_controls.h"
-#include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/dock_summon_edge.h"
@@ -51,7 +50,7 @@ namespace {
 std::atomic_bool openingNotificationArea = false;
 constexpr UINT IconsUpdated = WM_APP + 0x7b1, RecycleDropped = WM_APP + 0x7b5, SummonedDockDismissed = WM_APP + 0x7b6;
 constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7;
-constexpr UINT DockLayoutLost = WM_APP + 0x7bb, TopStatusObserve = WM_APP + 0x7bc;
+constexpr UINT DockLayoutLost = WM_APP + 0x7bb;
 constexpr UINT_PTR SettleTimer = 0x7b2, PollTimer = 0x7b3, PrepareTimer = 0x7b4;
 constexpr UINT_PTR EdgeSummonTimer = 0x7b8, EdgeLeaveTimer = 0x7ba;
 constexpr UINT_PTR MotionTimer = 0x7b9;
@@ -251,10 +250,8 @@ struct DockSession::Impl {
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
     lume::platform::windows::ControlCenterWindow controlCenter;
-    control_center::PromotedTrayBridge promotedTray;
     std::shared_ptr<std::atomic_bool> nativeTrayFallback=std::make_shared<std::atomic_bool>(false);
-    TopStatusBar topStatusBar;
-    std::optional<window_layer::Context> pendingTopStatus;
+    TopBarSession topBar;
     std::vector<unsigned> statusCoverage;
     lume::platform::windows::ControlCenterWindow::Material ControlCenterLook() const {
         using M = lume::platform::windows::ControlCenterWindow::Material;
@@ -350,9 +347,8 @@ struct DockSession::Impl {
         return result;
     }
     void StopDocks() {
-        controlCenter.Close();
-        pendingTopStatus.reset();
-        topStatusBar.Stop();
+        if (!topBar.Running()) controlCenter.Close();
+        topBar.Stop();
         statusCoverage.clear();
         EndSummon();
         for (auto& window : docks) window->Stop();
@@ -376,6 +372,11 @@ struct DockSession::Impl {
          std::function<bool()> visible, settings::IFileStore* f)
         : instance(i), options(std::move(o)), notify(std::move(n)), openManager(std::move(manager)),
           openSettings(std::move(settings)), managerVisible(std::move(visible)), files(f ? *f : local),
+          topBar(i, options.verification, {
+              [this](TopBarSession::Action action,HWND owner,RECT anchor){HandleTopBarAction(action,owner,anchor);},
+              [this]{return controlCenter.IsOpen();},
+              [this]{return controlCenter.Handle();},
+              [this]{controlCenter.Close();}}),
           launchpad(i, LaunchpadPorts{
               [this] {
                   if (!collectionId.empty()) {
@@ -638,7 +639,7 @@ struct DockSession::Impl {
             {"showNotificationArea", prefs.showNotificationArea},
             {"mirrorTaskbarPins", prefs.mirrorTaskbarPins}, {"hiddenTaskbarPinsCount", prefs.hiddenTaskbarPins.size()},
             {"replaceTaskbar",prefs.replaceTaskbar}, {"reserveWorkArea",prefs.reserveWorkArea},
-            {"topStatusBar",prefs.topStatusBar}, {"topStatusBarReserve",prefs.topStatusBarReserve}, {"topStatusBarAllDisplays",prefs.topStatusBarAllDisplays},{"topStatusBarAutoDedup",prefs.topStatusBarAutoDedup},{"topStatusBarRunning",topStatusBar.Running()}, {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
+            {"topStatusBar",prefs.topStatusBar}, {"topStatusBarReserve",prefs.topStatusBarReserve}, {"topStatusBarAllDisplays",prefs.topStatusBarAllDisplays},{"topStatusBarAutoDedup",prefs.topStatusBarAutoDedup},{"topStatusBarRunning",topBar.Running()}, {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
             {"summonHotkeyRegistered",summonHotkeyRegistered},
             {"launchpadScale",prefs.launchpadScale},{"launchpadIconScale",prefs.launchpadIconScale},
@@ -887,7 +888,7 @@ struct DockSession::Impl {
     bool Refresh(bool force = false) {
         if (!ready) return false;
         if (gameIdle && !force && !summoned) {nativeTrayFallback->store(false);return true;}
-        if(nativeTrayFallback->exchange(false)&&options.revealNativeTray){promotedTray.CancelActivation();options.revealNativeTray();}
+        if(nativeTrayFallback->exchange(false)&&options.revealNativeTray){topBar.CancelTrayActivation();options.revealNativeTray();}
         bool inventoryChanged = false;
         const auto now = GetTickCount64();
         if (force || now - checkedScreens >= 1000) {
@@ -905,16 +906,11 @@ struct DockSession::Impl {
             error = "runtime";
             return FinishLayout(false);
         }
-        SyncTopStatusBar(prefs.topStatusBarAllDisplays ? screens : std::vector<DisplayMonitor>{screens[Primary(screens)-1]});
+        if (!topBar.Configure({prefs.topStatusBar,prefs.topStatusBarReserve,prefs.topStatusBarAllDisplays,
+                              prefs.topStatusBarAutoDedup},screens))
+            diag::Log("dock","top status bar unavailable");
         std::vector<unsigned> coverage;
-        for (const auto& display:desired) {
-            unsigned controls=0;
-            if (prefs.topStatusBarAutoDedup) {
-                if (topStatusBar.Covers(display,TopStatusBar::Action::Controls)) controls|=1;
-                if (topStatusBar.Covers(display,TopStatusBar::Action::Tray)) controls|=2;
-            }
-            coverage.push_back(controls);
-        }
+        for (const auto& display:desired) coverage.push_back(topBar.DedupCoverage(display));
         const bool coverageChanged=coverage!=statusCoverage;
         const bool moved = desired != projected;
         auto running = dock_sources::RunningApps();
@@ -954,8 +950,8 @@ struct DockSession::Impl {
             auto visible=items;
             if (statusCoverage[slot]) {
                 visible.erase(std::remove_if(visible.begin(),visible.end(),[&](const auto& item) {
-                    return (item.kind==dock::Kind::SystemTray&&(statusCoverage[slot]&1)) ||
-                           (item.kind==dock::Kind::NotificationArea&&(statusCoverage[slot]&2));
+                    return (item.kind==dock::Kind::SystemTray&&(statusCoverage[slot]&TopBarSession::Controls)) ||
+                           (item.kind==dock::Kind::NotificationArea&&(statusCoverage[slot]&TopBarSession::Tray));
                 }),visible.end());
                 if (!visible.empty()&&visible.back().kind==dock::Kind::Separator) visible.pop_back();
             }
@@ -965,7 +961,7 @@ struct DockSession::Impl {
             }
         }
         UpdateIcons();
-        if (prefs.controlCenter && !topStatusBar.Covers(projected[activeSlot],TopStatusBar::Action::Controls) && !controlCenter.IsOpen()) controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
+        if (prefs.controlCenter && !topBar.CoversControls(projected[activeSlot]) && !controlCenter.IsOpen()) controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
         return FinishLayout(true, inventoryChanged);
     }
     bool FullscreenEdgeOptIn() const { return prefs.summonMode == dock::SummonMode::EdgeFullscreen; }
@@ -1058,11 +1054,7 @@ struct DockSession::Impl {
         return slot < projected.size() && window_layer::ToolbarFullscreenOn(projected[slot].bounds,front);
     }
     void ObserveFullscreenEdge(const window_layer::Context& front, bool protectDockEdge) {
-        if (helper && topStatusBar.Running()) {
-            const bool queued=pendingTopStatus.has_value();
-            pendingTopStatus=front;
-            if (!queued && !PostMessageW(helper,TopStatusObserve,0,0)) pendingTopStatus.reset();
-        }
+        topBar.Observe(front);
         if (!helper || !edgeSummoned || fullscreenEdgeDismissQueued) return;
         const bool fullscreen = FullscreenOnDisplay(front, summonedSlot);
         const bool passive = summonedSlot < projected.size() && window_layer::PassiveFullscreenOn(projected[summonedSlot].bounds,front);
@@ -1255,16 +1247,6 @@ struct DockSession::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (self && message == WM_HOTKEY && w == SummonHotkeyId) { self->BeginShortcutSummon(); return 0; }
-        if (self && message == TopStatusObserve) {
-            if (self->pendingTopStatus) {
-                auto context=std::move(*self->pendingTopStatus);
-                self->pendingTopStatus.reset();
-                self->topStatusBar.Observe(context);
-                const auto owner=GetWindow(self->controlCenter.Handle(),GW_OWNER);
-                if (owner && self->topStatusBar.Owns(owner) && !IsWindowVisible(owner)) self->controlCenter.Close();
-            }
-            return 0;
-        }
         if (self && message == DockLayoutLost) {
             // A queued failure from an already recovered or removed Dock is
             // stale. Only a currently unavailable surface withdraws takeover.
@@ -1630,55 +1612,18 @@ struct DockSession::Impl {
             diag::Log("dock-notification-area", "Unable to start Explorer request");
         }
     }
-    void SyncTopStatusBar(const std::vector<DisplayMonitor>& displays) {
-        if (!prefs.topStatusBar) {
-            if (topStatusBar.Running()) { controlCenter.Close();topStatusBar.Stop(); }
-            return;
+    void HandleTopBarAction(TopBarSession::Action action, HWND owner, RECT anchor) {
+        launchpad.Hide();
+        if (action==TopBarSession::Action::Controls) {
+            controlCenter.Toggle(instance,owner,anchor,ControlCenterLook(),dock::Edge::Top);
+        } else if (action==TopBarSession::Action::NativeTray) {
+            controlCenter.Close();
+            if(options.revealNativeTray)options.revealNativeTray();
+        } else if (action==TopBarSession::Action::Tray) {
+            controlCenter.Close();
+            RequestNotificationArea({(anchor.left+anchor.right)/2,anchor.bottom+MulDiv(6,GetDpiForWindow(owner),96)},
+                control_center::TrayPlacement::Below,MonitorFromWindow(owner,MONITOR_DEFAULTTONULL));
         }
-        const bool running=topStatusBar.Apply(instance,displays,prefs.topStatusBarReserve,!options.verification,
-            [this](TopStatusBar::Action action,HWND owner,RECT anchor) {
-                if (action==TopStatusBar::Action::Controls) {
-                    launchpad.Hide();
-                    controlCenter.Toggle(instance,owner,anchor,ControlCenterLook(),dock::Edge::Top);
-                } else if (action==TopStatusBar::Action::NativeTray) {
-                    promotedTray.CancelActivation();
-                    launchpad.Hide();controlCenter.Close();
-                    if(options.revealNativeTray)options.revealNativeTray();
-                } else if (action==TopStatusBar::Action::Tray) {
-                    promotedTray.CancelActivation();
-                    launchpad.Hide();controlCenter.Close();
-                    RequestNotificationArea({(anchor.left+anchor.right)/2,anchor.bottom+MulDiv(6,GetDpiForWindow(owner),96)},
-                        control_center::TrayPlacement::Below,MonitorFromWindow(owner,MONITOR_DEFAULTTONULL));
-                } else if (!options.verification) {
-                    if (action==TopStatusBar::Action::Input) {
-                        // Native language settings are the safe initial
-                        // entry; do not inject Win+Space and cycle layouts.
-                        ShellExecuteW(owner,L"open",L"ms-settings:regionlanguage",nullptr,nullptr,SW_SHOWNORMAL);
-                    } else {
-                        const wchar_t* page=L"ms-settings:dateandtime";
-                        if(action==TopStatusBar::Action::Network)page=L"ms-settings:network-status";
-                        if(action==TopStatusBar::Action::Volume)page=L"ms-settings:sound";
-                        if(action==TopStatusBar::Action::Battery)page=L"ms-settings:powersleep";
-                        ShellExecuteW(owner,L"open",page,nullptr,nullptr,SW_SHOWNORMAL);
-                    }
-                }
-            },[this](HWND) {
-                TopStatusLabels labels;
-                if (options.verification) return labels;
-                const auto status = lume::platform::windows::control_center::SharedSystemStatus()->Poll(!controlCenter.IsOpen());
-                labels.ethernet = status.ethernet;
-                labels.wifiConnected = status.wifiConnected;
-                labels.networkAvailable = status.ethernet || status.wifiConnected || status.wifi.available || status.wifi.on;
-                labels.audioAvailable = status.audioAvailable;
-                labels.muted = status.muted;
-                labels.volume = std::clamp(status.volume, 0, 100);
-                labels.batteryAvailable = status.batteryAvailable;
-                labels.charging = status.charging;
-                labels.batteryPercent = std::clamp(status.battery, 0, 100);
-                return labels;
-            },[this](bool active){return promotedTray.Poll(active&&!options.verification);},
-              [this](const std::wstring& id,bool context){return !options.verification&&promotedTray.Activate(id,context);});
-        if (!running) diag::Log("dock","top status bar unavailable");
     }
     void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}, std::size_t displayed = DockWindow::None) {
         if (index >= items.size()) return;

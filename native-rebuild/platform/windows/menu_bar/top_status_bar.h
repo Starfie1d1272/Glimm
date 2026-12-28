@@ -32,6 +32,7 @@ public:
     ~TopStatusBar();
     bool Apply(HINSTANCE, const std::vector<DisplayMonitor>&, bool reserve, bool systemEffects,
                Activate, Status, TrayStatus={}, TrayActivate={});
+    bool Matches(const std::vector<DisplayMonitor>&, bool reserve, bool systemEffects) const;
     void Observe(const window_layer::Context&);
     void Stop();
     bool Running() const;
