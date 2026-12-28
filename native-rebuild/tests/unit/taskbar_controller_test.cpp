@@ -43,7 +43,10 @@ public:
         return transparency && transparencyAcquireError != Error::None ? transparencyAcquireError : acquireError;
     }
     void Release() override { ++releases; }
-    Error ReadAutoHide(bool& v) override { ++touches; v = autoHide; return Error::None; }
+    Appearance autoHideOwner{10, 20, 30};
+    Error ReadAutoHide(bool& v, Appearance* owner) override {
+        ++touches; v = autoHide; if (owner) *owner = autoHideOwner; return Error::None;
+    }
     Error SetAutoHide(bool v) override {
         Record before; Check(files && Decode(files->data.at("taskbar.json"), before) && before.ownsAutoHide,
                              "durable auto-hide recovery precedes system mutation");
@@ -120,10 +123,13 @@ int main() {
         hidden.fullyHidden = false;
         Check(c.Tick() && hidden.fullyHidden && c.Journal().hiddenTaskbars[0].visible,
               "Explorer reveal is suppressed without overwriting original visibility");
+        hidden.autoHide = false;
+        hidden.autoHideOwner.processCreated = 31; // Reused HWND and PID.
         hidden.visibility[0].processCreated = 31;
         hidden.visibility.erase(hidden.visibility.begin() + 1);
-        Check(c.Tick() && c.Journal().hiddenTaskbars.size() == 1 &&
-              c.Journal().hiddenTaskbars[0].processCreated == 31, "Explorer restart and display removal retire obsolete identities");
+        Check(c.Tick() && hidden.autoHide && hidden.fullyHidden && c.Journal().hiddenTaskbars.size() == 1 &&
+              c.Journal().hiddenTaskbars[0].processCreated == 31 && !c.Snapshot().transparencyRequested,
+              "Explorer restart restores full hiding, retires obsolete identities and keeps transparency off");
         p.hideBehavior = HideBehavior::AutoHide;
         Check(c.Apply(p) && !hidden.fullyHidden && hidden.autoHide && c.Journal().hiddenTaskbars.empty() &&
               c.Snapshot().transparencyRequested && hidden.core && hidden.starts == 1,
@@ -177,6 +183,12 @@ int main() {
         port.autoHide=false;
         Check(c.Tick() && c.Tick() && !port.autoHide && !c.Snapshot().effectiveAutoHide && !c.Journal().ownsAutoHide,
               "native change supersedes maintenance without repeated writes");
+        ++port.autoHideOwner.processCreated; // Reused HWND and PID.
+        Check(c.Tick() && port.autoHide && c.Snapshot().effectiveAutoHide && c.Journal().ownsAutoHide,
+              "new Explorer lifetime clears a previous native override and reapplies the preference");
+        port.autoHide = false;
+        Check(c.Tick() && !port.autoHide && !c.Journal().ownsAutoHide,
+              "native override is still respected for the replacement Explorer");
         p.autoHideTaskbar=false; Check(c.Apply(p), "explicit hide request withdrawn");
         p.autoHideTaskbar=true;
         Check(c.Apply(p) && port.autoHide && c.Journal().ownsAutoHide && c.Shutdown() && !port.autoHide,

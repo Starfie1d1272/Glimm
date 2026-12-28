@@ -143,10 +143,18 @@ bool Controller::ApplyHiding(const Preferences& preferences) {
         hideApplied_ = true;
         return true;
     }
-    if (yieldedAutoHide_) return true;
     bool current = false;
-    auto error = port_.ReadAutoHide(current);
+    Appearance owner;
+    auto error = port_.ReadAutoHide(current, &owner);
     if (error != Error::None) return Fail(error);
+    // Adapted from Lume v1.2.0 (AGPL-3.0): a native override applies only
+    // to the observed Explorer taskbar, not to its replacement.
+    if (owner.window && owner.process && owner.processCreated) {
+        if (autoHideOwner_ && !SameTarget(*autoHideOwner_, owner))
+            observingAutoHide_ = yieldedAutoHide_ = false;
+        autoHideOwner_ = owner;
+    }
+    if (yieldedAutoHide_) return true;
     if (!current && observingAutoHide_) {
         // The OS/user changed a previously confirmed state. Do not fight it on every tick.
         if (record_.ownsAutoHide) {

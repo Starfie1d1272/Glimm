@@ -24,7 +24,7 @@ public:
         mode=taskbar::Mode::Windows11X64;return taskbar::Error::None;
     }
     void Release()override{if(owns){++fixture.released;owns=false;}}
-    taskbar::Error ReadAutoHide(bool& value)override{value=fixture.hidden;return taskbar::Error::None;}
+    taskbar::Error ReadAutoHide(bool& value,taskbar::Appearance*)override{value=fixture.hidden;return taskbar::Error::None;}
     taskbar::Error SetAutoHide(bool value)override{fixture.hidden=value;return taskbar::Error::None;}
     taskbar::Error ReadVisibility(std::vector<taskbar::Visibility>& out)override{
         taskbar::Visibility value;value.window=10;value.process=20;value.processCreated=30;
