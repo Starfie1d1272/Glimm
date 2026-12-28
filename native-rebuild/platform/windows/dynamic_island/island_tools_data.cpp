@@ -1,5 +1,6 @@
 #include "platform/windows/dynamic_island/island_tools_data.h"
 #include "platform/windows/text_util.h"
+#include "platform/windows/diagnostics/runtime_log.h"
 #include "vendor/nlohmann/json.hpp"
 #include <shellapi.h>
 #include <shlobj.h>
@@ -7,6 +8,10 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <chrono>
+#include <limits>
+#include <string_view>
+#include <cwchar>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
@@ -18,6 +23,37 @@
 namespace lume::platform::windows {
 namespace {
 using Microsoft::WRL::ComPtr;
+using ClipboardPolicy=dynamic_island::ClipboardPolicy;
+std::uint64_t ClipboardNow(){
+    const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return now>0?static_cast<std::uint64_t>(now):1;
+}
+constexpr std::uint64_t DayMillis=86400000;
+bool IsLink(const IslandClip& clip){
+    if(clip.kind!=IslandClip::Kind::Text)return false;
+    const auto begin=clip.text.find_first_not_of(L" \t\r\n");
+    if(begin==std::wstring::npos)return false;
+    const auto end=clip.text.find_last_not_of(L" \t\r\n");
+    const auto link=std::wstring_view(clip.text).substr(begin,end-begin+1);
+    return ((link.size()>7&&_wcsnicmp(link.data(),L"http://",7)==0)||(link.size()>8&&_wcsnicmp(link.data(),L"https://",8)==0))&&
+        link.find_first_of(L" \t\r\n")==std::wstring_view::npos;
+}
+bool Matches(const IslandClip& clip,ClipboardPolicy::Filter filter){
+    using Filter=ClipboardPolicy::Filter;
+    switch(filter){
+    case Filter::Text:return clip.kind==IslandClip::Kind::Text&&!IsLink(clip);
+    case Filter::Links:return IsLink(clip);
+    case Filter::Images:return clip.kind==IslandClip::Kind::Image;
+    case Filter::Files:return clip.kind==IslandClip::Kind::Files;
+    default:return true;
+    }
+}
+void Touch(IslandClip& clip){
+    const auto now=ClipboardNow();
+    if(!clip.firstCopyAt)clip.firstCopyAt=now;
+    clip.lastCopyAt=std::max(clip.firstCopyAt,now);
+    if(clip.copyCount<std::numeric_limits<std::uint32_t>::max())++clip.copyCount;
+}
 constexpr std::size_t MaxImage=64u*1024u*1024u,HistoryBudget=96u*1024u*1024u,DiskLimit=128u*1024u*1024u;
 UINT PngFormat(){static const auto format=RegisterClipboardFormatW(L"PNG");return format;}
 UINT EffectFormat(){static const auto format=RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);return format;}
@@ -170,25 +206,28 @@ struct ImageFiles {
         ReadProtected(File(id),MaxImage+65536,[&](const BYTE* data,std::size_t size){if(size<=MaxImage)result.assign(data,data+size);});
         return result;
     }
-    void Write(std::uint64_t id){
+    bool Write(std::uint64_t id){
         Bytes image;
         {
             std::lock_guard<std::mutex> lock(mutex);
             const auto found=pending.find(id);
-            if(found==pending.end())return;
+            if(found==pending.end())return true;
             image=found->second;
         }
         // Keep only the image actually being written alive outside the queue.
-        if(!WriteProtected(File(id),image->data(),image->size()))return;
+        if(!WriteProtected(File(id),image->data(),image->size()))return false;
         std::lock_guard<std::mutex> lock(mutex);
         if(const auto found=pending.find(id);found!=pending.end()&&found->second==image){
             pendingBytes-=image->size();
             pending.erase(found);
         }
+        return true;
     }
     // Runs before writing this snapshot. All files present belong to earlier passes.
-    void Collect(const std::unordered_set<std::uint64_t>& keep){
+    bool Collect(const std::unordered_set<std::uint64_t>& keep){
         std::error_code error;
+        if(!std::filesystem::exists(folder,error))return !error;
+        bool ok=true;
         for(std::filesystem::directory_iterator it(folder,error),end;!error&&it!=end;it.increment(error)){
             const auto name=it->path().filename().wstring();
             const auto digits=name.find_first_not_of(L"0123456789");
@@ -197,8 +236,11 @@ struct ImageFiles {
             const bool temporary=tail.size()>8&&tail.compare(0,5,L".bin.")==0&&tail.compare(tail.size()-4,4,L".tmp")==0;
             if(tail!=L".bin"&&!temporary)continue;
             const auto id=std::wcstoull(name.c_str(),nullptr,10);
-            if(temporary||(!keep.count(id)&&!Waiting(id)))DeleteFileW(it->path().c_str());
+            if(temporary||(!keep.count(id)&&!Waiting(id))){
+                if(!DeleteFileW(it->path().c_str())&&GetLastError()!=ERROR_FILE_NOT_FOUND)ok=false;
+            }
         }
+        return ok&&!error;
     }
 };
 }
@@ -284,8 +326,8 @@ std::wstring IslandClipLabel(const IslandClip& clip,bool english){
 struct IslandToolsData::Storage {
     std::filesystem::path file;
     std::mutex mutex;std::condition_variable wake,idle;
-    struct Snapshot {std::deque<std::shared_ptr<const IslandClip>> history;std::vector<std::wstring> files;};
-    Snapshot pending;bool dirty=false,busy=false,stop=false;
+    struct Snapshot {std::deque<std::shared_ptr<const IslandClip>> history;std::vector<std::wstring> files;bool privacyCleanup=false;};
+    Snapshot pending;bool dirty=false,busy=false,stop=false,lastSuccess=true,writesBlocked=false;
     std::thread worker;
     std::shared_ptr<ImageFiles> images;
     explicit Storage(std::filesystem::path value):file(std::move(value)),images(std::make_shared<ImageFiles>(file.wstring()+L".images")){}
@@ -299,6 +341,7 @@ struct IslandToolsData::Storage {
     static bool Stored(const IslandClip& clip){return clip.kind==IslandClip::Kind::Image&&clip.image.empty()&&clip.loadImage;}
     ~Storage(){if(worker.joinable()){{std::lock_guard<std::mutex> lock(mutex);stop=true;}wake.notify_one();worker.join();}}
     void Queue(Snapshot next,IslandClip* image){
+        if(writesBlocked)return; // Never overwrite unreadable prior stash during private-session recovery.
         std::unordered_set<std::uint64_t> keep;
         for(const auto& clip:next.history)if(clip->kind==IslandClip::Kind::Image)keep.insert(clip->id);
         images->DiscardRemoved(keep);
@@ -307,23 +350,34 @@ struct IslandToolsData::Storage {
         std::lock_guard<std::mutex> lock(mutex);pending=std::move(next);dirty=true;
         if(!worker.joinable())worker=std::thread([this]{Run();});wake.notify_one();
     }
-    void Flush(){std::unique_lock<std::mutex> lock(mutex);idle.wait(lock,[this]{return !dirty&&!busy;});}
+    bool Flush(){std::unique_lock<std::mutex> lock(mutex);idle.wait(lock,[this]{return !dirty&&!busy;});return !writesBlocked&&lastSuccess;}
     void Run(){
         for(;;){Snapshot snapshot;
             {std::unique_lock<std::mutex> lock(mutex);wake.wait(lock,[this]{return stop||dirty;});if(!dirty&&stop)return;
              snapshot=pending;dirty=false;busy=true;}
-            try{
-                std::unordered_set<std::uint64_t> keep;for(const auto& clip:snapshot.history)if(Stored(*clip))keep.insert(clip->id);
-                images->Collect(keep);
-                for(const auto& clip:snapshot.history)if(Stored(*clip))images->Write(clip->id);
-                Save(snapshot);
-            }catch(...){}
-            {std::lock_guard<std::mutex> lock(mutex);busy=false;}idle.notify_all();
+            bool ok=false;
+            const unsigned attempts=snapshot.privacyCleanup?2u:1u;
+            for(unsigned attempt=0;attempt<attempts&&!ok;++attempt){
+                if(attempt)std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                try{
+                    std::unordered_set<std::uint64_t> keep;for(const auto& clip:snapshot.history)if(Stored(*clip))keep.insert(clip->id);
+                    const bool cleaned=images->Collect(keep);
+                    if(!cleaned)diag::Log("island-tools","image-cleanup-failed");
+                    bool imagesSaved=true;
+                    for(const auto& clip:snapshot.history)if(Stored(*clip)&&!images->Write(clip->id))imagesSaved=false;
+                    if(!imagesSaved)diag::Log("island-tools","image-write-failed");
+                    const bool saved=Save(snapshot);
+                    if(!saved)diag::Log("island-tools","history-write-failed");
+                    ok=cleaned&&imagesSaved&&saved;
+                }catch(...){diag::Log("island-tools","persistence-failed");}
+            }
+            {std::lock_guard<std::mutex> lock(mutex);lastSuccess=ok;busy=false;}idle.notify_all();
         }
     }
-    void Save(const Snapshot& snapshot){
+    bool Save(const Snapshot& snapshot){
         using json=nlohmann::json;json value={{"schema",1},{"history",json::array()},{"files",json::array()}};
         for(const auto& clip:snapshot.history){json row={{"id",clip->id},{"kind",static_cast<int>(clip->kind)},{"text",text::Utf8(clip->text)},
+            {"firstCopyAt",clip->firstCopyAt},{"lastCopyAt",clip->lastCopyAt},{"copyCount",clip->copyCount},
             {"effect",clip->effect},{"imageType",static_cast<int>(clip->imageType)},{"files",json::array()},{"image",json::binary(clip->image)}};
             if(Stored(*clip)&&clip->thumbnail){
                 // The image itself is in its own file; keep what a restart needs to list it.
@@ -333,8 +387,8 @@ struct IslandToolsData::Storage {
             }
             for(const auto& path:clip->files)row["files"].push_back(text::Utf8(path));value["history"].push_back(std::move(row));}
         for(const auto& path:snapshot.files)value["files"].push_back(text::Utf8(path));
-        const auto bytes=json::to_cbor(value);if(bytes.size()>DiskLimit)return;
-        WriteProtected(file,bytes.data(),bytes.size());
+        const auto bytes=json::to_cbor(value);if(bytes.size()>DiskLimit)return false;
+        return WriteProtected(file,bytes.data(),bytes.size());
     }
     // Restores an entry whose image lives in its own file.
     bool Restore(const nlohmann::json& row,IslandClip& clip){
@@ -348,18 +402,24 @@ struct IslandToolsData::Storage {
         std::memcpy(bitmap->pixels.data(),thumb->get_binary().data(),bitmap->pixels.size()*4);
         clip.thumbnail=std::move(bitmap);clip.loadImage=[files=images,id=clip.id]{return files->Get(id);};return true;
     }
-    void Load(IslandToolsData& tools){
+    bool Load(IslandToolsData& tools,bool restoreClipboard){
         try{
             nlohmann::json value;
-            if(!ReadProtected(file,DiskLimit,[&](const BYTE* data,std::size_t size){value=nlohmann::json::from_cbor(data,data+size);}))return;
-            if(value.at("schema")!=1||!value.at("history").is_array()||!value.at("files").is_array())return;
+            if(!ReadProtected(file,DiskLimit,[&](const BYTE* data,std::size_t size){value=nlohmann::json::from_cbor(data,data+size);})){
+                std::error_code error;return !std::filesystem::exists(file,error)&&!error;
+            }
+            if(value.at("schema")!=1||!value.at("files").is_array()||(restoreClipboard&&!value.at("history").is_array()))return false;
             std::size_t budget=0;
-            for(const auto& row:value["history"]){
+            if(restoreClipboard)for(const auto& row:value["history"]){
                 // Preferences are loaded by the session after this data model.
                 // Keep the full supported history until that limit is applied.
                 if(tools.history.size()>=IslandClipboardMaxLimit)break;
                 IslandClip clip;const int kind=row.at("kind").get<int>();if(kind<0||kind>2)continue;clip.kind=static_cast<IslandClip::Kind>(kind);
                 if(const auto id=row.find("id");id!=row.end()&&id->is_number_unsigned())clip.id=id->get<std::uint64_t>();
+                const auto integer=[&](const char* key)->std::uint64_t{const auto field=row.find(key);return field!=row.end()&&field->is_number_unsigned()?field->get<std::uint64_t>():0;};
+                clip.firstCopyAt=integer("firstCopyAt");clip.lastCopyAt=integer("lastCopyAt");
+                const auto count=integer("copyCount");
+                if(count&&count<=std::numeric_limits<std::uint32_t>::max())clip.copyCount=static_cast<std::uint32_t>(count);
                 clip.text=text::Wide(row.at("text").get<std::string>());if(clip.text.size()>IslandTextLimit)continue;
                 clip.effect=row.value("effect",DWORD(DROPEFFECT_COPY));if(clip.effect!=DROPEFFECT_MOVE)clip.effect=DROPEFFECT_COPY;
                 for(const auto& path:row.at("files")){if(clip.files.size()>=200)break;clip.files.push_back(text::Wide(path.get<std::string>()));}
@@ -372,11 +432,22 @@ struct IslandToolsData::Storage {
             }
             for(const auto& path:value["files"]){if(tools.files.size()>=32)break;const auto wide=text::Wide(path.get<std::string>());
                 if(!wide.empty()&&wide.size()<=32760&&GetFileAttributesW(wide.c_str())!=INVALID_FILE_ATTRIBUTES&&std::find(tools.files.begin(),tools.files.end(),wide)==tools.files.end())tools.files.push_back(wide);}
-        }catch(...){tools.history.clear();tools.files.clear();}
+            return true;
+        }catch(...){tools.history.clear();tools.files.clear();return false;}
     }
 };
-IslandToolsData::IslandToolsData(std::filesystem::path file){
-    if(!file.empty()){storage_=std::make_unique<Storage>(std::move(file));storage_->Load(*this);}
+IslandToolsData::IslandToolsData(std::filesystem::path file,bool restoreClipboard){
+    if(!file.empty()){
+        storage_=std::make_unique<Storage>(std::move(file));
+        const bool loaded=storage_->Load(*this,restoreClipboard);
+        if(!restoreClipboard){
+            // Clear-on-exit is a session boundary, also after crashes or failed
+            // writes. Never expose previous history; preserve the independent stash.
+            clipboardPolicy.clearOnExit=true;
+            if(loaded)storage_->Queue({history,files,true},nullptr);
+            else{storage_->writesBlocked=true;diag::Log("island-tools","private-session-stash-load-failed");}
+        }
+    }
     for(const auto& clip:history)if(clip->id>=nextClipId_)nextClipId_=clip->id+1;
     std::unordered_set<std::uint64_t> seen;bool migrated=false;
     for(auto& entry:history){
@@ -395,6 +466,13 @@ IslandToolsData::IslandToolsData(std::filesystem::path file){
         entry=std::move(clip);
         migrated=true;
     }
+    // Legacy data has no timestamps. Start its retention clock at migration;
+    // never invent a past date or discard it just because the metadata is absent.
+    const auto now=ClipboardNow();
+    for(auto& entry:history)if(!entry->firstCopyAt||entry->lastCopyAt<entry->firstCopyAt||entry->lastCopyAt>now){
+        auto clip=std::make_shared<IslandClip>(*entry);
+        clip->firstCopyAt=clip->lastCopyAt=now;entry=std::move(clip);migrated=true;
+    }
     if(migrated)Changed();
 }
 IslandToolsData::~IslandToolsData()=default;
@@ -409,9 +487,65 @@ bool IslandToolsData::TrimHistory(){
     }
     return false;
 }
-void IslandToolsData::ApplyPreferences(bool clipboard,bool stash,std::size_t limit){
+void IslandToolsData::ApplyPreferences(bool clipboard,bool stash,std::size_t limit,ClipboardPolicy policy){
     clipboardEnabled=clipboard;stashEnabled=stash;clipboardLimit=std::clamp(limit,std::size_t(1),IslandClipboardMaxLimit);
+    clipboardPolicy=policy.Valid()?policy:ClipboardPolicy{};
+    // Expiration precedes the capacity trim; neither depends on presentation order.
+    ExpireHistory();
     if(TrimHistory())Changed();
+    RefreshView();
+}
+bool IslandToolsData::ExpireHistory(){
+    if(!clipboardPolicy.days)return false;
+    const auto before=history.size();
+    const auto now=ClipboardNow(),age=DayMillis*clipboardPolicy.days;
+    history.erase(std::remove_if(history.begin(),history.end(),[&](const auto& item){
+        return now>=item->lastCopyAt&&now-item->lastCopyAt>=age;
+    }),history.end());
+    if(before==history.size())return false;
+    Changed();return true;
+}
+unsigned IslandToolsData::ExpiryDelay() const{
+    if(!clipboardPolicy.days||history.empty())return 0;
+    const auto now=ClipboardNow(),age=DayMillis*clipboardPolicy.days;
+    // Reevaluate at least hourly to respect system clock changes.
+    std::uint64_t delay=3600000;
+    for(const auto& item:history){
+        const auto elapsed=now>=item->lastCopyAt?now-item->lastCopyAt:0;
+        delay=std::min(delay,elapsed>=age?1:age-elapsed);
+    }
+    return static_cast<unsigned>(delay);
+}
+void IslandToolsData::RefreshView(){
+    visibleHistory_.clear();
+    if(clipboardPolicy.Manual())return;
+    for(const auto& item:history)if(Matches(*item,clipboardPolicy.filter))visibleHistory_.push_back(item);
+    const auto order=clipboardPolicy.order;
+    if(order!=ClipboardPolicy::Order::Manual)std::stable_sort(visibleHistory_.begin(),visibleHistory_.end(),[&](const auto& a,const auto& b){
+        if(order==ClipboardPolicy::Order::FirstCopy)return a->firstCopyAt==b->firstCopyAt?a->id<b->id:a->firstCopyAt<b->firstCopyAt;
+        if(order==ClipboardPolicy::Order::MostUsed&&a->copyCount!=b->copyCount)return a->copyCount>b->copyCount;
+        return a->lastCopyAt>b->lastCopyAt;
+    });
+}
+const std::deque<std::shared_ptr<const IslandClip>>& IslandToolsData::VisibleHistory() const{
+    return clipboardPolicy.Manual()?history:visibleHistory_;
+}
+void IslandToolsData::ClearHistory(){if(!history.empty()){history.clear();Changed();}}
+void IslandToolsData::PrepareExit(){
+    if(clipboardPolicy.clearOnExit){history.clear();Changed();}else ExpireHistory();
+    if(storage_&&!storage_->Flush()&&clipboardPolicy.clearOnExit)diag::Log("island-tools","private-session-cleanup-pending");
+}
+bool IslandToolsData::PersistHistory(){
+    if(!storage_)return true;
+    // Confirm a new snapshot before turning off private-session recovery, so
+    // an older, failed-to-clear snapshot cannot become visible again.
+    storage_->Queue({history,files,true},nullptr);
+    return storage_->Flush();
+}
+bool IslandToolsData::RecordUse(std::uint64_t id){
+    const auto it=std::find_if(history.begin(),history.end(),[&](const auto& clip){return clip->id==id;});
+    if(it==history.end())return false;
+    auto clip=std::make_shared<IslandClip>(**it);Touch(*clip);*it=std::move(clip);Changed();return true;
 }
 std::shared_ptr<const IslandClip> IslandToolsData::FindClip(std::uint64_t id) const {
     if(!id)return {};
@@ -423,12 +557,20 @@ bool IslandToolsData::RemoveClip(std::uint64_t id){
     if(it==history.end())return false;
     history.erase(it);Changed();return true;
 }
-bool IslandToolsData::Remember(IslandClip clip){
+bool IslandToolsData::Remember(IslandClip clip,DWORD sequence){
     if(!clipboardEnabled)return false;
+    if(sequence&&sequence==lastCapturedSequence_)return false;
+    if(sequence)lastCapturedSequence_=sequence;
+    ExpireHistory();
     SealImage(clip);
-    if(!history.empty()&&history.front()->Same(clip))return false;
+    if(!history.empty()&&history.front()->Same(clip))return sequence&&RecordUse(history.front()->id);
     const auto previous=std::find_if(history.begin(),history.end(),[&](const auto& item){return item->Same(clip);});
     clip.id=previous==history.end()?AllocateClipId():(*previous)->id;
+    if(previous==history.end()){
+        clip.firstCopyAt=clip.lastCopyAt=ClipboardNow();clip.copyCount=1;
+    }else{
+        clip.firstCopyAt=(*previous)->firstCopyAt;clip.copyCount=(*previous)->copyCount;Touch(clip);
+    }
     history.erase(std::remove_if(history.begin(),history.end(),[&](const auto& item){return item->Same(clip);}),history.end());
     auto entry=std::make_shared<IslandClip>(std::move(clip));
     history.push_front(entry);
@@ -439,7 +581,8 @@ bool IslandToolsData::Remember(IslandClip clip){
 }
 void IslandToolsData::Changed(){Changed(nullptr);}
 void IslandToolsData::Changed(IslandClip* image){
-    if(storage_)storage_->Queue({history,files},image);
+    RefreshView();
+    if(storage_)storage_->Queue({history,files,clipboardPolicy.clearOnExit&&history.empty()},image);
     if(onChanged)onChanged();
 }
 void IslandToolsData::Flush(){if(storage_)storage_->Flush();}

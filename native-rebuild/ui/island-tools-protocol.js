@@ -1,8 +1,15 @@
-export const defaults=()=>({clipboardEnabled:true,stashEnabled:true,clipboardLimit:20});
+export const defaults=()=>({clipboardEnabled:true,stashEnabled:true,clipboardLimit:20,clipboardDays:0,clipboardOrder:0,clipboardFilter:0,clipboardClearOnExit:false});
 export const defaultIslandToolsPreferences=defaults;
 const exact=(value,keys)=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
 const id=value=>typeof value==='string'&&/^[1-9]\d{0,19}$/.test(value)&&BigInt(value)<=18446744073709551615n;
-export const validIslandToolsValue=(key,value)=>['clipboardEnabled','stashEnabled'].includes(key)?typeof value==='boolean':key==='clipboardLimit'&&Number.isInteger(value)&&value>=1&&value<=1000;
+export const validIslandToolsValue=(key,value)=>{
+  if(['clipboardEnabled','stashEnabled','clipboardClearOnExit'].includes(key))return typeof value==='boolean';
+  if(key==='clipboardLimit')return Number.isInteger(value)&&value>=1&&value<=1000;
+  if(key==='clipboardDays')return [0,1,7,30].includes(value);
+  if(key==='clipboardOrder')return [0,1,2,3].includes(value);
+  if(key==='clipboardFilter')return [0,1,2,3,4].includes(value);
+  return false;
+};
 export const validPreview=value=>typeof value==='string'&&value.length<=4*1024*1024&&/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(value);
 export function validCommand(action,fields={}) {
   if(action==='snapshot')return exact(fields,[]);

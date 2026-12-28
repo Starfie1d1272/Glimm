@@ -154,7 +154,9 @@ void Preferences() {
     Files files;files.values["island.json"]="main settings remain separate";
     shell::IslandToolsPreferences preferences(files,"island.json");
     Check(files.writes==0&&preferences.Snapshot().clipboardLimit==20&&preferences.Error().empty(),"fresh tools settings are read-only defaults");
-    const shell::IslandToolsSettings next{false,false,1000};
+    shell::IslandToolsSettings next{false,false,1000};
+    next.policy.days=7;next.policy.order=dynamic_island::ClipboardPolicy::Order::MostUsed;
+    next.policy.filter=dynamic_island::ClipboardPolicy::Filter::Links;next.policy.clearOnExit=true;
     Check(preferences.Commit(next),"all settings atomically save");
     const auto original=files.values["island.json.tools-settings"];
     Check(files.values["island.json"]=="main settings remain separate"&&!files.Exists("island.json.tools-settings.tmp"),"tools save neither touches main preferences nor leaves a temporary file");
@@ -167,7 +169,12 @@ void Preferences() {
     files.failWrite=files.failRename=false;
     Check(!preferences.Commit({true,true,0})&&!preferences.Commit({true,true,1001}),"native preference storage independently rejects capacity bounds");
     shell::IslandToolsPreferences reopened(files,"island.json");
-    Check(files.lastLimit==1024&&reopened.Snapshot().clipboardLimit==1000&&!reopened.Snapshot().stashEnabled,"bounded preferences reload preserves the confirmed choices");
+    Check(files.lastLimit==1024&&reopened.Snapshot().clipboardLimit==1000&&!reopened.Snapshot().stashEnabled&&
+        shell::EncodeIslandToolsSettings(reopened.Snapshot())==shell::EncodeIslandToolsSettings(next),"bounded preferences reload preserves the confirmed choices");
+    files.values["legacy.json.tools-settings"]=R"({"version":1,"preferences":{"clipboardEnabled":false,"stashEnabled":true,"clipboardLimit":63}})";
+    shell::IslandToolsPreferences legacy(files,"legacy.json");
+    Check(legacy.Error().empty()&&!legacy.Snapshot().clipboardEnabled&&legacy.Snapshot().clipboardLimit==63&&
+        legacy.Snapshot().policy.Manual()&&!legacy.Snapshot().policy.days&&!legacy.Snapshot().policy.clearOnExit,"old settings retain original preferences and safe defaults");
     for(const auto& invalid:std::vector<std::string>{"{}","null",std::string(1025,'x'),
         R"({"version":1,"preferences":{"clipboardEnabled":false,"stashEnabled":true,"clipboardLimit":0}})",
         R"({"version":1,"preferences":{"clipboardEnabled":false,"stashEnabled":true,"clipboardLimit":20,"extra":1}})",
@@ -234,6 +241,10 @@ void History() {
             state["items"][1]["id"]==textId&&state["items"][1]["text"]==text::Utf8(L"本地历史\nclipboard text"),"snapshot preserves stable string IDs, native file kind and Unicode text");
         session.SetToolsVisible(true);Send(session,{{"action","watch"},{"value",true}});
         SendMessageW(Dispatcher(),WM_TIMER,1,0);Check(updates==1,"active watcher updates reach the UI-thread notify port");
+        state=Set(session,"clipboardFilter",4);
+        Check(state["saved"]==true&&state["items"].size()==1&&state["items"][0]["id"]==fileId,"saved filter projects native history");
+        state=Set(session,"clipboardFilter",0);
+        Check(state["items"].size()==2,"clearing the filter restores still-retained history");
         state=Send(session,{{"action","remove"},{"id",textId}});
         Check(state["result"]=="removed"&&state["error"]==""&&state["saved"]==true&&state["items"].size()==1&&state["items"][0]["id"]==fileId,"remove addresses stable ID and keeps the other history item");
         Check(Send(session,{{"action","watch"},{"value",false}})["items"].empty(),"watch cancellation never reserializes private history");
@@ -242,6 +253,55 @@ void History() {
         Check(updates==before,"no queued watcher work survives route exit or host hiding");
     }
     {IslandToolsData restored(history);Check(restored.history.size()==1&&std::to_string(restored.history.front()->id)==fileId,"accepted history deletion persists without touching staged files");}
+    {
+        shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+        auto state=Set(session,"clipboardDays",7);
+        Check(state["saved"]==true&&Dispatcher(),"finite retention schedules expiry even while the settings page is hidden");
+        state=Set(session,"clipboardClearOnExit",true);
+        Check(state["saved"]==true&&state["items"].size()==1,"exit-clear does not immediately erase history while working");
+        session.Shutdown();Check(!Dispatcher(),"shutdown releases the retention dispatcher");
+    }
+    {IslandToolsData restored(history);Check(restored.history.empty()&&restored.files.size()==1,"opt-in exit-clear persists empty history and preserves file stash");
+     // Model the protected snapshot left behind by an interrupted or failed exit.
+     IslandClip stale;stale.text=L"previous private session";Check(restored.Remember(stale),"fixture creates stale history");restored.Flush();}
+    {
+        const auto lock=CreateFileW(history.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(lock!=INVALID_HANDLE_VALUE,"fixture locks the stale encrypted snapshot against replacement");
+        {
+            shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+            shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+            auto state=Snapshot(session);
+            Check(state["items"].empty()&&state["stashCount"]==1,"private session blocks stale history without losing readable stash even when cleanup writes fail");
+            state=Set(session,"clipboardClearOnExit",false);
+            Check(state["saved"]==false&&state["error"]=="save"&&state["preferences"]["clipboardClearOnExit"]==true,
+                "failed durable cleanup prevents disabling the restart privacy boundary");
+            session.Shutdown();
+        }
+        CloseHandle(lock);
+    }
+    {
+        // An unreadable stash must not be overwritten by the privacy cleanup.
+        const auto lock=CreateFileW(history.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(lock!=INVALID_HANDLE_VALUE,"fixture prevents reading the prior protected file");
+        {
+            shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+            shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+            Check(Snapshot(session)["items"].empty(),"an unreadable prior session cannot restore clipboard records");
+            Check(Set(session,"clipboardClearOnExit",false)["saved"]==false,"unknown stash blocks disabling the boundary");
+            session.Shutdown();
+        }
+        CloseHandle(lock);
+    }
+    {
+        shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+        const auto state=Snapshot(session);
+        Check(state["items"].empty()&&state["stashCount"]==1,"next private startup retries cleanup and recovers the untouched stash");
+        Check(Set(session,"clipboardClearOnExit",false)["saved"]==true,"confirmed durable snapshot now permits disabling cleanup");
+        session.Shutdown();
+    }
+    {IslandToolsData restored(history);Check(restored.history.empty()&&restored.files.size()==1,"no stale text is restored after privacy policy is disabled");}
     fs::remove(history);fs::remove(fs::path(preferences.wstring()+L".tools-settings"));
     for(const auto* name:{L"one.txt",L"two.png",L"staged.txt"})fs::remove(directory/name);
     fs::remove(directory);

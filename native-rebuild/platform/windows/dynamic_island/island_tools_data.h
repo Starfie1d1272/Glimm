@@ -1,5 +1,6 @@
 #pragma once
 #include "platform/windows/widget_ui/widget_canvas.h"
+#include "core/dynamic_island/clipboard_policy.h"
 #include <windows.h>
 #include <oleidl.h>
 #include <functional>
@@ -16,6 +17,8 @@ inline constexpr std::size_t IslandClipboardMaxLimit=1000;
 inline constexpr std::size_t IslandTextLimit=65536;
 struct IslandClip {
     std::uint64_t id=0;
+    std::uint64_t firstCopyAt=0,lastCopyAt=0; // UTC milliseconds
+    std::uint32_t copyCount=1;
     enum class Kind { Text, Files, Image };
     Kind kind=Kind::Text;
     std::wstring text;
@@ -43,7 +46,7 @@ std::wstring IslandClipLabel(const IslandClip&,bool english);
 // encrypted, atomic persistence writes immutable snapshots off the UI thread.
 class IslandToolsData final {
 public:
-    explicit IslandToolsData(std::filesystem::path file={});
+    explicit IslandToolsData(std::filesystem::path file={},bool restoreClipboard=true);
     ~IslandToolsData();
     std::deque<std::shared_ptr<const IslandClip>> history;
     std::vector<std::wstring> files;
@@ -54,8 +57,17 @@ public:
     DWORD selfCopySequence=0;
     bool clipboardEnabled=true,stashEnabled=true;
     std::size_t clipboardLimit=IslandClipboardLimit;
-    void ApplyPreferences(bool clipboard,bool stash,std::size_t limit);
-    bool Remember(IslandClip);
+    dynamic_island::ClipboardPolicy clipboardPolicy;
+    void ApplyPreferences(bool clipboard,bool stash,std::size_t limit,dynamic_island::ClipboardPolicy policy={});
+    const std::deque<std::shared_ptr<const IslandClip>>& VisibleHistory() const;
+    bool Remember(IslandClip,DWORD sequence=0);
+    bool RecordUse(std::uint64_t id);
+    bool ExpireHistory();
+    // Zero means no expiry timer is necessary; otherwise interval in milliseconds.
+    unsigned ExpiryDelay() const;
+    void ClearHistory();
+    void PrepareExit();
+    bool PersistHistory();
     std::shared_ptr<const IslandClip> FindClip(std::uint64_t id) const;
     bool RemoveClip(std::uint64_t id);
     void Changed();
@@ -64,6 +76,9 @@ private:
     struct Storage;
     std::unique_ptr<Storage> storage_;
     std::uint64_t nextClipId_=1;
+    DWORD lastCapturedSequence_=0;
+    std::deque<std::shared_ptr<const IslandClip>> visibleHistory_;
+    void RefreshView();
     std::uint64_t AllocateClipId();
     bool TrimHistory();
     void Changed(IslandClip* image);

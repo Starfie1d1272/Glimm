@@ -1,5 +1,7 @@
 #pragma once
 #include "core/settings/file_store.h"
+#include "core/dynamic_island/clipboard_policy.h"
+#include "vendor/nlohmann/json.hpp"
 #include <string>
 
 namespace lume::shell {
@@ -7,7 +9,11 @@ struct IslandToolsSettings {
     bool clipboardEnabled = true;
     bool stashEnabled = true;
     int clipboardLimit = 20;
+    dynamic_island::ClipboardPolicy policy;
 };
+
+nlohmann::json EncodeIslandToolsSettings(const IslandToolsSettings&);
+bool SetIslandToolsSetting(IslandToolsSettings&,const std::string&,const nlohmann::json&);
 
 class IslandToolsPreferences final {
 public:
