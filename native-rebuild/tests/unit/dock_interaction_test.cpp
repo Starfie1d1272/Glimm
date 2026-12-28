@@ -195,7 +195,7 @@ void Scenario(bool visual) {
     };
     ports.windowsFor = [&](const Item&) { return windows; };
     ports.focusWindow = [&](std::uint64_t handle) { selected = handle; };
-    ports.activate = [&](std::size_t i) { activated = view->ItemAt(i)->path; };
+    ports.activate = [&](std::size_t i, HWND) { activated = view->ItemAt(i)->path; };
     ports.context = [&](std::size_t i, POINT) { contextual = view->ItemAt(i)->path; };
     ports.place = [&](std::size_t, std::size_t, std::size_t) { ++places; };
     ports.collect = [&](const std::string&, const std::string&) { ++collections; return true; };

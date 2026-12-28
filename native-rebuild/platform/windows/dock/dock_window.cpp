@@ -285,6 +285,7 @@ struct DockWindow::Impl {
     double lastFrame = 0;
     float pointerX = -1e9f, pointerY = -1e9f;
     std::size_t hover = None, pressed = None, dragged = None, dropSlot = 0;
+    HWND pressedForeground = nullptr;
     HWND organizerDrop = nullptr;
     POINT pressPoint{};
     float dragX = 0, dragY = 0, grabOffset = 0, grabOffsetY = 0;
@@ -657,6 +658,7 @@ struct DockWindow::Impl {
         const float previousPointerX = pointerX, previousPointerY = pointerY;
         const bool hadPointer = hovering && previousPointerX > -1e8f && previousPointerY > -1e8f;
         pressed = hover = None;
+        pressedForeground = nullptr;
         HidePreview();
         std::map<std::string, Motion> kept;
         for (const auto& item : items) {
@@ -1702,6 +1704,7 @@ struct DockWindow::Impl {
         paintPending=workAreaPending=newExplorer=false;
         desktopLayer.Stop();
         dragged = pressed = hover = gapSlot = None;
+        pressedForeground = nullptr;
         collectTarget = discardTarget = None; dropCollection.clear();
         recycleHover.clear();
         pendingRecycle = recycling = {};
@@ -1893,6 +1896,8 @@ struct DockWindow::Impl {
         case WM_LBUTTONDOWN: {
             const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
             self->pressed = hit;
+            self->pressedForeground = hit == None ? nullptr :
+                dock_sources::MinimizeCandidate(GetForegroundWindow(), static_cast<DWORD>(GetMessageTime()));
             self->HidePreview();
             self->pressPoint = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             if (hit != None && Movable(self->items[hit])) SetCapture(hwnd);
@@ -1901,6 +1906,7 @@ struct DockWindow::Impl {
         case WM_LBUTTONUP: {
             const bool wasDragging = self->dragged != None;
             const auto pressed = self->pressed;
+            const HWND pressedForeground = std::exchange(self->pressedForeground, nullptr);
             self->pressed = None;
             // End the drag before releasing capture, whose notification cancels drags.
             if (wasDragging) {
@@ -1923,12 +1929,13 @@ struct DockWindow::Impl {
             }
             if (GetCapture() == hwnd) ReleaseCapture();
             const auto hit = self->HitAt(self->Dip(l, false), self->Dip(l, true));
-            if (hit != None && hit == pressed && self->ports.activate) self->ports.activate(hit);
+            if (hit != None && hit == pressed && self->ports.activate) self->ports.activate(hit, pressedForeground);
             return 0;
         }
         case WM_CAPTURECHANGED:
             if (self->dragged != None && reinterpret_cast<HWND>(l) != hwnd) self->EndDrag(false);
             self->pressed = None;
+            self->pressedForeground = nullptr;
             return 0;
         case WM_KEYDOWN:
             if (w == VK_ESCAPE && self->dragged != None) { ReleaseCapture(); return 0; }

@@ -29,15 +29,21 @@ std::vector<dock::RunningApp> RunningApps();
 // another instance to launch if Windows rejects or delays the request.
 // Requested describes asynchronous work, not a confirmed focus change.
 enum class ActivationResult { NotFound, Confirmed, Requested, Denied };
+// The foreground state at both ends of a single physical Dock click. A
+// window brought forward in between must not be immediately minimized.
+struct ActivationClick { HWND pressed = nullptr, foreground = nullptr; };
+HWND MinimizeCandidate(HWND foreground, std::optional<DWORD> pressedAt = {});
 // Restores and focuses an existing window; a program already in front is
 // minimized, and one with several windows cycles to the next.
-ActivationResult ActivateProgram(const std::string& executable, bool animateActivation = false, std::string_view appId = {});
+ActivationResult ActivateProgram(const std::string& executable, bool animateActivation = false, std::string_view appId = {},
+                                 std::optional<ActivationClick> click = {});
 bool CloseProgram(const std::string& executable, std::string_view appId = {});
 // Taskbar-style windows in first-seen order, each marked minimized or not.
 std::vector<dock::ProgramWindow> ProgramWindows();
 std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, std::string_view appId = {});
 // Restores and focuses a window; a window already in front is minimized.
-ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation = false);
+ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation = false,
+                                std::optional<ActivationClick> click = {});
 // Selecting a preview always restores/focuses; it never toggles minimization.
 ActivationResult FocusWindow(std::uint64_t handle);
 // True when `path` is the Recycle Bin, or a shortcut to it.

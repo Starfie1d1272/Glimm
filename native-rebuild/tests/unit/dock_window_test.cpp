@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
     std::size_t activated = DockWindow::None, context = 99;
     std::tuple<std::size_t, std::size_t, std::size_t> moved{99, 99, 99};
     unsigned iconReads=0;
-    DockWindow dock(GetModuleHandleW(nullptr), {[&](const Item&)->std::shared_ptr<const WidgetBitmap>{++iconReads;return {};}, [&](std::size_t i) { activated = i; },
+    DockWindow dock(GetModuleHandleW(nullptr), {[&](const Item&)->std::shared_ptr<const WidgetBitmap>{++iconReads;return {};}, [&](std::size_t i, HWND) { activated = i; },
                                                 [&](std::size_t i, POINT) { context = i; },
                                                 [&](std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
                                                     moved = {index, pinnedSlot, lumePosition};
@@ -615,7 +615,7 @@ int main(int argc, char** argv) {
             {Kind::SystemTray, {}, "控制中心", false}};
         std::size_t trayActivated = DockWindow::None;
         DockWindowPorts trayPorts;
-        trayPorts.activate = [&](std::size_t index) { trayActivated = index; };
+        trayPorts.activate = [&](std::size_t index, HWND) { trayActivated = index; };
         DockWindow trayDock(GetModuleHandleW(nullptr), trayPorts);
         Check(trayDock.Show(trayItems, false), "control center Dock shows");Pump(500);
         const RECT tray = trayDock.IconBounds(3);

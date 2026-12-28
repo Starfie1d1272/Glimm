@@ -2,6 +2,7 @@
 // isolated desktop. No input-desktop switch or running Lume is involved.
 #include "platform/windows/dock/dock_window.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/widget_ui/island_layout_registry.h"
@@ -247,6 +248,11 @@ int Scenario(bool toolbarOnly) {
     ShowWindow(host, SW_SHOWNOACTIVATE);
     HWND browser = Window(L"LumeProbeBrowser", info.rcWork, WS_OVERLAPPEDWINDOW);
     ShowWindow(browser, SW_SHOWMAXIMIZED);
+    Check(dock_sources::MinimizeCandidate(browser) == browser, "a settled visible window can be minimized");
+    Check(SetPropW(browser, lume::window_ids::AnimationOwnerProperty, reinterpret_cast<HANDLE>(1)) != FALSE,
+          "mark the isolated fixture as owned by an incoming animation");
+    Check(!dock_sources::MinimizeCandidate(browser), "an incoming animated window is not a minimize candidate");
+    RemovePropW(browser, lume::window_ids::AnimationOwnerProperty);
     SetWindowPos(host, HWND_TOP, 0, 0, 0, 0, flags);
     Check(desktop_level::Host() == host, "scenario uses its own desktop host");
     window_layer::desktopForeground=[] { return desktop_level::DesktopForeground(); };
@@ -730,11 +736,16 @@ int Scenario(bool toolbarOnly) {
     Pump(20);
     Check(secondFocus != ActivationResult::NotFound && !IsIconic(app),
           "selecting the same preview again never minimizes it");
+    const dock_sources::ActivationClick focusChanged{nullptr, app};
+    Check(dock_sources::ActivateWindow(handle, false, focusChanged) != ActivationResult::NotFound && !IsIconic(app),
+          "one Dock click cannot minimize a real window brought forward after mouse-down");
     std::string executable;
     for (const auto& window : dock_sources::ProgramWindows())
         if (window.handle == reinterpret_cast<std::uint64_t>(app)) executable = window.executable;
     Check(!executable.empty() && dock_sources::ProgramWindowsFor(executable).size() == 1,
           "preview provider enumerates the external program window");
+    Check(dock_sources::ActivateProgram(executable, false, {}, focusChanged) != ActivationResult::NotFound && !IsIconic(app),
+          "a newly focused program click is handled without a second launch or minimize");
     Check(dock_sources::ActivateProgram("C:\\not-a-real-dock-activation-fixture.exe") == ActivationResult::NotFound,
           "only absence of a matching window permits a pinned launch");
     ShowWindow(app, SW_MAXIMIZE);
