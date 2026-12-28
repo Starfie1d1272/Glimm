@@ -48,7 +48,7 @@ jobs:
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session)_test\.cpp$)' }).Count -gt 0
+                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|platform/windows/menu_bar/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session)_test\.cpp$)' }).Count -gt 0
                 $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
               }
             }
@@ -119,6 +119,21 @@ jobs:
         run: |
           & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --toolbar-only
           exit $LASTEXITCODE
+      - name: Capture current top status bar transparency and contrast
+        if: steps.fixtures.outputs.selected == 'true'
+        shell: pwsh
+        run: |
+          $env:LUME_STATUS_BAR_PREVIEW = Join-Path $env:RUNNER_TEMP 'status-bar-preview'
+          New-Item -ItemType Directory -Path $env:LUME_STATUS_BAR_PREVIEW -Force | Out-Null
+          & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview
+          exit $LASTEXITCODE
+      - name: Upload status bar comparisons
+        if: always() && steps.fixtures.outputs.selected == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: status-bar-preview
+          path: ${{ runner.temp }}/status-bar-preview/*.bmp
+          retention-days: 3
       - name: Check organizer drag and drop on an isolated desktop
         if: steps.fixtures.outputs.selected == 'true'
         shell: pwsh
