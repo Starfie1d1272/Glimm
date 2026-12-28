@@ -13,7 +13,6 @@
 namespace lume::platform::windows::window_layer {
 enum class Kind { Desktop, Popup, Editor, ExplicitTool, Island, DockPreview, Dock };
 inline bool TransientPopup(Kind kind) { return kind == Kind::Popup || kind == Kind::DockPreview; }
-using Context = desktop_context::DesktopContext;
 using desktop_context::Covers;
 using desktop_context::Intersects;
 

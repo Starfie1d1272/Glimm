@@ -10,8 +10,9 @@
 #include <utility>
 #include <vector>
 
-namespace lume::platform::windows::desktop_context {
-struct DesktopContext {
+namespace lume::platform::windows::window_layer {
+// Keep the public type identity used by the Dock and TopBar forward declarations.
+struct Context {
     HWND foreground = nullptr;
     bool foreignForeground = false;
     bool allDisplays = false;
@@ -25,6 +26,11 @@ struct DesktopContext {
     std::vector<RECT> passiveFullscreen;
     std::uint64_t revision = 0;
 };
+} // namespace lume::platform::windows::window_layer
+
+namespace lume::platform::windows::desktop_context {
+using DesktopContext = window_layer::Context;
+
 inline bool Covers(const RECT& window, const RECT& monitor) {
     return window.left <= monitor.left && window.top <= monitor.top &&
            window.right >= monitor.right && window.bottom >= monitor.bottom;
