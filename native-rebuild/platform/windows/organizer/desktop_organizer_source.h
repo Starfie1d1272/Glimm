@@ -9,7 +9,10 @@ namespace lume::platform::windows {
 class DesktopOrganizerSource final {
 public:
     using Receive=std::function<void(organizer::DesktopSnapshot)>;
-    DesktopOrganizerSource(HINSTANCE,Receive,std::vector<std::wstring> roots={});
+    // A Shell resource notification identifies changed local paths; an empty
+    // list is reserved for a file-association change.
+    using IconChanges=std::function<void(const std::vector<std::wstring>&,bool descendants)>;
+    DesktopOrganizerSource(HINSTANCE,Receive,std::vector<std::wstring> roots={},IconChanges={});
     ~DesktopOrganizerSource();
     bool Start();
     void Refresh();
