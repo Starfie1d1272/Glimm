@@ -8,6 +8,7 @@
 #include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/widget_ui/island_layout_registry.h"
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "platform/windows/widget_ui/windows_theme.h"
 #include <objbase.h>
 #include <shobjidl.h>
 #include <propkey.h>
@@ -20,6 +21,9 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <filesystem>
+#include <fstream>
+#include <dwmapi.h>
 
 using namespace lume::platform::windows;
 using lume::dock::Item;
@@ -363,6 +367,8 @@ int Scenario(bool toolbarOnly) {
         Check(status.Apply(GetModuleHandleW(nullptr),{left,right},true,false,
               [&](TopStatusBar::Action,HWND,RECT){++clicks;},{}),"create optional native top status bars");
         status.Observe({});
+        Check(status.Covers(left,TopStatusBar::Action::Tray)&&status.Covers(right,TopStatusBar::Action::Controls),
+              "visible status controls cover each corresponding Dock display");
         std::vector<HWND> bars;
         EnumThreadWindows(GetCurrentThreadId(),[](HWND window,LPARAM data)->BOOL {
             wchar_t name[64]{};GetClassNameW(window,name,64);
@@ -388,8 +394,10 @@ int Scenario(bool toolbarOnly) {
         Check(clicks==1,"a press and release in the same control activate once");
         const auto island=Window(L"GlimmIslandLayoutFixture",screen0);
         island_layout::Publish(island,screen0);
-        Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y),
-              "an expanded Island withdraws intersecting controls");
+        Check(GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,hit.x,hit.y)&&
+              !status.Covers(left,TopStatusBar::Action::Tray)&&!status.Covers(left,TopStatusBar::Action::Controls)&&
+              status.Covers(right,TopStatusBar::Action::Tray),
+              "an expanded Island withdraws intersecting controls and dedup coverage only on that display");
         RECT otherRegion{};
         Check(GetWindowRgn(other,region)!=ERROR&&GetRgnBox(region,&otherRegion)!=ERROR&&!IsRectEmpty(&otherRegion),
               "the Island cannot hide controls on the unaffected display");
@@ -401,11 +409,17 @@ int Scenario(bool toolbarOnly) {
         DeleteObject(region);
         window_layer::Context full;full.fullscreen.push_back(left.bounds);
         status.Observe(full);
-        Check(!IsWindowVisible(bar)&&IsWindowVisible(other),"fullscreen hides only the covered display's bar");
+        Check(!IsWindowVisible(bar)&&IsWindowVisible(other)&&!status.Covers(left,TopStatusBar::Action::Tray)&&
+              status.Covers(right,TopStatusBar::Action::Tray),"fullscreen hides only the covered display's bar and restores its Dock fallback");
         status.Observe({});
         Check(IsWindowVisible(bar)&&IsWindowVisible(other),"top bars return after fullscreen");
         status.Stop();
         Check(!status.Running()&&!IsWindow(bar)&&!IsWindow(other),"disabling releases both native HWNDs");
+        Check(status.Apply(GetModuleHandleW(nullptr),{left},true,false,{},{}),"select primary status display");
+        status.Observe({});
+        Check(status.Covers(left,TopStatusBar::Action::Tray)&&!status.Covers(right,TopStatusBar::Action::Tray),
+              "primary-only status bar cannot deduplicate controls on a secondary display");
+        status.Stop();
     }
     HWND settings=Window(L"LumeProbeWindowedSettings",{100,100,700,600},WS_OVERLAPPEDWINDOW);
     ShowWindow(settings,SW_SHOW);SetForegroundWindow(settings);
@@ -853,8 +867,138 @@ int Scenario(bool toolbarOnly) {
     if(checkpoint){UnmapViewOfFile(checkpoint);checkpoint=nullptr;}if(checkpointMap)CloseHandle(checkpointMap);
     return 0;
 }
+COLORREF StatusBackdropColor(int phase, int i) {
+    return phase==0?RGB(31+i*2,45+i*2,68+i*2):
+        phase==1?RGB(224+i*2,230+i,237):i%2?RGB(220,166,95):RGB(25,54,87);
+}
+// Narrow tiles guarantee several transitions within both a percentage
+// label and the longer clock label, independent of locale/font metrics.
+int StatusBackdropTile(int phase,LONG x,LONG width) {
+    return phase==3?static_cast<int>(x/14):static_cast<int>(std::clamp(x*8/width,0L,7L));
+}
+LRESULT CALLBACK BackdropProcedure(HWND window,UINT msg,WPARAM w,LPARAM l) {
+    if (msg==WM_PAINT) {
+        PAINTSTRUCT ps{}; HDC dc=BeginPaint(window,&ps);
+        RECT client{};GetClientRect(window,&client);
+        const int phase=static_cast<int>(GetWindowLongPtrW(window,GWLP_USERDATA));
+        const int count=phase==3?(client.right+13)/14:8;
+        for(int i=0;i<count;++i) {
+            RECT tile{phase==3?i*14:client.right*i/8,0,
+                phase==3?std::min(client.right,LONG((i+1)*14)):client.right*(i+1)/8,client.bottom};
+            const HBRUSH brush=CreateSolidBrush(StatusBackdropColor(phase,i));
+            FillRect(dc,&tile,brush);DeleteObject(brush);
+        }
+        EndPaint(window,&ps);
+        return 0;
+    }
+    return DefWindowProcW(window,msg,w,l);
+}
+std::vector<std::uint32_t> SaveBarBitmap(const std::filesystem::path& path, const RECT& bounds) {
+    HDC screen=GetDC(nullptr);
+    HDC dc=CreateCompatibleDC(screen);
+    const LONG w=bounds.right-bounds.left,h=bounds.bottom-bounds.top;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth=w; bmi.bmiHeader.biHeight=-h;
+    bmi.bmiHeader.biPlanes=1; bmi.bmiHeader.biBitCount=32;
+    void* data=nullptr;
+    HBITMAP dib=CreateDIBSection(dc,&bmi,DIB_RGB_COLORS,&data,nullptr,0);
+    Check(dib && data,"create status capture DIB");
+    const auto old=SelectObject(dc,dib);
+    Check(BitBlt(dc,0,0,w,h,screen,bounds.left,bounds.top,SRCCOPY|CAPTUREBLT),"capture actual composed status bar");
+    GdiFlush();
+    BITMAPFILEHEADER file{};
+    file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(BITMAPINFOHEADER);
+    file.bfSize=file.bfOffBits+w*h*4;
+    std::ofstream output(path,std::ios::binary);
+    output.write(reinterpret_cast<const char*>(&file),sizeof(file));
+    output.write(reinterpret_cast<const char*>(&bmi.bmiHeader),sizeof(BITMAPINFOHEADER));
+    output.write(static_cast<const char*>(data),w*h*4);
+    Check(output.good(),"save actual composition screenshot");
+    const auto* pixels=static_cast<const std::uint32_t*>(data);
+    std::vector<std::uint32_t> result(pixels,pixels+w*h);
+    SelectObject(dc,old);DeleteObject(dib);DeleteDC(dc);ReleaseDC(nullptr,screen);
+    return result;
+}
+int StatusBarPreview(bool opaque = false) {
+    if(!std::getenv("GITHUB_ACTIONS"))return 1;
+    wchar_t runner[32768]{};
+    const DWORD length=GetEnvironmentVariableW(L"LUME_STATUS_BAR_PREVIEW",runner,ARRAYSIZE(runner));
+    Check(length&&length<ARRAYSIZE(runner),"explicit runner screenshot output");
+    Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize status preview COM");
+    const auto theme=WindowsTheme();
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    Check(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0)&&
+        !(contrast.dwFlags&HCF_HIGHCONTRASTON),"preview runner uses normal contrast");
+    Check(theme.transparency!=opaque,"runner explicitly selected requested transparency policy");
+    std::filesystem::create_directories(runner);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    MONITORINFO info{sizeof(info)};Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status monitor");
+    const auto bg=Window(L"GlimmStatusBackdropFixture",info.rcWork);
+    SetWindowLongPtrW(bg,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(BackdropProcedure));
+    ShowWindow(bg,SW_SHOWNOACTIVATE);UpdateWindow(bg);Pump(100);
+    {
+        TopStatusBar status;
+        DisplayMonitor monitor;monitor.bounds=monitor.work=info.rcWork;monitor.primary=true;monitor.device=L"fixture-light-dark";
+        TopStatusLabels sample;sample.networkAvailable=sample.wifiConnected=true;sample.audioAvailable=true;sample.volume=65;
+        sample.batteryAvailable=true;sample.batteryPercent=83;
+        std::vector<TopStatusBar::Action> clicks;
+        Check(status.Apply(GetModuleHandleW(nullptr),{monitor},false,false,
+            [&](TopStatusBar::Action action,HWND,RECT){clicks.push_back(action);},[&](HWND){return sample;}),"show current native status presentation");
+        status.Observe({});
+        HWND bar=nullptr;
+        EnumThreadWindows(GetCurrentThreadId(),[](HWND hwnd,LPARAM data)->BOOL{
+            wchar_t name[64]{};GetClassNameW(hwnd,name,64);
+            if(!wcscmp(name,L"GlimmTopStatusBar")){*reinterpret_cast<HWND*>(data)=hwnd;return FALSE;}return TRUE;
+        },reinterpret_cast<LPARAM>(&bar));
+        Check(bar&&IsWindowVisible(bar),"current bar visible");
+        RECT bounds{};GetWindowRect(bar,&bounds);
+        const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
+        Check(width*96/GetDpiForWindow(bar)>=700&&height>=20,"status bar fits runner monitor");
+        const auto region=CreateRectRgn(0,0,0,0);Check(region&&GetWindowRgn(bar,region)!=ERROR,"native hit region readback");
+        LONG marginX=width-1;
+        while(marginX>width/2&&!PtInRegion(region,marginX,1))--marginX;
+        marginX-=5;
+        Check(marginX>width/2&&PtInRegion(region,marginX,1),"clear sample is inside an actual control's native hit region");
+        for(int phase=0;phase<(opaque?1:4);++phase){
+            SetWindowLongPtrW(bg,GWLP_USERDATA,phase);InvalidateRect(bg,nullptr,TRUE);UpdateWindow(bg);Pump(150);DwmFlush();
+            SendMessageW(bar,WM_TIMER,1,0);Pump(200);DwmFlush();SendMessageW(bar,WM_TIMER,1,0);Pump(120);DwmFlush();
+            const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(opaque?L"opaque.bmp":phase==0?L"dark.bmp":phase==1?L"light.bmp":phase==2?L"mixed.bmp":L"cross-boundary.bmp"),bounds);
+            const auto pixelAt=[&](LONG x,LONG y){const auto p=pixels[(y-bounds.top)*width+x-bounds.left];return RGB((p>>16)&255,(p>>8)&255,p&255);};
+            const POINT gap{bounds.left+marginX,bounds.top+1};
+            Check(GetWindowRgn(bar,region)!=ERROR&&PtInRegion(region,marginX,1),"capture point remains inside native control region");
+            const auto background=StatusBackdropColor(phase,StatusBackdropTile(phase,gap.x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+            const auto expected=opaque?RGB((theme.background>>16)&255,(theme.background>>8)&255,theme.background&255):background;
+            const auto actual=pixelAt(gap.x,gap.y);
+            Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2&&abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2&&
+                abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,opaque?"disabled transparency paints actual theme background inside controls":"clear margin preserves real backdrop pixels inside controls");
+            if(opaque)continue;
+            unsigned contrastPixels=0,inkPixels=0;
+            for(LONG y=bounds.top+5;y<bounds.bottom-4;y+=2)for(LONG x=bounds.right-180;x<bounds.right-16;x+=2){
+                const auto pixel=pixelAt(x,y);const auto sampleBackdrop=StatusBackdropColor(phase,StatusBackdropTile(phase,x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+                if(abs(int(GetRValue(pixel))-int(GetRValue(sampleBackdrop)))>40)++contrastPixels;
+                const auto nearInk=[&](int r,int g,int b){return abs(int(GetRValue(pixel))-r)<=10&&abs(int(GetGValue(pixel))-g)<=10&&abs(int(GetBValue(pixel))-b)<=10;};
+                if(nearInk(22,24,28)||nearInk(250,250,250))++inkPixels;
+            }
+            Check(contrastPixels>10&& (phase!=3||inkPixels>10),"real native status ink contrasts with background");
+        }
+        Check(GetWindowRgn(bar,region)!=ERROR,"refresh native hit region");
+        Check(!PtInRegion(region,width/2,height/2),"central region stays genuinely pass-through");
+        for(LONG x=width-10;x>width/2;x-=2){
+            if(!PtInRegion(region,x,height/2))continue;
+            SendMessageW(bar,WM_LBUTTONDOWN,0,MAKELPARAM(x,height/2));SendMessageW(bar,WM_LBUTTONUP,0,MAKELPARAM(x,height/2));
+        }
+        DeleteObject(region);
+        for(const auto action:{TopStatusBar::Action::Clock,TopStatusBar::Action::Tray,TopStatusBar::Action::Controls,TopStatusBar::Action::Input,
+                               TopStatusBar::Action::Volume,TopStatusBar::Action::Battery,TopStatusBar::Action::Network})
+            Check(std::find(clicks.begin(),clicks.end(),action)!=clicks.end(),"each status control has its own action");
+        status.Stop();
+    }
+    DestroyWindow(bg);CoUninitialize();std::puts("Current top status bar contrast and transparency verified");return 0;
+}
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
+    if(argc>1&&wcscmp(argv[1],L"--status-preview")==0)return StatusBarPreview(argc>2&&wcscmp(argv[2],L"--opaque")==0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && wcscmp(argv[1], L"--live-material") == 0) return LiveMaterial();
     if (argc > 1 && wcscmp(argv[1], L"--live-idle") == 0) return LiveIdle(false);

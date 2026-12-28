@@ -40,7 +40,7 @@ HWND OwnedMediaHost() {
     }, reinterpret_cast<LPARAM>(&found));
     return found;
 }
-void SaveBitmap(const WidgetBitmap& bitmap, const std::filesystem::path& path) {
+void SaveBitmap(const WidgetBitmap& bitmap, const std::filesystem::path& path, unsigned backdrop=48) {
     BITMAPFILEHEADER file{};
     BITMAPINFOHEADER info{};
     file.bfType = 0x4d42; file.bfOffBits = sizeof(file)+sizeof(info);
@@ -55,7 +55,7 @@ void SaveBitmap(const WidgetBitmap& bitmap, const std::filesystem::path& path) {
     auto pixels = bitmap.pixels;
     for (auto& p : pixels) {
         const auto a = p >> 24;
-        const auto background = 48*(255-a)/255;
+        const auto background = backdrop*(255-a)/255;
         p = 0xff000000u | (std::min(255u, ((p>>16)&255)+background)<<16) |
             (std::min(255u, ((p>>8)&255)+background)<<8) | std::min(255u, (p&255)+background);
     }
@@ -369,6 +369,23 @@ int main(int argc, char** argv) {
                         ("music-"+std::to_string(static_cast<int>(status))+"-"+std::to_string(size.cx)+".bmp"));
                 }
             }
+        }
+        // White wallpaper regression: all title, track labels and controls
+        // use the same foreground that the material delivers.
+        sample=Sample(); sample.status=PlaybackStatus::Empty; sample.current.reset(); controls.Update(sample);
+        for(bool bright:{false,true}) {
+            WidgetCanvas canvas; WidgetBitmap bitmap;
+            Expect(canvas.Begin(320,152,96),"music ink canvas");
+            canvas.defaultInk=bright?0x19191c:0xffffff;
+            controls.Draw(canvas,320,152);
+            Expect(canvas.Finish(bitmap),"music ink render");
+            unsigned readable=0;
+            for(const auto pixel:bitmap.pixels) {
+                const unsigned a=pixel>>24;
+                if(a>180 && (bright ? (pixel&255)<60 : (pixel&255)>180)) ++readable;
+            }
+            Expect(readable>100,"music empty state has visible foreground strokes");
+            if(argc==2) SaveBitmap(bitmap,std::filesystem::path(argv[1])/(bright?"music-light.bmp":"music-dark.bmp"),bright?240:32);
         }
         controls.Shutdown(); controls.Shutdown(); controls.Update(Sample());
         Expect(!controls.Show() && !controls.Handle() && !media(APPCOMMAND_MEDIA_PLAY_PAUSE),

@@ -9,16 +9,20 @@
 namespace lume::platform::windows {
 namespace window_layer { struct Context; }
 struct TopStatusLabels {
-    std::wstring network, volume, battery;
+    bool networkAvailable=false, wifiConnected=false, ethernet=false;
+    bool audioAvailable=false, muted=false, batteryAvailable=false, charging=false;
+    int volume=0, batteryPercent=0;
     bool operator==(const TopStatusLabels& other) const {
-        return network == other.network && volume == other.volume && battery == other.battery;
+        return networkAvailable==other.networkAvailable && wifiConnected==other.wifiConnected && ethernet==other.ethernet &&
+            audioAvailable==other.audioAvailable && muted==other.muted && volume==other.volume &&
+            batteryAvailable==other.batteryAvailable && charging==other.charging && batteryPercent==other.batteryPercent;
     }
 };
 // The shell owns the control center, tray and monitor policy. This is only
 // the optional per-display presentation and AppBar lifetime.
 class TopStatusBar final {
 public:
-    enum class Action { Controls, Tray, Input, Clock };
+    enum class Action { Controls, Tray, Input, Clock, Network, Volume, Battery };
     using Activate = std::function<void(Action, HWND, RECT)>;
     using Status = std::function<TopStatusLabels(HWND)>;
     TopStatusBar();
@@ -29,6 +33,7 @@ public:
     void Stop();
     bool Running() const;
     bool Owns(HWND) const;
+    bool Covers(const DisplayMonitor&, Action) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

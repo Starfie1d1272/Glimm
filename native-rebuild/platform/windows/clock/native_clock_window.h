@@ -30,7 +30,7 @@ public:
     // material is attached again with the new scope on the next paint.
     void SetGlassScope(std::uint32_t scope) {
         if (glassScope_ == scope) return;
-        glassScope_ = scope; attachedRadius_ = -1;
+        glassScope_ = scope;darkInk_=false; attachedRadius_ = -1;
         if (window_ && !suspended_) Paint();
     }
     bool IsRunning() const { return window_ != nullptr && !suspended_; }
@@ -58,6 +58,7 @@ private:
     std::unique_ptr<WidgetCanvas> acrylicCanvas_;
     WidgetBitmap acrylicBackground_;
     std::uint32_t glassScope_ = 12;  // glass_scope::Clock
+    bool darkInk_ = false;
     WidgetMaterialRuntime material_;
     int attachedMaterial_ = clock::kMaterialNone;
     float attachedRadius_ = 0;
