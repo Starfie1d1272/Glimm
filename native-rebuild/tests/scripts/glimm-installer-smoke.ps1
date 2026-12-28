@@ -30,9 +30,9 @@ $originalHash = (Get-FileHash -LiteralPath $sentinel).Hash
 $setups = @(Get-ChildItem $SetupDirectory -Filter '*.exe')
 if ($setups.Count -ne 1) { throw 'Expected one setup executable.' }
 $setup = $setups[0].FullName
-function Invoke-Setup([int]$ExpectedExit = 0, [string]$LogName = 'install.log') {
+function Invoke-Setup([int]$ExpectedExit = 0, [string]$LogName = 'install.log', [string]$Directory = $program) {
     $log = Join-Path $root $LogName
-    $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $program + '" /LOG="' + $log + '"'
+    $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="' + $Directory + '" /LOG="' + $log + '"'
     $p = Start-Process -FilePath $setup -ArgumentList $args -PassThru -Wait
     if ($p.ExitCode -ne $ExpectedExit) {
         Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue | Write-Output
@@ -85,6 +85,24 @@ function Assert-TrayExited($p, [string]$LogName) {
     }
 }
 try {
+    $unrelated = Join-Path $root 'Unrelated'
+    New-Item -ItemType Directory -Path $unrelated | Out-Null
+    $unrelatedFile = Join-Path $unrelated 'LICENSE'
+    Set-Content -LiteralPath $unrelatedFile -Value 'not owned by Glimm'
+    $unrelatedHash = (Get-FileHash -LiteralPath $unrelatedFile).Hash
+    Invoke-Setup -ExpectedExit 7 -LogName 'unrelated-folder.log' -Directory $unrelated
+    if ((Get-FileHash -LiteralPath $unrelatedFile).Hash -ne $unrelatedHash -or
+        (Test-Path (Join-Path $unrelated 'Glimm.exe'))) { throw 'Setup modified an unrelated nonempty directory.' }
+    $junction = Join-Path $root 'Junction'
+    New-Item -ItemType Junction -Path $junction -Target $unrelated | Out-Null
+    Invoke-Setup -ExpectedExit 7 -LogName 'junction-folder.log' -Directory $junction
+    if ((Get-FileHash -LiteralPath $unrelatedFile).Hash -ne $unrelatedHash) { throw 'Setup followed a reparse root.' }
+    New-ItemProperty -Path $productKey -Name DataDirectory -Value 17 -PropertyType DWord -Force | Out-Null
+    Invoke-Setup -ExpectedExit 7 -LogName 'malformed-profile.log'
+    if ((Get-ItemProperty -LiteralPath $productKey).DataDirectory -ne 17 -or (Test-Path (Join-Path $program 'Glimm.exe'))) {
+        throw 'Setup treated a malformed existing data registration as absent.'
+    }
+    New-ItemProperty -Path $productKey -Name DataDirectory -Value $profile -PropertyType String -Force | Out-Null
     New-Item -Path $oldNotifyKey -Force | Out-Null
     New-ItemProperty -Path $oldNotifyKey -Name PeriodicNotificationCount -Value 2 -PropertyType DWord | Out-Null
     Invoke-Setup
@@ -240,6 +258,12 @@ try {
     # An unresolved native recovery journal must block uninstall, without
     # starting Explorer or altering the journal. Then remove this fixture
     # record to permit the ordinary uninstall path.
+    New-ItemProperty -Path $productKey -Name DataDirectory -Value 17 -PropertyType DWord -Force | Out-Null
+    $invalidRoot = Start-Process -FilePath $exe -ArgumentList '--prepare-uninstall' -PassThru -Wait
+    if ($invalidRoot.ExitCode -ne 4 -or !(Get-ItemProperty -LiteralPath $runKey -Name GlazeNook)) {
+        throw 'Uninstall preparation did not fail closed for malformed data registration.'
+    }
+    New-ItemProperty -Path $productKey -Name DataDirectory -Value $profile -PropertyType String -Force | Out-Null
     $journal = Join-Path $profile 'taskbar-state.json'
     Set-Content -LiteralPath $journal -Value '{"version":2,"enabled":true,"transparentTaskbar":false,"autoHideTaskbar":true,"hideBehavior":"fully-hidden","hiddenTaskbars":[],"ownsAutoHide":true,"originalAutoHide":false,"ownsCore":false,"appearances":[]}' -Encoding ascii
     $blocked = Start-Process -FilePath $exe -ArgumentList '--prepare-uninstall' -PassThru -Wait

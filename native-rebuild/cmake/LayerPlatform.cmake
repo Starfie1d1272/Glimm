@@ -68,7 +68,7 @@ add_library(lume-installer-shutdown STATIC platform/windows/installer_shutdown.c
 target_include_directories(lume-installer-shutdown PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(lume-installer-shutdown PUBLIC cxx_std_17)
 target_compile_definitions(lume-installer-shutdown PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-target_link_libraries(lume-installer-shutdown PRIVATE user32)
+target_link_libraries(lume-installer-shutdown PRIVATE user32 advapi32 version)
 lume_enable_native_warnings(lume-installer-shutdown)
 
 add_library(lume-weather-runtime STATIC

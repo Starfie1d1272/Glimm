@@ -6,12 +6,13 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     int count = 0;
     const auto arguments = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!arguments) return 2;
+    const bool checkDirectory = count == 3 && std::wstring(arguments[1]) == L"--check-glimm-directory";
     const bool glimm = count == 3 && (std::wstring(arguments[1]) == L"--glimm-directory" ||
         std::wstring(arguments[1]) == L"--glimm-worker");
     const bool worker = count == 3 && (std::wstring(arguments[1]) == L"--worker" ||
         std::wstring(arguments[1]) == L"--glimm-worker");
     const bool retireMusic = count == 3 && std::wstring(arguments[1]) == L"--retire-music-runtime";
-    const bool valid = glimm || worker || retireMusic || (count == 3 && std::wstring(arguments[1]) == L"--directory");
+    const bool valid = checkDirectory || glimm || worker || retireMusic || (count == 3 && std::wstring(arguments[1]) == L"--directory");
     const std::filesystem::path directory = valid ? arguments[2] : L"";
     LocalFree(arguments);
     if (!valid) return 2;
@@ -21,6 +22,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
             return 0;
         }
         using namespace lume::platform::windows;
+        if (checkDirectory) return static_cast<int>(CheckGlimmInstallDirectory(directory));
         const auto product = glimm ? InstallProduct::Glimm : InstallProduct::Lume;
         if (worker) return static_cast<int>(StopInstalledLume(directory, {}, product));
         std::wstring executable(32768, L'\0');

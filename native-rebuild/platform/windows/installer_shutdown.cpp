@@ -1,6 +1,9 @@
 #include "platform/windows/installer_shutdown.h"
 #include "platform/windows/lume_window_ids.h"
 #include <tlhelp32.h>
+#include <winver.h>
+#include <fstream>
+#include <cwchar>
 #include <algorithm>
 #include <string>
 #include <utility>
@@ -125,6 +128,91 @@ void RequestExit(const Process& process) {
 bool AllExited(const std::vector<Process>& processes) {
     return std::all_of(processes.begin(), processes.end(), [](const auto& process) { return process.Exited(); });
 }
+}
+namespace {
+enum class PathRegistration { Missing, Valid, Invalid };
+PathRegistration ReadRegisteredPath(const wchar_t* name, fs::path& path) {
+    HKEY key = nullptr;
+    const auto opened = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\GlazeNook", 0, KEY_QUERY_VALUE, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return PathRegistration::Missing;
+    if (opened != ERROR_SUCCESS) return PathRegistration::Invalid;
+    wchar_t value[32768]{};
+    DWORD type = 0, bytes = static_cast<DWORD>(sizeof(value));
+    const auto result = RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes);
+    RegCloseKey(key);
+    if (result == ERROR_FILE_NOT_FOUND) return PathRegistration::Missing;
+    if (result != ERROR_SUCCESS || type != REG_SZ || bytes < 2 * sizeof(wchar_t) ||
+        bytes > sizeof(value) || bytes % sizeof(wchar_t)) return PathRegistration::Invalid;
+    const auto length = bytes / sizeof(wchar_t) - 1;
+    const std::wstring_view text(value, length);
+    if (value[length] != L'\0' || text.find(L'\0') != std::wstring_view::npos) return PathRegistration::Invalid;
+    path = fs::path(text);
+    return path.is_absolute() ? PathRegistration::Valid : PathRegistration::Invalid;
+}
+bool GlimmExecutable(const fs::path& image) {
+    const auto attributes = GetFileAttributesW(image.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    DWORD ignored = 0;
+    const DWORD size = GetFileVersionInfoSizeW(image.c_str(), &ignored);
+    if (!size || size > 1024 * 1024) return false;
+    std::vector<BYTE> version(size);
+    if (!GetFileVersionInfoW(image.c_str(), 0, size, version.data())) return false;
+    struct Translation { WORD language, codePage; };
+    void* translations = nullptr; UINT translationBytes = 0;
+    if (!VerQueryValueW(version.data(), L"\\VarFileInfo\\Translation", &translations, &translationBytes)) return false;
+    const auto values = static_cast<const Translation*>(translations);
+    for (unsigned i = 0; i < translationBytes / sizeof(Translation); ++i) {
+        wchar_t query[64]{};
+        swprintf_s(query, L"\\StringFileInfo\\%04x%04x\\ProductName", static_cast<unsigned>(values[i].language), static_cast<unsigned>(values[i].codePage));
+        void* result = nullptr; UINT length = 0;
+        if (VerQueryValueW(version.data(), query, &result, &length) && result && length == 6) {
+            const auto name = static_cast<const wchar_t*>(result);
+            if (name[5] == L'\0' && Same(std::wstring_view(name, 5), L"Glimm")) return true;
+        }
+    }
+    return false;
+}
+bool PortablePreview(const fs::path& directory) {
+    std::ifstream marker(directory / L"START-HERE.txt", std::ios::binary);
+    char contents[2048]{};
+    marker.read(contents, sizeof(contents));
+    const std::string_view text(contents, static_cast<std::size_t>(marker.gcount()));
+    std::error_code error;
+    return text.find("Glimm | Windows x64 preview") != std::string_view::npos &&
+        text.find("Source: https://github.com/Starfie1d1272/Glimm/tree/") != std::string_view::npos &&
+        fs::is_regular_file(directory / L"LumeGlass.dll", error) && !error;
+}
+}
+InstallDirectoryCheck CheckGlimmInstallDirectory(const fs::path& requested) {
+    using Result = InstallDirectoryCheck;
+    auto directory = requested.lexically_normal();
+    if (directory.filename().empty() && directory != directory.root_path()) directory = directory.parent_path();
+    if (!directory.is_absolute() || directory.lexically_normal() == directory.root_path()) return Result::InvalidDirectory;
+    const auto attributes = GetFileAttributesW(directory.c_str());
+    const bool missing = attributes == INVALID_FILE_ATTRIBUTES;
+    if ((missing && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) ||
+        (!missing && (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)))) return Result::InvalidDirectory;
+    fs::path registered;
+    const auto registration = ReadRegisteredPath(L"InstalledDirectory", registered);
+    if (registration == PathRegistration::Invalid) return Result::InvalidDirectory;
+    if (registration == PathRegistration::Valid) {
+        const auto expected = Canonical(registered), target = Canonical(directory);
+        if (expected.empty() || target.empty() || !Same(expected, target)) return Result::InvalidDirectory;
+    }
+    if (!missing) {
+        std::error_code error;
+        const auto first = fs::directory_iterator(directory, error);
+        if (error) return Result::InvalidDirectory;
+        if (first != fs::directory_iterator{} &&
+            (!GlimmExecutable(directory / L"Glimm.exe") ||
+             (registration != PathRegistration::Valid && !PortablePreview(directory)))) return Result::InvalidDirectory;
+    }
+    fs::path data;
+    const auto profile = ReadRegisteredPath(L"DataDirectory", data);
+    if (profile == PathRegistration::Missing) return Result::NewProfile;
+    std::error_code error;
+    if (profile != PathRegistration::Valid || !fs::is_directory(data, error) || error) return Result::InvalidProfile;
+    return Result::Ready;
 }
 InstallShutdownResult StopInstalledLume(const fs::path& directory, InstallShutdownTiming timing, InstallProduct product) {
     if (directory.empty() || !directory.is_absolute()) return InstallShutdownResult::InvalidDirectory;

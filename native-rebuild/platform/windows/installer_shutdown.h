@@ -5,6 +5,8 @@
 namespace lume::platform::windows {
 enum class InstallShutdownResult { Stopped = 0, InvalidDirectory = 2, Failed = 3, Forced = 10 };
 enum class InstallProduct { Lume, Glimm };
+enum class InstallDirectoryCheck { Ready = 0, NewProfile = 1, InvalidDirectory = 2, InvalidProfile = 3 };
+InstallDirectoryCheck CheckGlimmInstallDirectory(const std::filesystem::path& directory);
 struct InstallShutdownTiming {
     DWORD gracefulMs = 8000;
     DWORD terminateMs = 2000;

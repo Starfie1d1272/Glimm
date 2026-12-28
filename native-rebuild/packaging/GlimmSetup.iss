@@ -63,8 +63,10 @@ english.DesktopShortcut=Create a desktop shortcut
 chinesesimp.DesktopShortcut=创建桌面快捷方式
 english.CloseGlimm=Could not safely exit Glimm. Exit it from the system tray, then retry. Your files have not changed.
 chinesesimp.CloseGlimm=无法安全退出 Glimm。请从系统托盘退出后重试，你的文件未更改。
-english.WrongFolder=Choose a dedicated Glimm folder. An upgrade must use the existing installation directory.
-chinesesimp.WrongFolder=请选择 Glimm 专用文件夹，升级时请使用原安装目录。
+english.WrongFolder=Choose an empty dedicated Glimm folder or the verified existing Glimm installation directory.
+chinesesimp.WrongFolder=请选择空的 Glimm 专用文件夹，或已验证的 Glimm 原安装目录。
+english.ProfileUnavailable=Setup could not verify the recorded Glimm data directory. Restore access to your data and retry.
+chinesesimp.ProfileUnavailable=无法核实 Glimm 已记录的数据目录。请恢复对数据的访问后重试。
 english.UninstallRecovery=Open Glimm and exit from its tray after restoring the Windows taskbar; then try uninstalling again. Your data has been kept.
 chinesesimp.UninstallRecovery=请打开 Glimm 并恢复 Windows 任务栏，然后从系统托盘退出，再重试卸载。你的数据已保留。
 english.UninstallStartup=Could not clear Glimm startup registration. Open Glimm, turn off startup in Settings, exit, and try again.
@@ -108,6 +110,7 @@ const
 
 var
   Hook32Backup, Hook64Backup: String;
+  NeedsDefaultDataDirectory: Boolean;
 
 function HookPath(const Name: String): String;
 begin
@@ -177,10 +180,8 @@ begin
 end;
 
 function ShouldSetDefaultDataDirectory: Boolean;
-var
-  Existing: String;
 begin
-  Result := not RegQueryStringValue(HKCU, 'Software\GlazeNook', 'DataDirectory', Existing);
+  Result := NeedsDefaultDataDirectory;
 end;
 
 function DefaultDataDirectory(Param: String): String;
@@ -255,16 +256,11 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Previous, BlockedHook: String;
+  BlockedHook: String;
   Code: Integer;
 begin
   Result := '';
-  if RegQueryStringValue(HKCU, 'Software\GlazeNook', 'InstalledDirectory', Previous) and
-    (CompareText(RemoveBackslashUnlessRoot(Previous), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) then
-  begin
-    Result := CustomMessage('WrongFolder');
-    Exit;
-  end;
+  NeedsDefaultDataDirectory := False;
   if CompareText(RemoveBackslashUnlessRoot(ExtractFileDrive(ExpandConstant('{app}'))), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0 then
   begin
     Result := CustomMessage('WrongFolder');
@@ -281,6 +277,22 @@ begin
   // Here the user has chosen to install, and the destination is validated.
   try
     ExtractTemporaryFile('GlimmSetupShutdown.exe');
+    Code := 2;
+    if not Exec(ExpandConstant('{tmp}\GlimmSetupShutdown.exe'),
+      '--check-glimm-directory "' + ExpandConstant('{app}\.') + '"',
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+      Code := 2;
+    if Code = 3 then
+    begin
+      Result := CustomMessage('ProfileUnavailable');
+      Exit;
+    end;
+    if (Code <> 0) and (Code <> 1) then
+    begin
+      Result := CustomMessage('WrongFolder');
+      Exit;
+    end;
+    NeedsDefaultDataDirectory := Code = 1;
     Code := 3;
     if not Exec(ExpandConstant('{tmp}\GlimmSetupShutdown.exe'),
       '--glimm-directory "' + ExpandConstant('{app}\.') + '"',
