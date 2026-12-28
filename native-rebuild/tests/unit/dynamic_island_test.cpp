@@ -1630,8 +1630,8 @@ void BrowserOverlayScenario(){
         };
         const auto apply=[&](const RECT& bounds,bool maximized,DWORD style,QUERY_USER_NOTIFICATION_STATE state){
             policy={};policy.foreground=browser;policy.foreignForeground=true;
-            if(layer::ForegroundCoversMonitor(bounds,monitor,maximized,style,state))policy.fullscreen.push_back(monitor);
-            layer::ApplyForegroundProtection(policy,false,state);layer::Update(policy);
+            if(desktop_context::ForegroundCoversMonitor(bounds,monitor,maximized,style,state))policy.fullscreen.push_back(monitor);
+            desktop_context::ApplyForegroundProtection(policy,false,state);layer::Update(policy);
             SetWindowPos(browser,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
             // Use the production tick and animation messages, never force Settle
             // after a visibility transition: that could hide a restoration bug.
