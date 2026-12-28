@@ -49,7 +49,7 @@ jobs:
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session|application_settings_(service|session|file))_test\.cpp$)' }).Count -gt 0
-                $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
+                $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons|diagnostics)/|apps/shell/(self_check|diagnostic_operations|taskbar_session)\.cpp$|tests/unit/(taskbar_.*|desktop_icons_.*|diagnostic_report)_test\.cpp$)' }).Count -gt 0
               }
             }
           }
@@ -101,7 +101,7 @@ jobs:
           }
           if ($env:RUN_SHELL_FIXTURES -eq 'true') {
             @'
-          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-desktop-icons-windows-test lume-desktop-icons-runtime-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-desktop-icons-windows-test lume-desktop-icons-runtime-test lume-diagnostic-report-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           & $build
@@ -137,7 +137,7 @@ jobs:
         shell: pwsh
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
-          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime))-test$'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime)|diagnostic-report)-test$'
           exit $LASTEXITCODE
       - name: Stage Windows preview
         shell: pwsh
