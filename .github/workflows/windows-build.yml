@@ -57,7 +57,7 @@ jobs:
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)' }).Count -gt 0
+                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/control_center/|platform/windows/menu_bar/|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_application_layer|organizer_model|organizer_session|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)' }).Count -gt 0
                 $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
                 $installSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(packaging/|apps/setup-shutdown/|apps/shell/(desktop_application|application_settings_session)\.cpp$|platform/windows/(installer_shutdown\.|product_identity\.h$|application_settings/|shell_activation\.|local_settings_file_store\.)|core/application_settings/|tests/(scripts/glimm-installer-smoke\.ps1$|unit/installer_shutdown_test\.cpp$)))' }).Count -gt 0
                 $performanceSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|tests/unit/performance_runtime_test\.cpp$))' }).Count -gt 0
@@ -166,6 +166,21 @@ jobs:
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-application-settings-(service|session|file)-test$'
           exit $LASTEXITCODE
+      - name: Capture current top status bar transparency and contrast
+        if: steps.fixtures.outputs.selected == 'true'
+        shell: pwsh
+        run: |
+          $env:LUME_STATUS_BAR_PREVIEW = Join-Path $env:RUNNER_TEMP 'status-bar-preview'
+          New-Item -ItemType Directory -Path $env:LUME_STATUS_BAR_PREVIEW -Force | Out-Null
+          & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview
+          exit $LASTEXITCODE
+      - name: Upload status bar comparisons
+        if: always() && steps.fixtures.outputs.selected == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: status-bar-preview
+          path: ${{ runner.temp }}/status-bar-preview/*.bmp
+          retention-days: 3
       - name: Check organizer drag and drop on an isolated desktop
         if: steps.fixtures.outputs.selected == 'true'
         shell: pwsh
