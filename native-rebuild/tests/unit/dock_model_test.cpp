@@ -257,6 +257,12 @@ int main() {
         Check(ProgramKey(chrome, "Chrome", key, "resource-one") != ProgramKey(chrome, "Chrome", key, "resource-two") &&
               ProgramKey(chrome, "Chrome", key) != ProgramKey(chrome, "Chrome", key, "resource-one"),
               "opaque profile keys never collide with the ordinary AUMID key");
+        profile.appId.clear();
+        const auto noId = DockItems({shortcut}, {profile}, {first, second, pwa}, key);
+        const auto noIdPin = std::find_if(noId.begin(), noId.end(), [&](const auto& item) { return item.path == shortcut; });
+        Check(noIdPin != noId.end() && noIdPin->running && noIdPin->appId.empty() && noIdPin->comparisonIdentity == "resource-one" &&
+              std::count_if(noId.begin(), noId.end(), [](const auto& item) { return item.kind == Kind::Running; }) == 2,
+              "a no-ID shortcut with a proven profile resource matches only that profile without inventing a launch ID");
     }
     {   // Real #69 layout: Glimm has raw Arke/Edge pins; Windows also pins
         // Chrome and Hermes. Registration proves default identity while idle.

@@ -250,11 +250,11 @@ std::vector<Window> Windows() {
         const auto effectiveId = !rawId.empty() ? rawId : packageAppId;
         auto appId = hosted || folder ? std::string{} : AppIdKey(effectiveId);
         const bool nativePackage = !appId.empty() && effectiveId == packageAppId;
-        const bool chrome = appId.empty() && _wcsicmp(std::filesystem::path(OrganizerWide(*normalized)).filename().c_str(), L"chrome.exe") == 0;
-        auto label = properties && (!appId.empty() || chrome) ? RelaunchName(*properties.Get()) : std::string{};
-        auto iconPath = properties && (!appId.empty() || chrome) ? RelaunchIcon(*properties.Get()) : std::string{};
+        auto label = properties && !appId.empty() ? RelaunchName(*properties.Get()) : std::string{};
+        auto iconPath = properties && !appId.empty() ? RelaunchIcon(*properties.Get()) : std::string{};
+        // A no-ID shortcut may prove its launch via an exact resource, but a
+        // live window lacking identity must not impersonate another app.
         auto profile = ChromeProfileIdentity(*normalized, appId, iconPath);
-        if (appId.empty() && profile.empty()) { label.clear(); iconPath.clear(); }
         state.first->push_back({window, dock::ProgramKey(*normalized, appId, PathKey, profile), *normalized,
                                 std::move(label), std::move(appId), std::move(iconPath), folder, nativePackage, std::move(profile)});
         return TRUE;
