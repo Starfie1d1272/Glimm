@@ -13,7 +13,7 @@ public:
     bool hide = false, core = false;
     Error Acquire(bool, Mode& mode) override { mode = Mode::Windows11X64; return Error::None; }
     void Release() override {}
-    Error ReadAutoHide(bool& value) override { value = hide; return Error::None; }
+    Error ReadAutoHide(bool& value, Appearance*) override { value = hide; return Error::None; }
     Error SetAutoHide(bool value) override { hide = value; return Error::None; }
     Error ReadClassic(std::vector<Appearance>&) override { return Error::Unsupported; }
     Error MakeTransparent(const Appearance&) override { return Error::Unsupported; }

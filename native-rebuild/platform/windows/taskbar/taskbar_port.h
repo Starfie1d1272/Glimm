@@ -10,7 +10,7 @@ public:
     ~WindowsTaskbarPort() override;
     taskbar::Error Acquire(bool transparency, taskbar::Mode&) override;
     void Release() override;
-    taskbar::Error ReadAutoHide(bool&) override;
+    taskbar::Error ReadAutoHide(bool&, taskbar::Appearance* owner = nullptr) override;
     taskbar::Error SetAutoHide(bool) override;
     taskbar::Error ReadVisibility(std::vector<taskbar::Visibility>&) override;
     taskbar::Error Hide(const taskbar::Visibility&) override;

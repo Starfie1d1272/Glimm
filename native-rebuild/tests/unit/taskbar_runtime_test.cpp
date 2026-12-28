@@ -187,7 +187,7 @@ public:
     Error blocked = Error::None;
     Error Acquire(bool, Mode& mode) override { ++shared.acquired; mode = Mode::Windows11X64; return Error::None; }
     void Release() override { ++shared.released; }
-    Error ReadAutoHide(bool& value) override { ++shared.applied; value = shared.autoHide; return Error::None; }
+    Error ReadAutoHide(bool& value, Appearance*) override { ++shared.applied; value = shared.autoHide; return Error::None; }
     Error SetAutoHide(bool value) override {
         ++shared.applied;
         if (shared.failAutoHide) return Error::ApplyAutoHide;
@@ -237,7 +237,7 @@ public:
     bool autoHide = false;
     Error Acquire(bool, Mode& mode) override { mode = Mode::Classic; return Error::None; }
     void Release() override {}
-    Error ReadAutoHide(bool& value) override { value = autoHide; return Error::None; }
+    Error ReadAutoHide(bool& value, Appearance*) override { value = autoHide; return Error::None; }
     Error SetAutoHide(bool value) override { autoHide = value; return Error::None; }
     Error ReadClassic(std::vector<Appearance>& out) override {
         Appearance a; a.window = 1; a.process = 2; a.processCreated = 3; a.accent = 0;

@@ -11,7 +11,7 @@ public:
     // validate capability/payload/conflicts before allowing any system mutation.
     virtual Error Acquire(bool transparency, Mode&) = 0;
     virtual void Release() = 0;
-    virtual Error ReadAutoHide(bool&) = 0;
+    virtual Error ReadAutoHide(bool&, Appearance* owner = nullptr) = 0;
     virtual Error SetAutoHide(bool) = 0;
     virtual Error ReadVisibility(std::vector<Visibility>&) { return Error::Unsupported; }
     virtual Error Hide(const Visibility&) { return Error::Unsupported; }
@@ -78,6 +78,7 @@ private:
     bool initialCoreRecovery_ = false;
     bool hideApplied_ = false;
     bool observingAutoHide_ = false, yieldedAutoHide_ = false;
+    std::optional<Appearance> autoHideOwner_;
     bool autoHideDemand_ = false;
     bool trayReveal_ = false;
     bool orphansRepaired_ = false;

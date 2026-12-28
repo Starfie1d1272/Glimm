@@ -151,11 +151,18 @@ WindowsTaskbarPort::WindowsTaskbarPort(TaskbarPaths p, const std::atomic_bool& c
 WindowsTaskbarPort::~WindowsTaskbarPort() = default;
 Error WindowsTaskbarPort::Acquire(bool transparency, taskbar::Mode& mode) { return impl_->Acquire(transparency, mode); }
 void WindowsTaskbarPort::Release() { impl_->Release(); }
-Error WindowsTaskbarPort::ReadAutoHide(bool& value) {
+Error WindowsTaskbarPort::ReadAutoHide(bool& value, taskbar::Appearance* owner) {
     const auto window = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!window) return Error::ReadAutoHide;
+    taskbar::Appearance observed;
+    if (owner && !Identity(window, observed)) return Error::ReadAutoHide;
     APPBARDATA data{}; data.cbSize = sizeof(data); data.hWnd = window;
-    value = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
+    const bool state = (SHAppBarMessage(ABM_GETSTATE, &data) & ABS_AUTOHIDE) != 0;
+    // Explorer may be replaced while the shell read is in flight.
+    if (owner && (FindWindowW(L"Shell_TrayWnd", nullptr) != window || !Current(observed)))
+        return Error::ReadAutoHide;
+    value = state;
+    if (owner) *owner = observed;
     return Error::None;
 }
 Error WindowsTaskbarPort::SetAutoHide(bool value) {
