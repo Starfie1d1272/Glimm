@@ -314,6 +314,16 @@ void Scenario(bool visual) {
     Hover(dock,0); Pump(250);
     Check(GalleryVisible(leftGallery),"reopen preview with two windows");
     const int secondCloseX=width-scale(18);
+    const auto closePoint=MAKELPARAM(secondCloseX,scale(20));
+    SendMessageW(leftGallery, WM_LBUTTONDOWN, MK_LBUTTON, closePoint);
+    SendMessageW(leftGallery, WM_MOUSELEAVE, 0, 0);
+    SendMessageW(leftGallery, WM_MOUSEMOVE, 0, closePoint);
+    SendMessageW(leftGallery, WM_LBUTTONUP, 0, closePoint); Pump(50);
+    Check(closeRequests.empty() && GalleryVisible(leftGallery), "leaving and reentering cancels a stale close press");
+    SendMessageW(leftGallery, WM_LBUTTONDOWN, MK_LBUTTON, closePoint);
+    SendMessageW(leftGallery, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), closePoint);
+    SendMessageW(leftGallery, WM_LBUTTONUP, 0, closePoint); Pump(50);
+    Check(closeRequests.empty() && GalleryVisible(leftGallery), "rebuilding the same preview page cancels a stale close press");
     click(secondCloseX,scale(20)); Pump(50);
     Check(closeRequests==std::vector<HWND>{second} && IsWindow(first) && IsWindow(second),
         "close button posts WM_CLOSE only to the requested window and leaves its confirmation decision alone");

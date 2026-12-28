@@ -1068,6 +1068,9 @@ struct DockWindow::Impl {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_SHOWWINDOW) && IsWindowVisible(preview);
     }
     void PaintPreview(bool opening = false) {
+        // Rebuilt cards sample ownership anew; never carry a press across a reflow.
+        previewPressed = 0;
+        previewPressedClose = false;
         if (previewIndex >= items.size() || previewWindows.empty()) { HidePreview(); return; }
         ReleasePreviewCards();
         MONITORINFO info{sizeof(info)};
@@ -1804,6 +1807,8 @@ struct DockWindow::Impl {
                 return 0;
             }
             case WM_MOUSELEAVE:
+                self->previewPressed = 0;
+                self->previewPressedClose = false;
                 self->previewLeaving = true;
                 SetTimer(self->icons, PreviewLeaveTimer, 350, nullptr);
                 return 0;
