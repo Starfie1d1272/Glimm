@@ -139,7 +139,7 @@ public:
     float GapOpen() const;
     // Testing: an icon's current on-screen rectangle (animated).
     RECT IconBounds(std::size_t index) const;
-    void RecordAppClick(std::size_t index, const std::string& program);
+    void RecordAppClick(std::size_t index, const std::string& program, HWND selected = nullptr);
     // Testing: the dragged icon is outside the Dock and would be removed on release.
     bool Removing() const;
     // Testing: the window drawn as a live thumbnail for items[index], if any.

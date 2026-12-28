@@ -207,6 +207,7 @@ struct DockWindow::Impl {
                     const auto& path = !item.runningProgram.empty() ? item.runningProgram :
                                        !item.target.empty() ? item.target : item.path;
                     if (item.appId.empty() && item.comparisonIdentity.empty()) add(dock_slots::ProgramSlot, dock_slots::ProgramKey(OrganizerWide(path)), r, area);
+                    else if (!item.launchOnly && item.comparisonIdentity.empty()) add(dock_animation::AppIdSlot, dock_animation::AppIdKey(OrganizerWide(item.appId)), r, area);
                 }
             }
         }
@@ -2106,12 +2107,13 @@ RECT DockWindow::IconBounds(std::size_t index) const {
     if (index >= s.items.size() || s.layoutX.size() != s.items.size()) return {};
     return s.ScreenRect(s.IconRect(index));
 }
-void DockWindow::RecordAppClick(std::size_t index, const std::string& program) {
+void DockWindow::RecordAppClick(std::size_t index, const std::string& program, HWND selected) {
     auto& s = *impl_;
     if (!s.look.animation || !s.visible || index >= s.items.size()) return;
     const auto& item = s.items[index];
-    const auto key = item.appId.empty() && item.comparisonIdentity.empty() ? dock_slots::ProgramKey(OrganizerWide(program)) : 0;
-    const auto window = item.kind == dock::Kind::Collection ? 0 :
+    const auto key = !selected && item.appId.empty() && item.comparisonIdentity.empty() ? dock_slots::ProgramKey(OrganizerWide(program)) : 0;
+    const auto appId = !selected && !item.launchOnly && item.comparisonIdentity.empty() ? dock_animation::AppIdKey(OrganizerWide(item.appId)) : 0;
+    const auto window = selected ? reinterpret_cast<UINT_PTR>(selected) : item.kind == dock::Kind::Collection || appId ? 0 :
         item.window ? item.window : item.animationWindows.empty() ? 0 : item.animationWindows.front();
     if (item.kind != dock::Kind::Running && item.kind != dock::Kind::Window) {
         for (std::size_t i = 0; i < s.items.size(); ++i) {
@@ -2121,10 +2123,10 @@ void DockWindow::RecordAppClick(std::size_t index, const std::string& program) {
             const bool sameWindow = window && (candidate.window == window ||
                 std::find(candidate.animationWindows.begin(), candidate.animationWindows.end(), window) != candidate.animationWindows.end());
             if ((sameWindow || (item.appId.empty() && item.comparisonIdentity.empty() && candidate.appId.empty() && candidate.comparisonIdentity.empty() && key && key == dock_slots::ProgramKey(OrganizerWide(path)))) &&
-                s.animationTargets.RecordClick(key, window, s.AnimationRect(i))) return;
+                s.animationTargets.RecordClick(key, window, s.AnimationRect(i), appId)) return;
         }
     }
-    s.animationTargets.RecordClick(key, window, s.AnimationRect(index));
+    s.animationTargets.RecordClick(key, window, s.AnimationRect(index), appId);
 }
 bool DockWindow::DragHover(POINT screen) {
     auto& s = *impl_;
