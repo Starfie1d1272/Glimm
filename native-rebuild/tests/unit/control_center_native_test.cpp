@@ -56,6 +56,27 @@ void HeadlessStatusRegression() {
         sample.battery = 75;
         return sample;
     });
+    const cc::State stalePanel = [] {
+        cc::State sample;
+        sample.audioAvailable = true;
+        sample.volume = 7;
+        return sample;
+    }();
+    std::atomic<bool> panelReading{false}, panelMayFinish{false}, panelDone{false}, stalePublished{false};
+    std::shared_ptr<cc::PanelWorker> panelWorker;
+    panelWorker = std::make_shared<cc::PanelWorker>([&](auto generation, const auto&) {
+        panelReading = true;
+        while (!panelMayFinish.load()) Sleep(2);
+        stalePublished = panelWorker->PublishSnapshot(generation, [&] { status.PublishPanel(stalePanel); });
+        panelDone = true;
+        return std::string{};
+    });
+    const auto oldPanel = panelWorker->Bind([](auto) { return true; });
+    Check(panelWorker->Push(oldPanel, {"refresh", true}), "submit the old panel read");
+    Wait([&] { return panelReading.load(); }, "hold a read in the old panel generation");
+    panelWorker->Unbind(oldPanel);
+    const auto newPanel = panelWorker->Bind([](auto) { return true; });
+
     const auto start = GetTickCount64();
     Check(!status.Poll(true).audioAvailable && GetTickCount64() - start < 200,
           "first topbar poll does not wait for the system read");
@@ -69,14 +90,22 @@ void HeadlessStatusRegression() {
     const auto light = status.Poll(true);
     Check(light.wifiConnected && light.volume == 43 && light.batteryAvailable && light.battery == 75,
           "light read delivers actual typed labels");
+    panelMayFinish = true;
+    Wait([&] { return panelDone.load(); }, "retire the old panel read");
+    Check(!stalePublished && status.Poll(true).volume == 43,
+          "closed panel generation cannot overwrite a newer headless snapshot");
+
     cc::State panel;
     panel.audioAvailable = true;
     panel.volume = 68;
     panel.muted = true;
-    status.PublishPanel(panel);
+    Check(panelWorker->PublishSnapshot(newPanel, [&] { status.PublishPanel(panel); }),
+          "accept a current panel generation");
     const auto full = status.Poll(false);
     Check(full.muted && full.volume == 68 && request->reads == 1,
           "visible panel status is reused without a second read");
+    panelWorker->Unbind(newPanel);
+    Wait([&] { return !panelWorker->Running(); }, "release the test panel worker");
     std::cout << "HEADLESS_STATUS_PASS\n";
 }
 void PrewarmVisibilityRegression(HWND owner){

@@ -119,8 +119,8 @@ struct Worker {
             // Skip the read while more changes for the panel are queued.
             if(const auto active=queue.lock();active&&active->PendingActions(current))return {};
             const auto state = cc::Read(display, full);
-            if (const auto active = queue.lock(); active && !active->PendingActions(current))
-                status->PublishPanel(state);
+            if (const auto active = queue.lock())
+                active->PublishSnapshot(current,[&] { status->PublishPanel(state); });
             display = state.display;
             auto encoded = Encode(state);
             char accent[8]{};

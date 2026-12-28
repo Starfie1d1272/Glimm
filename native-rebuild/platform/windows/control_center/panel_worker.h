@@ -45,7 +45,16 @@ public:
     }
     bool PendingActions(Generation generation) const {
         std::lock_guard lock(mutex_);
-        return generation!=generation_||!notify_||(!jobs_.empty()&&jobs_.front().key!="refresh");
+        return PendingActionsLocked(generation);
+    }
+    // Publish an already-read snapshot only while its panel is still bound.
+    // The callback must be short and must not call back into this worker.
+    template <class Publish>
+    bool PublishSnapshot(Generation generation, Publish&& publish) {
+        std::lock_guard lock(mutex_);
+        if(PendingActionsLocked(generation))return false;
+        std::forward<Publish>(publish)();
+        return true;
     }
     std::string Take(Generation generation) {
         std::lock_guard lock(mutex_);
@@ -55,6 +64,9 @@ public:
     std::size_t Queued() const {std::lock_guard lock(mutex_);return jobs_.size();}
     bool Running() const {std::lock_guard lock(mutex_);return running_;}
 private:
+    bool PendingActionsLocked(Generation generation) const {
+        return generation!=generation_||!notify_||(!jobs_.empty()&&jobs_.front().key!="refresh");
+    }
     void StartLocked() {
         if(running_)return;
         auto self=shared_from_this();running_=true;
