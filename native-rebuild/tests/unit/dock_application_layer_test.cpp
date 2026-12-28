@@ -251,14 +251,14 @@ void NativeTaskbarMirrorProbe() {
     Check(std::filesystem::create_directories(pins), "create private TaskBar fixture");
     const auto browser = root / L"msedge.exe";
     std::ofstream(browser) << "fixture only; never executed";
-    const auto link = [&](const wchar_t* name, const wchar_t* target, const wchar_t* appId, const wchar_t* arguments) {
+    const auto link = [&](const wchar_t* name, const wchar_t* target, const wchar_t* appId, const wchar_t* arguments, const wchar_t* icon = nullptr) {
         ComPtr<IShellLinkW> shortcut;
         ComPtr<IPersistFile> file;
         ComPtr<IPropertyStore> properties;
         PROPVARIANT id{}; id.vt = VT_LPWSTR; id.pwszVal = const_cast<wchar_t*>(appId);
         Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shortcut))) &&
               SUCCEEDED(shortcut->SetPath(target)) && SUCCEEDED(shortcut->SetArguments(arguments)) &&
-              SUCCEEDED(shortcut->SetIconLocation(executable, 0)) && SUCCEEDED(shortcut.As(&properties)) &&
+              SUCCEEDED(shortcut->SetIconLocation(icon ? icon : executable, 0)) && SUCCEEDED(shortcut.As(&properties)) &&
               SUCCEEDED(properties->SetValue(PKEY_AppUserModel_ID, id)) && SUCCEEDED(properties->Commit()) &&
               SUCCEEDED(shortcut.As(&file)) && SUCCEEDED(file->Save((pins / name).c_str(), TRUE)),
               "write private Shell shortcut with identity and launch arguments");
@@ -305,6 +305,27 @@ void NativeTaskbarMirrorProbe() {
     std::filesystem::remove(pins / L"Profile.LNK");
     const auto deleted = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *unreadable);
     Check(deleted && deleted->pins.size() == 3, "deleted native link leaves the projection");
+    const auto chrome = root / L"chrome.exe";
+    std::ofstream(chrome) << "fixture only; never executed";
+    const auto one = root / L"User Data" / L"Profile 1" / L"Google Profile.ico";
+    const auto two = root / L"User Data" / L"Profile 2" / L"Google Profile.ico";
+    const auto ordinary = root / L"User Data" / L"Default" / L"Google Profile.ico";
+    for (const auto& iconPath : {one, two, ordinary}) {
+        Check(std::filesystem::create_directories(iconPath.parent_path()), "create private profile resource directory");
+        std::ofstream(iconPath) << "fixture profile resource";
+    }
+    link(L"ChromeProfile.lnk", chrome.c_str(), L"Chrome", L"--profile-directory=\"Profile 1\"", one.c_str());
+    const auto profile = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromeProfile.lnk").wstring()));
+    const auto first = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.Profile1", OrganizerUtf8(one.wstring()));
+    const auto second = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(two.wstring()));
+    Check(!first.empty() && !second.empty() && first != second && profile.comparisonIdentity == first &&
+          profile.appId == "Chrome" && !profile.requiresOriginalLaunch,
+          "explicit Chrome profile shortcut and actual window resource form one comparison key, not a launch AUMID");
+    Check(dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(one.wstring()), L"Profile 2").empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome._crx_fixture", OrganizerUtf8(one.wstring())).empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(browser.wstring()), "Chrome", OrganizerUtf8(one.wstring())).empty() &&
+          dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(ordinary.wstring())).empty(),
+          "wrong requested profile, PWA, wrong executable and ordinary default never acquire a profile key");
     std::filesystem::remove_all(root);
 }
 int Scenario(bool toolbarOnly) {

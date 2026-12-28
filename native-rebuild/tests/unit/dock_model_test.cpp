@@ -233,6 +233,31 @@ int main() {
               resolved[2].animationWindows == std::vector<std::uint64_t>{11} && resolved[4].appId == "edge.other",
               "a legacy browser pin with a registered default ID uses only the ordinary browser window");
     }
+    {   // Chrome may announce a generic AUMID for a profile-specific window.
+        // The exact validated resource key selects only that profile; the
+        // launch AUMID is preserved separately for Shell and pin operations.
+        const std::string chrome = R"(C:\Apps\chrome.exe)";
+        const std::string shortcut = R"(C:\Start\Chrome Profile 1.lnk)";
+        ProgramIdentity profile{chrome, "Chrome", "Personal Chrome", "", "profile:1"};
+        profile.comparisonIdentity = "resource-one";
+        RunningApp ordinary{chrome, "Chrome", false, 10, {10}, "Chrome"};
+        RunningApp first{chrome, "Profile 1", false, 20, {20}, "Chrome.Profile1"};
+        first.comparisonIdentity = "resource-one";
+        RunningApp second{chrome, "Profile 2", false, 30, {30}, "Chrome"};
+        second.comparisonIdentity = "resource-two";
+        RunningApp pwa{chrome, "PWA", false, 40, {40}, "Chrome._crx_example"};
+        const auto items = DockItems({shortcut, chrome}, {profile, {chrome, "Chrome"}},
+                                    {ordinary, first, second, pwa}, key);
+        const auto pin = std::find_if(items.begin(), items.end(), [&](const auto& item) { return item.path == shortcut; });
+        Check(pin != items.end() && pin->running && pin->appId == "Chrome" && pin->comparisonIdentity == "resource-one",
+              "profile shortcut groups only the exact resource and keeps its real launch AUMID");
+        Check(std::count_if(items.begin(), items.end(), [](const auto& item) { return item.kind == Kind::Running; }) == 2 &&
+              std::any_of(items.begin(), items.end(), [](const auto& item) { return item.comparisonIdentity == "resource-two"; }),
+              "other profile and PWA retain separate running identities");
+        Check(ProgramKey(chrome, "Chrome", key, "resource-one") != ProgramKey(chrome, "Chrome", key, "resource-two") &&
+              ProgramKey(chrome, "Chrome", key) != ProgramKey(chrome, "Chrome", key, "resource-one"),
+              "opaque profile keys never collide with the ordinary AUMID key");
+    }
     {   // Real #69 layout: Glimm has raw Arke/Edge pins; Windows also pins
         // Chrome and Hermes. Registration proves default identity while idle.
         const std::string arke = R"(C:\Program Files\Arke\arke.exe)";

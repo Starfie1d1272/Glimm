@@ -32,7 +32,10 @@ std::optional<std::string> CopyTaskbarPin(const std::string& source, std::wstrin
 // The program a shortcut starts, or the path itself for anything else.
 dock::ProgramIdentity ShortcutIdentity(const std::string& path);
 std::string ShortcutTarget(const std::string& path);
-std::optional<std::string> InstalledAppShortcut(std::string_view appId);
+std::optional<std::string> InstalledAppShortcut(std::string_view appId, std::string_view comparisonIdentity = {});
+// Proven Chrome profile resource comparison, never passed as a launch target.
+std::string ChromeProfileIdentity(std::string_view executable, std::string_view appId,
+                                  std::string_view iconPath, std::wstring_view requestedProfile = {});
 // Exact Shell registrations, keyed by executable. Run off the UI thread.
 using InstalledApps = std::map<std::string, dock::ProgramIdentity>;
 InstalledApps DefaultInstalledApps(const std::set<std::string>& executableKeys);
@@ -50,11 +53,11 @@ HWND MinimizeCandidate(HWND foreground, std::optional<DWORD> pressedAt = {});
 // Restores and focuses an existing window; a program already in front is
 // minimized, and one with several windows cycles to the next.
 ActivationResult ActivateProgram(const std::string& executable, bool animateActivation = false, std::string_view appId = {},
-                                 std::optional<ActivationClick> click = {});
-bool CloseProgram(const std::string& executable, std::string_view appId = {});
+                                 std::optional<ActivationClick> click = {}, std::string_view comparisonIdentity = {});
+bool CloseProgram(const std::string& executable, std::string_view appId = {}, std::string_view comparisonIdentity = {});
 // Taskbar-style windows in first-seen order, each marked minimized or not.
 std::vector<dock::ProgramWindow> ProgramWindows();
-std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, std::string_view appId = {});
+std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, std::string_view appId = {}, std::string_view comparisonIdentity = {});
 // Restores and focuses a window; a window already in front is minimized.
 ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation = false,
                                 std::optional<ActivationClick> click = {});

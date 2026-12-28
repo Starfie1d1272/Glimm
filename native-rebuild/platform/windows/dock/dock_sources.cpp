@@ -132,6 +132,7 @@ struct Window {
     HWND handle;
     std::string key, target, name, appId, iconPath;
     bool explorer, nativePackage;
+    std::string comparisonIdentity;
 };
 std::string RelaunchName(IPropertyStore& store) {
     const auto name = StringProperty(store, PKEY_AppUserModel_RelaunchDisplayNameResource);
@@ -251,8 +252,9 @@ std::vector<Window> Windows() {
         const bool nativePackage = !appId.empty() && effectiveId == packageAppId;
         auto label = properties && !appId.empty() ? RelaunchName(*properties.Get()) : std::string{};
         auto iconPath = properties && !appId.empty() ? RelaunchIcon(*properties.Get()) : std::string{};
-        state.first->push_back({window, dock::ProgramKey(*normalized, appId, PathKey), *normalized,
-                                std::move(label), std::move(appId), std::move(iconPath), folder, nativePackage});
+        auto profile = ChromeProfileIdentity(*normalized, appId, iconPath);
+        state.first->push_back({window, dock::ProgramKey(*normalized, appId, PathKey, profile), *normalized,
+                                std::move(label), std::move(appId), std::move(iconPath), folder, nativePackage, std::move(profile)});
         return TRUE;
     }, reinterpret_cast<LPARAM>(&context));
     ResolveExplorerLocations(windows);
@@ -261,6 +263,33 @@ std::vector<Window> Windows() {
 }  // namespace
 
 std::string PathKey(std::string_view path) { return OrganizerPathKey(path); }
+std::string ChromeProfileIdentity(std::string_view executable, std::string_view appId,
+                                  std::string_view iconPath, std::wstring_view requestedProfile) {
+    const auto exe = std::filesystem::path(OrganizerWide(executable)).filename().wstring();
+    if (_wcsicmp(exe.c_str(), L"chrome.exe") != 0) return {};
+    auto id = OrganizerWide(appId);
+    std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    if (!id.empty() && id != L"chrome" && id.compare(0, 7, L"chrome.") != 0) return {};
+    if (id.find(L"._crx_") != id.npos || id.find(L"._app_") != id.npos || id.find(L'!') != id.npos) return {};
+    const auto normalized = organizer::NormalizeLocalPath(iconPath);
+    if (!normalized) return {};
+    const auto icon = std::filesystem::path(OrganizerWide(*normalized));
+    if (!icon.has_parent_path() || _wcsicmp(icon.filename().c_str(), L"Google Profile.ico") != 0) return {};
+    const auto folder = icon.parent_path();
+    if (_wcsicmp(folder.parent_path().filename().c_str(), L"User Data") != 0 ||
+        _wcsicmp(folder.filename().c_str(), L"Default") == 0) return {};
+    if (!requestedProfile.empty() && _wcsicmp(folder.filename().c_str(), std::wstring(requestedProfile).c_str()) != 0) return {};
+    if (GetDriveTypeW(icon.root_path().c_str()) != DRIVE_FIXED) return {};
+    for (const auto& path : {icon, folder, folder.parent_path()}) {
+        const auto attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
+        if (path == icon && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+        if (path != icon && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    }
+    // Use the exact normalized resource in memory, not a lossy hash or AUMID.
+    return PathKey(*normalized);
+}
+
 std::string SearchKey(std::string_view text) { return OrganizerSearchKey(text); }
 bool IsWindowsSettings(const std::string& path) {
     return !WindowsSettingsImage().empty() && _wcsicmp(OrganizerWide(path).c_str(), WindowsSettingsImage().c_str()) == 0;
@@ -519,7 +548,25 @@ void ReadShortcutVariant(IShellLinkW& link, dock::ProgramIdentity& identity) {
             }
         proven = proven && appMatches;
     }
-    identity.requiresOriginalLaunch = !proven;
+    if (chromium && !other && app.empty() && !profile.empty()) {
+        // Compare the original explicit profile name (including spaces)
+        // against the full local shortcut icon, not its generic browser ID.
+        wchar_t resource[MAX_PATH * 4]{};
+        int index = 0;
+        if (link.GetIconLocation(resource, ARRAYSIZE(resource), &index) == S_OK && index == 0) {
+            // Re-read the actual profile switch; the suffix comparison above
+            // normalizes spaces only for the documented AppUserModelID form.
+            for (int i = 1; i < argc; ++i) {
+                constexpr std::wstring_view prefix = L"--profile-directory=";
+                const std::wstring_view arg(args[i]);
+                if (arg.substr(0, prefix.size()) != prefix) continue;
+                identity.comparisonIdentity = ChromeProfileIdentity(identity.path, identity.appId,
+                    OrganizerUtf8(resource), arg.substr(prefix.size()));
+                break;
+            }
+        }
+    }
+    identity.requiresOriginalLaunch = !proven && identity.comparisonIdentity.empty();
 }
 
 std::string ShortcutAppId(IShellLinkW& link) {
@@ -593,6 +640,7 @@ dock::ProgramIdentity ShortcutIdentity(const std::string& path) {
         int index = 0;
         if (link->GetIconLocation(icon, ARRAYSIZE(icon), &index) == S_OK && *icon) result.iconPath = path;
     }
+    if (!result.comparisonIdentity.empty() && result.iconPath.empty()) result.iconPath = path;
     if (result.name.empty()) result.name = dock::EntryName(path);
     return result;
 }
@@ -601,15 +649,27 @@ std::string ShortcutTarget(const std::string& path) {
     return ShortcutIdentity(path).path;
 }
 
-std::optional<std::string> InstalledAppShortcut(std::string_view appId) {
-    if (appId.empty()) return {};
+std::optional<std::string> InstalledAppShortcut(std::string_view appId, std::string_view comparisonIdentity) {
+    if (appId.empty() && comparisonIdentity.empty()) return {};
     // Resolve only when pinning. Reuse the actual installed link (including
     // its arguments/profile and icon), rather than launching a browser host.
     std::optional<std::string> match;
     VisitInstalledShortcuts([&](const std::wstring& path) {
         const auto link = LoadShortcut(path);
-        if (link && ShortcutAppId(*link.Get()) == appId)
-            match = organizer::NormalizeLocalPath(OrganizerUtf8(path));
+        if (!link) return true;
+        const auto id = ShortcutAppId(*link.Get());
+        if (comparisonIdentity.empty() && id != appId) return true;
+        if (!comparisonIdentity.empty()) {
+            wchar_t target[MAX_PATH * 4]{};
+            if (FAILED(link->GetPath(target, ARRAYSIZE(target), nullptr, 0)) ||
+                _wcsicmp(std::filesystem::path(target).filename().c_str(), L"chrome.exe") != 0) return true;
+        }
+        const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(path));
+        if (!normalized) return true;
+        const auto identity = ShortcutIdentity(*normalized);
+        if (!comparisonIdentity.empty() ? identity.comparisonIdentity == comparisonIdentity :
+            identity.comparisonIdentity.empty() && identity.appId == appId && !identity.requiresOriginalLaunch)
+            match = normalized;
         return !match.has_value();
     });
     return match;
@@ -697,13 +757,13 @@ std::vector<dock::RunningApp> RunningApps() {
         }
         const auto frontWindow = reinterpret_cast<std::uint64_t>(window.handle);
         const auto& details = ProgramDetails(window.target, window.appId);
-        auto name = details.name;
-        auto icon = details.iconPath.empty() ? window.iconPath : details.iconPath;
+        auto name = !window.comparisonIdentity.empty() && !window.name.empty() ? window.name : details.name;
+        auto icon = !window.comparisonIdentity.empty() || details.iconPath.empty() ? window.iconPath : details.iconPath;
         auto fallback = icon == window.iconPath ? std::string{} : window.iconPath;
         if (name.empty()) name = window.name;
         if (name.empty() && !window.appId.empty()) name = ProgramDetails(window.target, {}).name;
         ordered.push_back({sequence->second, {window.target, std::move(name), false, frontWindow, {frontWindow},
-                                               window.appId, std::move(icon), window.nativePackage, std::move(fallback)}});
+                                               window.appId, std::move(icon), window.nativePackage, std::move(fallback), window.comparisonIdentity}});
     }
     std::stable_sort(ordered.begin(), ordered.end(),
         [](const auto& left, const auto& right) { return left.first < right.first; });
@@ -713,8 +773,8 @@ std::vector<dock::RunningApp> RunningApps() {
     return apps;
 }
 
-std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, std::string_view appId) {
-    const auto key = dock::ProgramKey(executable, appId, PathKey);
+std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable, std::string_view appId, std::string_view comparisonIdentity) {
+    const auto key = dock::ProgramKey(executable, appId, PathKey, comparisonIdentity);
     // Each window keeps the place it first appeared in while it exists, so
     // thumbnails do not reshuffle when windows are activated.
     static std::map<HWND, std::uint64_t> since;
@@ -725,7 +785,7 @@ std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable
         const auto found = since.find(window.handle);
         const auto sequence = found != since.end() ? found->second : nextSequence++;
         still[window.handle] = sequence;
-        if (((!executable.empty() || !appId.empty()) && window.key != key) || ordered.size() >= 48) continue;
+        if (((!executable.empty() || !appId.empty() || !comparisonIdentity.empty()) && window.key != key) || ordered.size() >= 48) continue;
         wchar_t title[256]{};
         GetWindowTextW(window.handle, title, 256);
         ordered.push_back({sequence, {window.target, OrganizerUtf8(title), reinterpret_cast<std::uint64_t>(window.handle),
@@ -825,8 +885,8 @@ ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation, st
 }
 
 ActivationResult ActivateProgram(const std::string& executable, bool animateActivation, std::string_view appId,
-                                 std::optional<ActivationClick> click) {
-    const auto key = dock::ProgramKey(executable, appId, PathKey);
+                                 std::optional<ActivationClick> click, std::string_view comparisonIdentity) {
+    const auto key = dock::ProgramKey(executable, appId, PathKey, comparisonIdentity);
     std::vector<HWND> mine;
     for (const auto& window : Windows())
         if (window.key == key) mine.push_back(window.handle);
@@ -847,8 +907,8 @@ ActivationResult ActivateProgram(const std::string& executable, bool animateActi
     return BringForward(target, animateActivation);
 }
 
-bool CloseProgram(const std::string& executable, std::string_view appId) {
-    const auto key = dock::ProgramKey(executable, appId, PathKey);
+bool CloseProgram(const std::string& executable, std::string_view appId, std::string_view comparisonIdentity) {
+    const auto key = dock::ProgramKey(executable, appId, PathKey, comparisonIdentity);
     bool closed = false;
     for (const auto& window : Windows())
         if (window.key == key) closed = PostMessageW(window.handle, WM_CLOSE, 0, 0) != FALSE || closed;
