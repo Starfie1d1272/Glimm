@@ -25,21 +25,17 @@ int Px(int dip, UINT dpi) { return MulDiv(dip, dpi ? dpi : 96, 96); }
 bool SameDisplay(const DisplayMonitor& a, const DisplayMonitor& b) {
     return a.device == b.device && a.identity == b.identity && EqualRect(&a.bounds, &b.bounds);
 }
-std::wstring LanguageBadge() {
-    // Read the external foreground thread's layout, not this UI thread's
-    // active profile. The native switcher remains responsible for switching.
-    const auto target = GetForegroundWindow();
-    DWORD process = 0;
-    const auto thread = GetWindowThreadProcessId(target, &process);
-    if (!thread || process == GetCurrentProcessId()) return {};
+std::wstring LanguageBadge(HWND target, DWORD thread) {
+    // Read the last typing application's layout. On initial startup before
+    // a typing window exists, the current layout provides a nonblank badge.
     const auto language = LOWORD(reinterpret_cast<UINT_PTR>(GetKeyboardLayout(thread)));
     if (PRIMARYLANGID(language)==LANG_CHINESE) {
         // Same read-only, bounded native mode observation as Lume v1.2.0.
         GUITHREADINFO info{sizeof(info)};
         HWND editor=target;
-        if (GetGUIThreadInfo(thread,&info) && info.hwndFocus && GetAncestor(info.hwndFocus,GA_ROOT)==target)
+        if (thread && target && GetGUIThreadInfo(thread,&info) && info.hwndFocus && GetAncestor(info.hwndFocus,GA_ROOT)==target)
             editor=info.hwndFocus;
-        const auto ime=ImmGetDefaultIMEWnd(editor);
+        const auto ime=editor?ImmGetDefaultIMEWnd(editor):nullptr;
         DWORD_PTR open=0,mode=0;
         constexpr UINT flags=SMTO_BLOCK|SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT;
         if (ime && SendMessageTimeoutW(ime,WM_IME_CONTROL,0x0005,0,flags,8,&open)) {
@@ -359,6 +355,26 @@ struct TopStatusBar::Impl {
     HWND timer=nullptr;
     TopStatusLabels labels;
     std::wstring clock,input;
+    HWND typingWindow=nullptr;
+    DWORD typingThread=0;
+    std::wstring ReadInput() {
+        const auto foreground=GetForegroundWindow();
+        DWORD process=0;
+        const auto thread=GetWindowThreadProcessId(foreground,&process);
+        // A shell popup, tray, or Glimm window is not a new typing target.
+        if(thread && process && process!=GetCurrentProcessId() &&
+            (foreground!=typingWindow || thread!=typingThread) && !shell_surface::ShellSurface(foreground)) {
+            typingWindow=foreground;
+            typingThread=thread;
+        }
+        if(!typingWindow || !IsWindow(typingWindow) || GetWindowThreadProcessId(typingWindow,nullptr)!=typingThread) {
+            typingWindow=nullptr;
+            typingThread=0;
+        }
+        if(!typingThread && !input.empty()) return input;
+        auto next=LanguageBadge(typingWindow,typingThread);
+        return next.empty()?input:next;
+    }
     void Stop() {
         if (timer) KillTimer(timer,StatusTimer);
         timer=nullptr;
@@ -369,8 +385,7 @@ struct TopStatusBar::Impl {
         if (!timer) return;
         auto next=labels;
         try { if (status) next=status(timer); } catch (...) {}
-        auto nextClock=ClockLabel(); auto nextInput=LanguageBadge();
-        if (nextInput.empty()) nextInput=input;
+        auto nextClock=ClockLabel(); auto nextInput=ReadInput();
         if (!(next==labels) || nextClock!=clock || nextInput!=input) {
             labels=std::move(next); clock=std::move(nextClock);input=std::move(nextInput);
             for (const auto& bar:bars) if (!bar->hidden && !bar->Layout(bar->bounds)) bar->QueuePosition();
