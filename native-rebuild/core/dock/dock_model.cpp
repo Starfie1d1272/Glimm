@@ -221,7 +221,7 @@ bool Encode(const Preferences& value, std::string& output) {
         if (!value.showNotificationArea) text["showNotificationArea"] = false;
         if (value.replaceTaskbar) text["replaceTaskbar"] = true;
         if (value.reserveWorkArea) text["reserveWorkArea"] = true;
-        if (value.topStatusBar) text["topStatusBar"] = true;
+        text["topStatusBar"] = value.topStatusBar;
         if (!value.topStatusBarReserve) text["topStatusBarReserve"] = false;
         if (value.topStatusBarAllDisplays) text["topStatusBarAllDisplays"] = true;
         if (!value.topStatusBarAutoDedup) text["topStatusBarAutoDedup"] = false;
@@ -291,7 +291,8 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
         // Otherwise an absent enable key could be either a pre-preview or a
         // current file; preserve the current explicit opt-in default.
         const bool preview = json.contains("statusBar") || json.contains("statusBarReserve") ||
-            json.contains("statusBarAllDisplays") || json.contains("statusAutoDedup");
+            json.contains("statusBarAllDisplays") || json.contains("statusAutoDedup") ||
+            json.contains("mirrorTaskbarPins") || json.contains("hiddenTaskbarPins");
         if (preview) value.topStatusBar = value.enabled && value.replaceTaskbar;
         for (const auto& field : {std::pair{"statusBar", &value.topStatusBar},
                                   std::pair{"statusBarReserve", &value.topStatusBarReserve},

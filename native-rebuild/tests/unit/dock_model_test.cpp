@@ -54,6 +54,13 @@ int main() {
         const std::string prefix = R"({"version":1,"enabled":true,"frosted":false,"pinned":[],"added":[],"replaceTaskbar":true)";
         Check(Decode(prefix + R"(,"statusBar":true})", restored, key) && restored.topStatusBar, "preview explicit enable migrates");
         Check(Decode(prefix + R"(,"statusBarReserve":false})", restored, key) && restored.topStatusBar, "identifiable preview retains linked default");
+        Check(Decode(prefix + R"(,"mirrorTaskbarPins":false})", restored, key) && restored.topStatusBar && !restored.mirrorTaskbarPins,
+              "mirror-only preview retains linked default");
+        Check(Encode(restored, bytes) && Decode(bytes, migrated, key) && migrated.topStatusBar && !migrated.mirrorTaskbarPins,
+              "mirror-only preview survives canonical rewrite");
+        restored.topStatusBar = false;
+        Check(Encode(restored, bytes) && Decode(bytes, migrated, key) && !migrated.topStatusBar && !migrated.mirrorTaskbarPins,
+              "canonical explicit off survives mirror-only preferences");
         Check(Decode(prefix + R"(,"statusBar":true,"topStatusBar":false})", restored, key) && !restored.topStatusBar, "current key takes precedence");
         Check(Decode(prefix + "}", restored, key) && !restored.topStatusBar, "unmarked file retains current opt-in default");
         Check(!Decode(prefix + R"(,"statusBar":1})", restored, key) &&
