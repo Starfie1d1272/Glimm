@@ -330,9 +330,31 @@ void NativeTaskbarMirrorProbe() {
     const auto pwa = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromePwa.lnk").wstring()));
     const auto first = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.Profile1", OrganizerUtf8(one.wstring()));
     const auto second = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(two.wstring()));
-    Check(!first.empty() && !second.empty() && first != second && profile.comparisonIdentity == first &&
-          profile.appId == "Chrome" && profile.name == "ChromeProfile" && !profile.requiresOriginalLaunch,
+    const bool profileMatches = !first.empty() && !second.empty() && first != second && profile.comparisonIdentity == first &&
+        profile.appId == "Chrome" && profile.name == "ChromeProfile" && !profile.requiresOriginalLaunch;
+    if (!profileMatches) std::fprintf(stderr,
+        "Profile proof diagnostics: first=%zu second=%zu link=%zu same=%d app=%d label=%d launchOnly=%d target=%d\n",
+        first.size(), second.size(), profile.comparisonIdentity.size(), profile.comparisonIdentity == first,
+        profile.appId == "Chrome", profile.name == "ChromeProfile", profile.requiresOriginalLaunch,
+        dock_sources::PathKey(profile.path) == dock_sources::PathKey(OrganizerUtf8(chrome.wstring())));
+    Check(profileMatches,
           "explicit Chrome profile shortcut and actual window resource form one comparison key, not a launch AUMID");
+    wchar_t shortExecutable[32768]{}, shortResource[32768]{};
+    const DWORD exeAlias = GetShortPathNameW(chrome.c_str(), shortExecutable, ARRAYSIZE(shortExecutable));
+    const DWORD iconAlias = GetShortPathNameW(one.c_str(), shortResource, ARRAYSIZE(shortResource));
+    if (exeAlias && exeAlias < ARRAYSIZE(shortExecutable) && iconAlias && iconAlias < ARRAYSIZE(shortResource)) {
+        const bool distinctAlias = dock_sources::PathKey(OrganizerUtf8(shortExecutable)) != dock_sources::PathKey(OrganizerUtf8(chrome.wstring())) ||
+            dock_sources::PathKey(OrganizerUtf8(shortResource)) != dock_sources::PathKey(OrganizerUtf8(one.wstring()));
+        Check(dock_sources::ChromeProfileIdentity(OrganizerUtf8(shortExecutable), "Chrome", OrganizerUtf8(shortResource)) == first,
+              "existing DOS and long path representations prove the same profile");
+        if (distinctAlias) std::puts("PASS: actual distinct DOS alias and long profile paths agree");
+    }
+    Check(SetEnvironmentVariableW(L"GLIMM_FIXTURE_PROFILE_ROOT", root.c_str()) != FALSE,
+          "set a private process-only resource path fixture");
+    const auto expanded = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome",
+        R"(%GLIMM_FIXTURE_PROFILE_ROOT%\User Data\Profile 1\Google Profile.ico)");
+    SetEnvironmentVariableW(L"GLIMM_FIXTURE_PROFILE_ROOT", nullptr);
+    Check(expanded == first, "environment-expanded local shortcut resource proves the same profile");
     Check(conflict.comparisonIdentity.empty() && conflict.requiresOriginalLaunch &&
           pwa.comparisonIdentity.empty() && !pwa.requiresOriginalLaunch,
           "ambiguous profile selectors launch the original shortcut and a proven PWA keeps its independent AUMID");

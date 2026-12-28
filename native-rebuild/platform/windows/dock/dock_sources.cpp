@@ -321,18 +321,49 @@ std::vector<Window> Windows() {
 }  // namespace
 
 std::string PathKey(std::string_view path) { return OrganizerPathKey(path); }
+namespace {
+// Shell links may retain an environment variable or return a DOS 8.3 alias,
+// while the running window advertises a long path. Canonicalize existing fixed
+// local files so those representations prove the same resource, not a guess.
+std::optional<std::string> LongFixedFilePath(std::string_view input) {
+    auto path = OrganizerWide(input);
+    if (path.size() > 1 && path.front() == L'"' && path.back() == L'"') path = path.substr(1, path.size() - 2);
+    auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(path));
+    if (normalized && GetDriveTypeW(std::filesystem::path(OrganizerWide(*normalized)).root_path().c_str()) != DRIVE_FIXED) return {};
+    if (!normalized || GetFileAttributesW(OrganizerWide(*normalized).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const DWORD expandedLength = ExpandEnvironmentStringsW(path.c_str(), nullptr, 0);
+        if (!expandedLength || expandedLength > 32768) return {};
+        std::wstring expanded(expandedLength, L'\0');
+        if (ExpandEnvironmentStringsW(path.c_str(), expanded.data(), expandedLength) != expandedLength) return {};
+        expanded.resize(expandedLength - 1);
+        normalized = organizer::NormalizeLocalPath(OrganizerUtf8(expanded));
+    }
+    if (!normalized) return {};
+    path = OrganizerWide(*normalized);
+    if (GetDriveTypeW(std::filesystem::path(path).root_path().c_str()) != DRIVE_FIXED) return {};
+    const DWORD longLength = GetLongPathNameW(path.c_str(), nullptr, 0);
+    if (!longLength || longLength > 32768) return {};
+    std::wstring longPath(longLength, L'\0');
+    const DWORD written = GetLongPathNameW(path.c_str(), longPath.data(), longLength);
+    if (!written || written >= longLength) return {};
+    longPath.resize(written);
+    const auto attributes = GetFileAttributesW(longPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
+    return organizer::NormalizeLocalPath(OrganizerUtf8(longPath));
+}
+} // namespace
+
 std::string ChromeProfileIdentity(std::string_view executable, std::string_view appId,
                                   std::string_view iconPath, std::wstring_view requestedProfile) {
     if (iconPath.empty()) return {};
-    const auto executablePath = organizer::NormalizeLocalPath(executable);
-    if (!executablePath) return {};
-    const auto exe = std::filesystem::path(OrganizerWide(*executablePath)).filename().wstring();
-    if (_wcsicmp(exe.c_str(), L"chrome.exe") != 0) return {};
+    if (_wcsicmp(std::filesystem::path(OrganizerWide(executable)).filename().c_str(), L"chrome.exe") != 0) return {};
     auto id = OrganizerWide(appId);
     std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     if (!id.empty() && id != L"chrome" && id.compare(0, 7, L"chrome.") != 0) return {};
     if (id.find(L"._crx_") != id.npos || id.find(L"._app_") != id.npos || id.find(L'!') != id.npos) return {};
-    const auto normalized = organizer::NormalizeLocalPath(iconPath);
+    const auto executablePath = LongFixedFilePath(executable);
+    if (!executablePath || _wcsicmp(std::filesystem::path(OrganizerWide(*executablePath)).filename().c_str(), L"chrome.exe") != 0) return {};
+    const auto normalized = LongFixedFilePath(iconPath);
     if (!normalized) return {};
     const auto icon = std::filesystem::path(OrganizerWide(*normalized));
     if (!icon.has_parent_path() || _wcsicmp(icon.filename().c_str(), L"Google Profile.ico") != 0) return {};
@@ -348,12 +379,10 @@ std::string ChromeProfileIdentity(std::string_view executable, std::string_view 
     }), profile.end());
     std::transform(profile.begin(), profile.end(), profile.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
     if (profile.empty() || (!id.empty() && id != L"chrome" && id != L"chrome." + profile && id != L"chrome.userdata." + profile)) return {};
-    if (GetDriveTypeW(icon.root_path().c_str()) != DRIVE_FIXED) return {};
-    for (const auto& path : {icon, folder, folder.parent_path()}) {
+    for (const auto& path : {folder, folder.parent_path()}) {
         const auto attrs = GetFileAttributesW(path.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
-        if (path == icon && (attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
-        if (path != icon && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))) return {};
     }
     // Scope the opaque key to the exact executable and resource, not a lossy
     // hash or AUMID. Length-prefix the install path so distinct pairs cannot collide.
@@ -640,7 +669,7 @@ void ReadShortcutVariant(IShellLinkW& link, dock::ProgramIdentity& identity) {
         // against the full local shortcut icon, not its generic browser ID.
         wchar_t resource[MAX_PATH * 4]{};
         int index = 0;
-        if (link.GetIconLocation(resource, ARRAYSIZE(resource), &index) == S_OK && index == 0) {
+        if (SUCCEEDED(link.GetIconLocation(resource, ARRAYSIZE(resource), &index)) && *resource && index == 0) {
             // Re-read the actual profile switch; the suffix comparison above
             // normalizes spaces only for the documented AppUserModelID form.
             for (int i = 1; i < argc; ++i) {
