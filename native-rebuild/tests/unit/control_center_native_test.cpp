@@ -1,6 +1,7 @@
 #include "platform/windows/control_center/control_center_window.h"
 #include "platform/windows/control_center/panel_worker.h"
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/tray_chevron.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/material/material_api.h"
 #include <dwmapi.h>
@@ -95,6 +96,19 @@ LRESULT CALLBACK TrayFixtureNotify(HWND window,UINT message,WPARAM wp,LPARAM lp)
 }
 void TrayToggleRegression(HWND owner) {
     Check(!FindWindowW(L"Shell_TrayWnd",nullptr),"private desktop has no real taskbar");
+    // An IME switcher shares SystemTrayIcon with the real chevron.
+    using Candidate=cc::TrayChevronCandidate;
+    std::vector<Candidate> buttons{{0,20,L"SystemTrayIcon",false,true,false},
+        {20,40,L"SystemTrayIcon",false,true,false},{40,60,L"NotifyItemIcon",true,true,false}};
+    Check(cc::ChooseTrayChevron(buttons)==-1,"ambiguous IME and chevron candidates must not be invoked");
+    buttons[1].namedChevron=cc::IsTrayChevronName(L"Show hidden icons");
+    Check(cc::ChooseTrayChevron(buttons)==1,"explicit chevron caption disambiguates the IME");
+    buttons[1].enabled=false;
+    Check(cc::ChooseTrayChevron(buttons)==-1,"disabled chevron cannot fall back to IME");
+    buttons[1].enabled=true;buttons[1].namedChevron=false;buttons[1].automationId=L"SystemTrayChevron";
+    Check(cc::ChooseTrayChevron(buttons)==1,"specific automation ID disambiguates the IME");
+    buttons={{0,20,L"NotifyItemIcon",true,true,false},{20,40,L"SystemTrayIcon",false,true,false}};
+    Check(cc::ChooseTrayChevron(buttons,true)==1&&cc::ChooseTrayChevron(buttons)==-1,"RTL uses the opposite edge of the app icon row");
     const auto instance=GetModuleHandleW(nullptr);
     const auto registerClass=[&](const wchar_t* name,WNDPROC proc) {
         WNDCLASSW wc{};wc.hInstance=instance;wc.lpszClassName=name;wc.lpfnWndProc=proc;
@@ -119,6 +133,12 @@ void TrayToggleRegression(HWND owner) {
         work.left,work.top,160,100,nullptr,nullptr,instance,nullptr);
     Check(tray&&notify&&button&&stale&&popup,"create isolated native overflow and hidden legacy host");
     SetWindowLongPtrW(notify,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(popup));
+    const auto other=CreateWindowExW(0,L"BUTTON",L"",WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON,
+        32,0,32,32,notify,nullptr,instance,nullptr);
+    Check(other&&cc::Win10Chevron(tray)==nullptr,"ambiguous legacy buttons are rejected");
+    SetWindowTextW(button,L"Show hidden icons");
+    Check(cc::Win10Chevron(tray)==button,"unique named legacy button is preferred");
+    DestroyWindow(other);
     const struct { POINT anchor; cc::TrayPlacement placement; POINT expected; } cases[]{
         {{work.right-10,work.bottom-8},cc::TrayPlacement::Above,{work.right-160,work.bottom-108}},
         {{work.left+10,work.top+8},cc::TrayPlacement::Below,{work.left,work.top+8}},
