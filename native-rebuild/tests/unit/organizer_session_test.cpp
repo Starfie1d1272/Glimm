@@ -872,24 +872,35 @@ int RenamePathIntegrity(){
         }
     } files;
     std::vector<UINT_PTR> tokens;
+    std::cout<<"Set up native rename organizer"<<std::endl;
     shell::OrganizerSession session(GetModuleHandleW(nullptr),"rename-integrity.json",{},[]{},&files,
         [](HWND,const std::wstring&){return true;},{},false,{directory.wstring()},
         [&](HWND,POINT,const std::vector<std::wstring>&,UINT_PTR token){tokens.push_back(token);return true;});
     session.HandlePage(ui::PageCommand::OrganizerEnable);
+    std::cout<<"Collect native rename paths"<<std::endl;
     Expect(session.AddPaths({source.u8string(),other.u8string()}),"collect rename references");
-    const auto hwnd=session.Handle();
+    const auto hwnd=session.Handle();Expect(hwnd&&IsWindow(hwnd),"native rename organizer window");
     SendMessageW(hwnd,WM_COMMAND,3,0);
     const auto childCollection=session.Snapshot().collections.back().id;
     Expect(session.AddPaths(childCollection,{(source/L"child.txt").u8string()}),"cross-collection child reference");
+    WaitForIconBatch();
     const auto before=session.Snapshot();
-    const auto layout=LayoutOrganizer(420,392,before.collections.front());
     const auto contextAt=[&](unsigned index){
+        RECT frame{};Expect(GetClientRect(hwnd,&frame)!=FALSE,"read actual native rename organizer geometry");
+        const auto dpi=GetDpiForWindow(hwnd);
+        const auto snapshot=session.Snapshot();
+        const auto collection=organizer::Find(snapshot,organizer::DefaultCollectionId);
+        Expect(collection&&dpi,"rename source collection is visible");
+        const auto layout=LayoutOrganizer(static_cast<float>(MulDiv(frame.right-frame.left,96,dpi)),
+            static_cast<float>(MulDiv(frame.bottom-frame.top,96,dpi)),*collection);
         const auto cell=layout.cells.at(index).bounds;
-        const auto dpi=static_cast<int>(GetDpiForWindow(hwnd));
-        POINT point{MulDiv(static_cast<int>(cell.x+cell.width/2),dpi,96),
-                    MulDiv(static_cast<int>(cell.y+cell.height/2),dpi,96)};
-        ClientToScreen(hwnd,&point);
-        SendMessageW(hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(hwnd),MAKELPARAM(point.x,point.y));
+        const auto n=tokens.size();
+        std::cout<<"Select native rename reference "<<index<<std::endl;
+        Click(hwnd,cell);
+        // The keyboard context menu acts on the selected item rather than on
+        // screen coordinates (the CI desktop may have a non-default work area).
+        SendMessageW(hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(hwnd),MAKELPARAM(-1,-1));
+        Expect(tokens.size()==n+1&&tokens.back()!=0,"selected reference opens a native rename context token");
     };
     // Drive the actual native dialog on its owning message loop. A separate
     // thread's synchronous SetWindowText/WM_COMMAND can deadlock against modal
@@ -924,6 +935,7 @@ int RenamePathIntegrity(){
     };
     contextAt(0);contextAt(1);
     Expect(tokens.size()==2&&tokens[0]&&tokens[1]&&tokens[0]!=tokens[1],"distinct asynchronous identity tokens");
+    std::cout<<"Check stale native rename context token"<<std::endl;
     invoke(nullptr,false,false,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens[0]);});
     contextAt(0);
     std::cout<<"Check native rename collision"<<std::endl;
