@@ -125,8 +125,22 @@ jobs:
         run: |
           $env:LUME_STATUS_BAR_PREVIEW = Join-Path $env:RUNNER_TEMP 'status-bar-preview'
           New-Item -ItemType Directory -Path $env:LUME_STATUS_BAR_PREVIEW -Force | Out-Null
-          & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview
-          exit $LASTEXITCODE
+          # This step runs only on the disposable GitHub runner. Verify both
+          # actual system preference states and restore the original value.
+          $theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          $original = Get-ItemPropertyValue -Path $theme -Name EnableTransparency -ErrorAction SilentlyContinue
+          try {
+            if (!(Test-Path $theme)) { New-Item -Path $theme -Force | Out-Null }
+            New-ItemProperty -Path $theme -Name EnableTransparency -PropertyType DWord -Value 1 -Force | Out-Null
+            & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview
+            if ($LASTEXITCODE -ne 0) { throw 'Transparent status bar fixture failed' }
+            New-ItemProperty -Path $theme -Name EnableTransparency -PropertyType DWord -Value 0 -Force | Out-Null
+            & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview --opaque
+            if ($LASTEXITCODE -ne 0) { throw 'Opaque status bar fixture failed' }
+          } finally {
+            if ($null -eq $original) { Remove-ItemProperty -Path $theme -Name EnableTransparency -ErrorAction SilentlyContinue }
+            else { New-ItemProperty -Path $theme -Name EnableTransparency -PropertyType DWord -Value $original -Force | Out-Null }
+          }
       - name: Upload status bar comparisons
         if: always() && steps.fixtures.outputs.selected == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

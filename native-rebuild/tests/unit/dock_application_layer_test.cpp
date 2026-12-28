@@ -7,6 +7,7 @@
 #include "platform/windows/menu_bar/top_status_bar.h"
 #include "platform/windows/widget_ui/island_layout_registry.h"
 #include "platform/windows/widget_ui/desktop_level.h"
+#include "platform/windows/widget_ui/windows_theme.h"
 #include <objbase.h>
 #include <commctrl.h>
 #include <cstdio>
@@ -821,6 +822,7 @@ std::vector<std::uint32_t> SaveBarBitmap(const std::filesystem::path& path, cons
     Check(dib && data,"create status capture DIB");
     const auto old=SelectObject(dc,dib);
     Check(BitBlt(dc,0,0,w,h,screen,bounds.left,bounds.top,SRCCOPY|CAPTUREBLT),"capture actual composed status bar");
+    GdiFlush();
     BITMAPFILEHEADER file{};
     file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(BITMAPINFOHEADER);
     file.bfSize=file.bfOffBits+w*h*4;
@@ -834,12 +836,17 @@ std::vector<std::uint32_t> SaveBarBitmap(const std::filesystem::path& path, cons
     SelectObject(dc,old);DeleteObject(dib);DeleteDC(dc);ReleaseDC(nullptr,screen);
     return result;
 }
-int StatusBarPreview() {
+int StatusBarPreview(bool opaque = false) {
     if(!std::getenv("GITHUB_ACTIONS"))return 1;
     wchar_t runner[32768]{};
     const DWORD length=GetEnvironmentVariableW(L"LUME_STATUS_BAR_PREVIEW",runner,ARRAYSIZE(runner));
     Check(length&&length<ARRAYSIZE(runner),"explicit runner screenshot output");
     Check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"initialize status preview COM");
+    const auto theme=WindowsTheme();
+    HIGHCONTRASTW contrast{sizeof(contrast)};
+    Check(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0)&&
+        !(contrast.dwFlags&HCF_HIGHCONTRASTON),"preview runner uses normal contrast");
+    Check(theme.transparency!=opaque,"runner explicitly selected requested transparency policy");
     std::filesystem::create_directories(runner);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     MONITORINFO info{sizeof(info)};Check(GetMonitorInfoW(MonitorFromPoint({0,0},MONITOR_DEFAULTTOPRIMARY),&info),"status monitor");
@@ -864,16 +871,24 @@ int StatusBarPreview() {
         RECT bounds{};GetWindowRect(bar,&bounds);
         const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
         Check(width*96/GetDpiForWindow(bar)>=700&&height>=20,"status bar fits runner monitor");
-        for(int phase=0;phase<4;++phase){
+        const auto region=CreateRectRgn(0,0,0,0);Check(region&&GetWindowRgn(bar,region)!=ERROR,"native hit region readback");
+        LONG marginX=width-1;
+        while(marginX>width/2&&!PtInRegion(region,marginX,1))--marginX;
+        marginX-=5;
+        Check(marginX>width/2&&PtInRegion(region,marginX,1),"clear sample is inside an actual control's native hit region");
+        for(int phase=0;phase<(opaque?1:4);++phase){
             SetWindowLongPtrW(bg,GWLP_USERDATA,phase);InvalidateRect(bg,nullptr,TRUE);UpdateWindow(bg);Pump(150);DwmFlush();
             SendMessageW(bar,WM_TIMER,1,0);Pump(200);DwmFlush();SendMessageW(bar,WM_TIMER,1,0);Pump(120);DwmFlush();
-            const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(phase==0?L"dark.bmp":phase==1?L"light.bmp":phase==2?L"mixed.bmp":L"cross-boundary.bmp"),bounds);
+            const auto pixels=SaveBarBitmap(std::filesystem::path(runner)/(opaque?L"opaque.bmp":phase==0?L"dark.bmp":phase==1?L"light.bmp":phase==2?L"mixed.bmp":L"cross-boundary.bmp"),bounds);
             const auto pixelAt=[&](LONG x,LONG y){const auto p=pixels[(y-bounds.top)*width+x-bounds.left];return RGB((p>>16)&255,(p>>8)&255,p&255);};
-            const POINT gap{bounds.left+width*3/4,bounds.top+1};
-            const auto expected=StatusBackdropColor(phase,StatusBackdropTile(phase,gap.x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+            const POINT gap{bounds.left+marginX,bounds.top+1};
+            Check(GetWindowRgn(bar,region)!=ERROR&&PtInRegion(region,marginX,1),"capture point remains inside native control region");
+            const auto background=StatusBackdropColor(phase,StatusBackdropTile(phase,gap.x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+            const auto expected=opaque?RGB((theme.background>>16)&255,(theme.background>>8)&255,theme.background&255):background;
             const auto actual=pixelAt(gap.x,gap.y);
             Check(abs(int(GetRValue(actual))-int(GetRValue(expected)))<=2&&abs(int(GetGValue(actual))-int(GetGValue(expected)))<=2&&
-                abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,"clear margin preserves real backdrop pixels");
+                abs(int(GetBValue(actual))-int(GetBValue(expected)))<=2,opaque?"disabled transparency paints actual theme background inside controls":"clear margin preserves real backdrop pixels inside controls");
+            if(opaque)continue;
             unsigned contrastPixels=0,inkPixels=0;
             for(LONG y=bounds.top+5;y<bounds.bottom-4;y+=2)for(LONG x=bounds.right-180;x<bounds.right-16;x+=2){
                 const auto pixel=pixelAt(x,y);const auto background=StatusBackdropColor(phase,StatusBackdropTile(phase,x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
@@ -883,7 +898,7 @@ int StatusBarPreview() {
             }
             Check(contrastPixels>10&& (phase!=3||inkPixels>10),"real native status ink contrasts with background");
         }
-        const auto region=CreateRectRgn(0,0,0,0);Check(region&&GetWindowRgn(bar,region)!=ERROR,"native hit region readback");
+        Check(GetWindowRgn(bar,region)!=ERROR,"refresh native hit region");
         Check(!PtInRegion(region,width/2,height/2),"central region stays genuinely pass-through");
         for(LONG x=width-10;x>width/2;x-=2){
             if(!PtInRegion(region,x,height/2))continue;
@@ -899,7 +914,7 @@ int StatusBarPreview() {
 }
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
-    if(argc>1&&wcscmp(argv[1],L"--status-preview")==0)return StatusBarPreview();
+    if(argc>1&&wcscmp(argv[1],L"--status-preview")==0)return StatusBarPreview(argc>2&&wcscmp(argv[2],L"--opaque")==0);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && wcscmp(argv[1], L"--live-material") == 0) return LiveMaterial();
     if (argc > 1 && wcscmp(argv[1], L"--live-idle") == 0) return LiveIdle(false);
