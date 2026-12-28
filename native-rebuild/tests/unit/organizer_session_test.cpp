@@ -891,43 +891,48 @@ int RenamePathIntegrity(){
         ClientToScreen(hwnd,&point);
         SendMessageW(hwnd,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(hwnd),MAKELPARAM(point.x,point.y));
     };
-    const auto desktop=GetThreadDesktop(GetCurrentThreadId());
-    const auto respond=[&](const wchar_t* name,bool expectDialog,bool reject){
-        return std::thread([=]{
-            Expect(SetThreadDesktop(desktop)!=FALSE,"use isolated rename fixture desktop");
-            HWND dialog=nullptr;
-            const auto end=GetTickCount64()+(expectDialog?3000:200);
-            while(GetTickCount64()<end){
-                dialog=FindWindowW(L"GlimmOrganizerRenameDialog",nullptr);
-                if(dialog&&IsWindowVisible(dialog))break;
-                dialog=nullptr;Sleep(10);
+    // Drive the actual native dialog on its owning message loop. A separate
+    // thread's synchronous SetWindowText/WM_COMMAND can deadlock against modal
+    // activation, so it is not a reliable simulation of normal queued input.
+    struct Response{HWND owner;const wchar_t* name;bool expectDialog,reject,handled=false;ULONGLONG deadline;UINT_PTR timer=0;};
+    static thread_local Response* response=nullptr;
+    const auto invoke=[&](const wchar_t* name,bool expectDialog,bool reject,auto action){
+        Response current{hwnd,name,expectDialog,reject,false,GetTickCount64()+3000};response=&current;
+        const auto timer=SetTimer(nullptr,0,10,[](HWND,UINT,UINT_PTR id,DWORD){
+            if(!response||response->timer!=id)return;
+            auto& pending=*response;
+            const auto dialog=FindWindowW(L"GlimmOrganizerRenameDialog",nullptr);
+            if(!dialog||!IsWindowVisible(dialog)){
+                Expect(GetTickCount64()<pending.deadline,"native rename editor appeared before deadline");return;
             }
-            if(!expectDialog){
-                if(dialog)PostMessageW(dialog,WM_COMMAND,IDCANCEL,0);
-                Expect(!dialog,"stale rename callback must not open a native editor");return;
-            }
-            Expect(dialog&&GetWindow(dialog,GW_OWNER)==hwnd,"native editor owns the selected organizer");
-            Expect(SetDlgItemTextW(dialog,100,name)!=FALSE,"edit target leaf");
+            KillTimer(nullptr,id);
+            Expect(pending.expectDialog&&GetWindow(dialog,GW_OWNER)==pending.owner,
+                "native editor owns the selected organizer and is not a stale callback");
+            pending.handled=true;
+            Expect(SetDlgItemTextW(dialog,100,pending.name)!=FALSE,"edit target leaf");
             SendMessageW(dialog,WM_COMMAND,IDOK,0);
-            if(reject){
+            if(pending.reject){
                 Expect(IsWindow(dialog)&&GetWindowTextLengthW(GetDlgItem(dialog,101))>0,
                     "failed rename retains the editor with an actionable error");
                 SendMessageW(dialog,WM_COMMAND,IDCANCEL,0);
             }else Expect(!IsWindow(dialog),"successful rename closes the editor");
         });
+        Expect(timer!=0,"schedule native dialog input on its owning thread");current.timer=timer;
+        action();
+        KillTimer(nullptr,timer);response=nullptr;
+        Expect(current.handled==expectDialog,"modal input completed exactly when expected");
     };
     contextAt(0);contextAt(1);
     Expect(tokens.size()==2&&tokens[0]&&tokens[1]&&tokens[0]!=tokens[1],"distinct asynchronous identity tokens");
-    auto stale=respond(nullptr,false,false);
-    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens[0]);stale.join();
+    invoke(nullptr,false,false,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens[0]);});
     contextAt(0);
-    auto collision=respond(L"occupied",true,true);
-    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());collision.join();
+    std::cout<<"Check native rename collision"<<std::endl;
+    invoke(L"occupied",true,true,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());});
     Expect(std::filesystem::exists(source/L"child.txt")&&std::filesystem::exists(occupied/L"sentinel.txt"),
         "existing real target is never overwritten");
     contextAt(0);files.fail=true;
-    auto rollback=respond(L"renamed",true,true);
-    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());rollback.join();
+    std::cout<<"Check native rename rollback"<<std::endl;
+    invoke(L"renamed",true,true,[&]{SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());});
     files.fail=false;
     Expect(std::filesystem::exists(source/L"child.txt")&&!std::filesystem::exists(target)&&
         session.Snapshot().collections.front().items.front().path==source.u8string(),"configuration failure restores original file and references");
@@ -939,8 +944,8 @@ int RenamePathIntegrity(){
             std::filesystem::exists(target)&&!std::filesystem::exists(interfering),
             "the renamed entry is protected from a second move throughout configuration persistence");
     };
-    auto success=respond(L"renamed",true,false);
-    SendMessageW(hwnd,WM_KEYDOWN,VK_F2,0);success.join();
+    std::cout<<"Check native rename commit"<<std::endl;
+    invoke(L"renamed",true,false,[&]{SendMessageW(hwnd,WM_KEYDOWN,VK_F2,0);});
     files.duringSave={};
     Expect(guardedSave,"real rename reached configuration persistence");
     const auto after=session.Snapshot();
@@ -1240,12 +1245,19 @@ int ExportDragImage(){
 int main(int argc,char** argv){
     using ui::PageCommand;using namespace platform::windows;
     if(argc==2&&std::string(argv[1])=="--return-organizer-drop"){
+        // Bound CI even if a native call or nested dialog stops pumping.
+        std::cout<<std::unitbuf;
+        const auto finished=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        Expect(finished!=nullptr,"create isolated organizer fixture watchdog");
+        std::thread watchdog([&]{Expect(WaitForSingleObject(finished,60000)==WAIT_OBJECT_0,
+            "isolated organizer drag and rename fixture exceeded 60 seconds");});
         const auto name=L"LumeOrganizerReturnDrop-"+std::to_wstring(GetCurrentProcessId());
         const auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);Expect(desktop!=nullptr,"create isolated return-drop desktop");
         int result=1;std::thread run([&]{Expect(SetThreadDesktop(desktop)!=FALSE,"bind isolated return-drop desktop");
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated return-drop OLE");result=ReturnOrganizerDrop();if(!result)result=RenamePathIntegrity();OleUninitialize();});
-        run.join();CloseDesktop(desktop);return result;
+            Expect(SUCCEEDED(OleInitialize(nullptr)),"isolated return-drop OLE");result=ReturnOrganizerDrop();
+            if(!result){std::cout<<"Check organizer rename path integrity\n";result=RenamePathIntegrity();}OleUninitialize();});
+        run.join();CloseDesktop(desktop);SetEvent(finished);watchdog.join();CloseHandle(finished);return result;
     }
     if(argc==2&&std::string(argv[1])=="--export-drag-image"){
         const auto name=L"LumeOrganizerExportImage-"+std::to_wstring(GetCurrentProcessId());
