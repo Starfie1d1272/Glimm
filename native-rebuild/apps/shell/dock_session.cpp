@@ -207,6 +207,7 @@ struct DockSession::Impl {
     std::set<std::string> defaultAppPaths, pendingRunningPaths;
     dock_sources::InstalledApps defaultApps;
     std::future<dock_sources::InstalledApps> resolvingDefaultApps;
+    ULONGLONG defaultAppsCheckedAt = 0;
     std::map<std::string, std::vector<dock::ProgramIdentity>> collectionTargets;
     std::vector<dock::Item> items;
     std::string load = "fresh", error;
@@ -756,19 +757,31 @@ struct DockSession::Impl {
         }
         if (resolvingDefaultApps.valid() &&
             resolvingDefaultApps.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            try { defaultApps = resolvingDefaultApps.get(); }
-            catch (...) { defaultApps.clear(); }
+            // A retry queries only previously unknown paths. Keep established
+            // registrations even if the follow-up Shell lookup fails.
+            try { defaultApps.merge(resolvingDefaultApps.get()); }
+            catch (...) { /* Retain established registrations. */ }
+            defaultAppsCheckedAt = GetTickCount64();
         }
         if (rawPins.empty() && !resolvingDefaultApps.valid()) {
             defaultAppPaths.clear();
             defaultApps.clear();
         }
-        if (!rawPins.empty() && rawPins != defaultAppPaths && !resolvingDefaultApps.valid()) {
+        // Shell registration may not be ready during startup. Refresh a
+        // missed live pin even if the configured path list is unchanged.
+        // Do not periodically rescan registered browser/PWA siblings.
+        const auto now = GetTickCount64();
+        const bool retry = now - defaultAppsCheckedAt >= 10000 &&
+            dock::HasUnregisteredRunningPin(rawPins, defaultApps, running, pathKey);
+        if (!rawPins.empty() && !resolvingDefaultApps.valid() && (rawPins != defaultAppPaths || retry)) {
+            if (rawPins != defaultAppPaths) defaultApps.clear();
             defaultAppPaths = rawPins;
-            defaultApps.clear();
+            defaultAppsCheckedAt = now;
+            auto lookupPaths = rawPins;
+            for (const auto& entry : defaultApps) lookupPaths.erase(entry.first);
             try {
                 std::packaged_task<dock_sources::InstalledApps()> task(
-                    [rawPins] { return dock_sources::DefaultInstalledApps(rawPins); });
+                    [lookupPaths] { return dock_sources::DefaultInstalledApps(lookupPaths); });
                 auto completion = task.get_future();
                 std::thread(std::move(task)).detach();
                 resolvingDefaultApps = std::move(completion);
@@ -783,7 +796,7 @@ struct DockSession::Impl {
             const dock::RunningApp* match = nullptr;
             for (const auto& app : running) {
                 if (app.appId.empty() || pathKey(app.executable) != key) continue;
-                if (resolvingDefaultApps.valid()) pendingRunningPaths.insert(key);
+                if (resolvingDefaultApps.valid() && found == defaultApps.end()) pendingRunningPaths.insert(key);
                 const bool registered = found != defaultApps.end() && app.appId == found->second.appId;
                 if (!app.nativePackage && !registered) continue;
                 if (match && match->appId != app.appId) { match = nullptr; break; }

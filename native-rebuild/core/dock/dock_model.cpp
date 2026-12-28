@@ -525,6 +525,16 @@ std::string ProgramKey(std::string_view path, std::string_view appId, const Text
     return appId.empty() ? pathKey(path) : "app:" + std::string(appId);
 }
 
+bool HasUnregisteredRunningPin(const std::set<std::string>& rawPins,
+                               const std::map<std::string, ProgramIdentity>& registered,
+                               const std::vector<RunningApp>& running, const TextKey& pathKey) {
+    return std::any_of(running.begin(), running.end(), [&](const auto& app) {
+        if (app.appId.empty() || app.nativePackage) return false;
+        const auto key = pathKey(app.executable);
+        return rawPins.count(key) && !registered.count(key);
+    });
+}
+
 std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::vector<ProgramIdentity>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             bool lumeVisible, int lumePosition, std::string_view lumePath, bool systemTray, bool showRunning, bool runningPreview) {
