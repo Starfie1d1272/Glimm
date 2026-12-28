@@ -284,6 +284,16 @@ int main() {
         }) && std::any_of(live.begin(), live.end(), [&](const auto& item) {
             return item.path == native[5].first && item.running && !item.launchOnly;
         }), "same-AUMID profile launcher stays distinct while identifiable PWA retains its own window");
+        Preferences onlyProfile;
+        onlyProfile.pinned = {native[4].first};
+        const auto single = DockItemsFor(onlyProfile, {native[4].second}, running, key, {}, false, {}, {}, registrations);
+        Check(std::any_of(single.begin(), single.end(), [&](const auto& item) {
+            return item.path == native[4].first && item.launchOnly && !item.running;
+        }), "a single profile link cannot toggle the registered ordinary browser window");
+        const auto noId = DockItems({native[4].first}, {{edge, "", "", "", "profile:1"}}, {{edge, "Edge"}}, key);
+        Check(std::any_of(noId.begin(), noId.end(), [&](const auto& item) {
+            return item.path == native[4].first && item.launchOnly && !item.running;
+        }), "argument-bearing no-ID link always launches its original shortcut");
         Check(HideTaskbarPin(prefs, native[2].first, key) == Change::Changed &&
               HideTaskbarPin(prefs, native[2].first, key) == Change::Unchanged,
               "individual native hide is persistent and idempotent");

@@ -776,8 +776,8 @@ struct DockSession::Impl {
         if (full) nativePinsFullReadAt = now;
         try {
             std::packaged_task<std::optional<dock_sources::NativePinSnapshot>()> task(
-                [previous = full ? dock_sources::NativePinSnapshot{} : nativePins] {
-                    return dock_sources::ReadNativeTaskbarPins(previous);
+                [previous = nativePins, full] {
+                    return dock_sources::ReadNativeTaskbarPins(previous, full);
                 });
             auto completion = task.get_future();
             std::thread(std::move(task)).detach();

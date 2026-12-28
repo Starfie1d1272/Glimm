@@ -144,6 +144,7 @@ struct ProgramIdentity {
     std::string name, iconPath;  // Display metadata only. Launch the original pin, including any arguments.
     std::string launchVariant; // Meaningful shortcut arguments, not Shell bookkeeping.
     bool launchVariantKnown = true;
+    bool requiresOriginalLaunch = false;
 };
 std::string ProgramKey(std::string_view path, std::string_view appId, const TextKey& pathKey);
 struct RunningApp {

@@ -587,7 +587,8 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         const auto identity = i < targets.size() ? targets[i] : ProgramIdentity{};
         const auto target = ProgramKey(identity.path.empty() ? pinned[i] : identity.path, identity.appId, pathKey);
         const auto app = runningByKey.find(target);
-        const bool launchOnly = ambiguousLaunches.count(target) != 0;
+        const bool launchOnly = identity.requiresOriginalLaunch || !identity.launchVariantKnown ||
+            (identity.appId.empty() && !identity.launchVariant.empty()) || ambiguousLaunches.count(target) != 0;
         const bool live = !launchOnly && !target.empty() && app != runningByKey.end();
         if (live) claimed.insert(target);
         const auto& label = identity.name.empty() && live ? app->second->name : identity.name;
@@ -707,6 +708,14 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<Progr
             }
             identities.push_back(std::move(resolved));
         }
+    }
+    // A non-default launch with the registered ordinary app's ID cannot
+    // select that profile/window reliably, even when it is the only pin.
+    for (auto& identity : identities) {
+        if (identity.launchVariant.empty() || identity.appId.empty()) continue;
+        const auto known = registered.find(pathKey(identity.path));
+        if (known != registered.end() && known->second.appId == identity.appId)
+            identity.requiresOriginalLaunch = true;
     }
     auto items = DockItems(pins, identities, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
                            SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, prefs.runningPreview);

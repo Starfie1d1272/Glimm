@@ -16,6 +16,7 @@
 #include <dwmapi.h>
 #include <algorithm>
 #include <cstdint>
+#include <cwctype>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -296,19 +297,33 @@ bool PlainShortcut(const std::wstring& path) {
 }
 }
 
-std::vector<std::string> TaskbarPinnedPathsIn(std::wstring_view folder) {
+namespace {
+std::optional<std::vector<std::string>> EnumerateNativePins(std::wstring_view folder) {
     if (folder.empty()) return {};
     std::error_code error;
     std::vector<std::string> result;
-    for (std::filesystem::directory_iterator it(std::filesystem::path(folder), std::filesystem::directory_options::skip_permission_denied, error), end;
+    for (std::filesystem::directory_iterator it(std::filesystem::path(folder), error), end;
          !error && it != end; it.increment(error)) {
         const auto path = it->path().wstring();
-        if (!PlainShortcut(path)) continue;
+        if (!EndsWithLnk(path)) continue;
+        const auto attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            const auto failure = GetLastError();
+            if (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND) continue;
+            return {};
+        }
+        if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
         if (const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(path))) result.push_back(*normalized);
     }
+    if (error) return {};
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return PathKey(a) < PathKey(b); });
     if (result.size() > dock::MaxPinned * 2) result.resize(dock::MaxPinned * 2);
     return result;
+}
+}
+
+std::vector<std::string> TaskbarPinnedPathsIn(std::wstring_view folder) {
+    return EnumerateNativePins(folder).value_or(std::vector<std::string>{});
 }
 
 bool IsNativeTaskbarPath(const std::string& path) {
@@ -320,16 +335,16 @@ bool IsNativeTaskbarPath(const std::string& path) {
                                                   key.compare(0, parent.size(), parent) == 0));
 }
 
-std::optional<NativePinSnapshot> ReadNativeTaskbarPins(const NativePinSnapshot& previous) {
+std::optional<NativePinSnapshot> ReadNativeTaskbarPins(const NativePinSnapshot& previous, bool force) {
     const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(initialized)) return {};
     struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
     const auto folder = NativeTaskbarFolder();
     if (folder.empty()) return {};
-    return ReadNativeTaskbarPinsIn(folder.wstring(), previous);
+    return ReadNativeTaskbarPinsIn(folder.wstring(), previous, force);
 }
 
-std::optional<NativePinSnapshot> ReadNativeTaskbarPinsIn(std::wstring_view folder, const NativePinSnapshot& previous) {
+std::optional<NativePinSnapshot> ReadNativeTaskbarPinsIn(std::wstring_view folder, const NativePinSnapshot& previous, bool force) {
     if (folder.empty()) return {};
     const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(initialized)) return {};
@@ -341,27 +356,37 @@ std::optional<NativePinSnapshot> ReadNativeTaskbarPinsIn(std::wstring_view folde
         return {};
     }
     if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    const auto inventory = EnumerateNativePins(folder);
+    if (!inventory) return {};
     NativePinSnapshot result;
-    for (const auto& path : TaskbarPinnedPathsIn(folder)) {
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (!GetFileAttributesExW(OrganizerWide(path).c_str(), GetFileExInfoStandard, &data)) continue;
+    for (const auto& path : *inventory) {
         const auto key = PathKey(path);
+        const auto old = std::find_if(previous.pins.begin(), previous.pins.end(), [&](const auto& entry) {
+            return PathKey(entry.first) == key;
+        });
+        const auto oldRevision = previous.revisions.find(key);
+        const auto retain = [&] {
+            if (old != previous.pins.end()) result.pins.emplace_back(path, old->second);
+            if (oldRevision != previous.revisions.end()) result.revisions.emplace(key, oldRevision->second);
+        };
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (!GetFileAttributesExW(OrganizerWide(path).c_str(), GetFileExInfoStandard, &data)) {
+            const auto failure = GetLastError();
+            if (failure != ERROR_FILE_NOT_FOUND && failure != ERROR_PATH_NOT_FOUND) retain();
+            continue;
+        }
         const auto revision = std::make_pair((static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
                                              data.ftLastWriteTime.dwLowDateTime,
                                              (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
-        const auto oldRevision = previous.revisions.find(key);
-        if (oldRevision != previous.revisions.end() && oldRevision->second == revision) {
-            const auto old = std::find_if(previous.pins.begin(), previous.pins.end(), [&](const auto& entry) {
-                return PathKey(entry.first) == key;
-            });
-            if (old != previous.pins.end()) {
-                result.pins.emplace_back(path, old->second);
-                result.revisions.emplace(key, revision);
-                continue;
-            }
+        if (!force && old != previous.pins.end() && oldRevision != previous.revisions.end() && oldRevision->second == revision) {
+            retain();
+            continue;
         }
         auto identity = ShortcutIdentity(path);
-        if (!identity.launchVariantKnown || (identity.appId.empty() && PathKey(identity.path) == key)) continue;
+        if (!identity.launchVariantKnown || (identity.appId.empty() && PathKey(identity.path) == key)) {
+            retain();
+            continue;
+        }
         result.pins.emplace_back(path, std::move(identity));
         result.revisions.emplace(key, revision);
     }
@@ -456,13 +481,45 @@ void ReadShortcutVariant(IShellLinkW& link, dock::ProgramIdentity& identity) {
     const auto args = CommandLineToArgvW(command.c_str(), &argc);
     if (!args) { identity.launchVariantKnown = false; return; }
     struct Args { LPWSTR* value; ~Args() { LocalFree(value); } } freeArgs{args};
+    std::wstring profile, app;
+    bool other = false;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view arg(args[i]);
         if (chromium && (arg.substr(0, 27) == L"--source-shortcut-location=" || arg == L"--profile-directory=Default"))
             continue;
+        constexpr std::wstring_view profileFlag = L"--profile-directory=", appFlag = L"--app-id=";
+        if (chromium && arg.substr(0, profileFlag.size()) == profileFlag && profile.empty())
+            profile = arg.substr(profileFlag.size());
+        else if (chromium && arg.substr(0, appFlag.size()) == appFlag && app.empty())
+            app = arg.substr(appFlag.size());
+        else other = true;
         const auto token = OrganizerUtf8(arg);
         identity.launchVariant += std::to_string(token.size()) + ":" + token;
     }
+    if (identity.launchVariant.empty()) return;
+    // A generic browser ID does not prove the window belongs to this
+    // explicit profile or PWA. Only an exact app token/profile suffix is
+    // sufficient; all other argument-bearing links launch their own shortcut.
+    auto id = OrganizerWide(identity.appId);
+    std::transform(id.begin(), id.end(), id.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    bool proven = chromium && !other && !id.empty() && (!profile.empty() || !app.empty());
+    if (!profile.empty()) {
+        profile.erase(std::remove(profile.begin(), profile.end(), L' '), profile.end());
+        std::transform(profile.begin(), profile.end(), profile.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+        const auto suffix = L"." + profile;
+        proven = proven && id.size() > suffix.size() && id.compare(id.size()-suffix.size(), suffix.size(), suffix) == 0;
+    }
+    if (!app.empty()) {
+        bool appMatches = false;
+        if (app.size() == 32 && app.find_first_not_of(L"abcdefghijklmnop") == std::wstring::npos)
+            for (const auto* prefix : {L"._crx_", L"._app_"}) {
+                const auto part = std::wstring(prefix) + app;
+                const auto at = id.find(part);
+                if (at != id.npos && (at + part.size() == id.size() || id[at + part.size()] == L'.')) appMatches = true;
+            }
+        proven = proven && appMatches;
+    }
+    identity.requiresOriginalLaunch = !proven;
 }
 
 std::string ShortcutAppId(IShellLinkW& link) {

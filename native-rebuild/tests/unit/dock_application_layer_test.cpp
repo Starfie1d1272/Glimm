@@ -266,16 +266,16 @@ void NativeTaskbarMirrorProbe() {
     link(L"Arke.lnk", executable, L"Koimsurai.Arke", L"");
     link(L"Edge.lnk", browser.c_str(), L"MSEdge", L"--profile-directory=Default --source-shortcut-location=taskbar");
     link(L"Profile.LNK", browser.c_str(), L"MSEdge", L"--profile-directory=\"Profile 1\" --source-shortcut-location=taskbar");
-    link(L"Zashboard.lnk", browser.c_str(), L"edge.zashboard", L"--app-id=fixture --profile-directory=Default");
+    link(L"Zashboard.lnk", browser.c_str(), L"MSEdge._crx_abcdefghijklmnopabcdefghijklmnop", L"--app-id=abcdefghijklmnopabcdefghijklmnop --profile-directory=Default");
     std::ofstream(pins / L"not-a-pin.txt") << "not a shortcut";
     std::ofstream(pins / L"Unreadable.lnk") << "invalid shortcut";
     Check(std::filesystem::create_directory(pins / L"Folder.lnk"), "create invalid directory entry");
     const auto snapshot = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring());
     Check(snapshot && snapshot->pins.size() == 4 &&
           snapshot->pins[0].second.appId == "Koimsurai.Arke" &&
-          snapshot->pins[1].second.appId == "MSEdge" && snapshot->pins[1].second.launchVariant.empty() &&
-          snapshot->pins[2].second.appId == "MSEdge" && !snapshot->pins[2].second.launchVariant.empty() &&
-          snapshot->pins[3].second.appId == "edge.zashboard" && !snapshot->pins[3].second.launchVariant.empty(),
+          snapshot->pins[1].second.appId == "MSEdge" && snapshot->pins[1].second.launchVariant.empty() && !snapshot->pins[1].second.requiresOriginalLaunch &&
+          snapshot->pins[2].second.appId == "MSEdge" && !snapshot->pins[2].second.launchVariant.empty() && snapshot->pins[2].second.requiresOriginalLaunch &&
+          snapshot->pins[3].second.appId == "MSEdge._crx_abcdefghijklmnopabcdefghijklmnop" && !snapshot->pins[3].second.launchVariant.empty() && !snapshot->pins[3].second.requiresOriginalLaunch,
           "read only valid native shortcuts, with default and nondefault profile launch identities");
     const auto& original = snapshot->pins[2];
     const auto retained = dock_sources::CopyTaskbarPin(original.first, (root / L"kept").wstring());
@@ -297,6 +297,14 @@ void NativeTaskbarMirrorProbe() {
           refreshed->pins[2].second.launchVariant != original.second.launchVariant &&
           dock_sources::ShortcutIdentity(*retained).launchVariant == original.second.launchVariant,
           "modified native link refreshes while retained Dock shortcut stays independent");
+    std::ofstream(pins / L"Profile.LNK", std::ios::trunc) << "temporarily unreadable";
+    const auto unreadable = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *refreshed, true);
+    Check(unreadable && unreadable->pins.size() == 4 &&
+          unreadable->pins[2].second.launchVariant == refreshed->pins[2].second.launchVariant,
+          "present but temporarily unreadable link keeps its last complete identity during a full refresh");
+    std::filesystem::remove(pins / L"Profile.LNK");
+    const auto deleted = dock_sources::ReadNativeTaskbarPinsIn(pins.wstring(), *unreadable);
+    Check(deleted && deleted->pins.size() == 3, "deleted native link leaves the projection");
     std::filesystem::remove_all(root);
 }
 int Scenario(bool toolbarOnly) {

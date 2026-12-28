@@ -22,9 +22,9 @@ struct NativePinSnapshot {
     dock::NativePins pins;
     std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> revisions;
 };
-std::optional<NativePinSnapshot> ReadNativeTaskbarPins(const NativePinSnapshot& previous = {});
+std::optional<NativePinSnapshot> ReadNativeTaskbarPins(const NativePinSnapshot& previous = {}, bool force = false);
 std::optional<NativePinSnapshot> ReadNativeTaskbarPinsIn(std::wstring_view folder,
-                                                        const NativePinSnapshot& previous = {});
+                                                        const NativePinSnapshot& previous = {}, bool force = false);
 // Copy an explicitly selected shortcut into Glimm's own storage, without
 // resolving away its original app identity, icon or launch arguments.
 std::optional<std::string> CopyTaskbarPin(const std::string& source, std::wstring_view destinationFolder);
