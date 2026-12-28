@@ -190,8 +190,9 @@ struct DynamicIslandSession::Impl {
           window(module,[this](dynamic_island::Action action){Action(action);},options.notificationAllowed,
               options.editWidget) {
         const auto path=std::filesystem::u8path(options.preferencesPath);
-        tools=std::make_shared<IslandToolsData>(!f&&path.is_absolute()?std::filesystem::path(path.wstring()+L".tools"):std::filesystem::path{});
         const auto& toolSettings=toolsPreferences.Snapshot();
+        tools=std::make_shared<IslandToolsData>(!f&&path.is_absolute()?std::filesystem::path(path.wstring()+L".tools"):std::filesystem::path{},
+            !toolSettings.policy.clearOnExit);
         tools->ApplyPreferences(toolSettings.clipboardEnabled,toolSettings.stashEnabled,static_cast<std::size_t>(toolSettings.clipboardLimit),toolSettings.policy);
         toolsError=toolsPreferences.Error();
         tools->onChanged=[this]{ToolsChanged();};
@@ -758,6 +759,9 @@ struct DynamicIslandSession::Impl {
             const auto key=message["key"].get<std::string>();const auto& value=message["value"];
             if(!SetIslandToolsSetting(next,key,value))return invalid();
             ++toolsRevision;
+            if(toolsPreferences.Snapshot().policy.clearOnExit&&!next.policy.clearOnExit&&!tools->PersistHistory()){
+                toolsError="save";return ToolsState(result,false);
+            }
             if(!toolsPreferences.Commit(next)){toolsError=toolsPreferences.Error();return ToolsState(result,false);}
             toolsError.clear();toolsApplying=true;
             tools->ApplyPreferences(next.clipboardEnabled,next.stashEnabled,static_cast<std::size_t>(next.clipboardLimit),next.policy);

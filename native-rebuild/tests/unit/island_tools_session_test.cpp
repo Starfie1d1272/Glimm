@@ -262,7 +262,46 @@ void History() {
         Check(state["saved"]==true&&state["items"].size()==1,"exit-clear does not immediately erase history while working");
         session.Shutdown();Check(!Dispatcher(),"shutdown releases the retention dispatcher");
     }
-    {IslandToolsData restored(history);Check(restored.history.empty()&&restored.files.size()==1,"opt-in exit-clear persists empty history and preserves file stash");}
+    {IslandToolsData restored(history);Check(restored.history.empty()&&restored.files.size()==1,"opt-in exit-clear persists empty history and preserves file stash");
+     // Model the protected snapshot left behind by an interrupted or failed exit.
+     IslandClip stale;stale.text=L"previous private session";Check(restored.Remember(stale),"fixture creates stale history");restored.Flush();}
+    {
+        const auto lock=CreateFileW(history.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(lock!=INVALID_HANDLE_VALUE,"fixture locks the stale encrypted snapshot against replacement");
+        {
+            shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+            shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+            auto state=Snapshot(session);
+            Check(state["items"].empty()&&state["stashCount"]==1,"private session blocks stale history without losing readable stash even when cleanup writes fail");
+            state=Set(session,"clipboardClearOnExit",false);
+            Check(state["saved"]==false&&state["error"]=="save"&&state["preferences"]["clipboardClearOnExit"]==true,
+                "failed durable cleanup prevents disabling the restart privacy boundary");
+            session.Shutdown();
+        }
+        CloseHandle(lock);
+    }
+    {
+        // An unreadable stash must not be overwritten by the privacy cleanup.
+        const auto lock=CreateFileW(history.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        Check(lock!=INVALID_HANDLE_VALUE,"fixture prevents reading the prior protected file");
+        {
+            shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+            shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+            Check(Snapshot(session)["items"].empty(),"an unreadable prior session cannot restore clipboard records");
+            Check(Set(session,"clipboardClearOnExit",false)["saved"]==false,"unknown stash blocks disabling the boundary");
+            session.Shutdown();
+        }
+        CloseHandle(lock);
+    }
+    {
+        shell::DynamicIslandSessionOptions options;options.preferencesPath=text::Utf8(preferences.wstring());
+        shell::DynamicIslandSession session(GetModuleHandleW(nullptr),options);
+        const auto state=Snapshot(session);
+        Check(state["items"].empty()&&state["stashCount"]==1,"next private startup retries cleanup and recovers the untouched stash");
+        Check(Set(session,"clipboardClearOnExit",false)["saved"]==true,"confirmed durable snapshot now permits disabling cleanup");
+        session.Shutdown();
+    }
+    {IslandToolsData restored(history);Check(restored.history.empty()&&restored.files.size()==1,"no stale text is restored after privacy policy is disabled");}
     fs::remove(history);fs::remove(fs::path(preferences.wstring()+L".tools-settings"));
     for(const auto* name:{L"one.txt",L"two.png",L"staged.txt"})fs::remove(directory/name);
     fs::remove(directory);

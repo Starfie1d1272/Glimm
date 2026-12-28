@@ -46,7 +46,7 @@ std::wstring IslandClipLabel(const IslandClip&,bool english);
 // encrypted, atomic persistence writes immutable snapshots off the UI thread.
 class IslandToolsData final {
 public:
-    explicit IslandToolsData(std::filesystem::path file={});
+    explicit IslandToolsData(std::filesystem::path file={},bool restoreClipboard=true);
     ~IslandToolsData();
     std::deque<std::shared_ptr<const IslandClip>> history;
     std::vector<std::wstring> files;
@@ -67,6 +67,7 @@ public:
     unsigned ExpiryDelay() const;
     void ClearHistory();
     void PrepareExit();
+    bool PersistHistory();
     std::shared_ptr<const IslandClip> FindClip(std::uint64_t id) const;
     bool RemoveClip(std::uint64_t id);
     void Changed();
