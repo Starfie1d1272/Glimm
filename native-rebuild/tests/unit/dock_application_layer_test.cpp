@@ -965,10 +965,10 @@ int StatusBarPreview(bool opaque = false) {
             if(opaque)continue;
             unsigned contrastPixels=0,inkPixels=0;
             for(LONG y=bounds.top+5;y<bounds.bottom-4;y+=2)for(LONG x=bounds.right-180;x<bounds.right-16;x+=2){
-                const auto pixel=pixelAt(x,y);const auto background=StatusBackdropColor(phase,StatusBackdropTile(phase,x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
-                if(abs(int(GetRValue(pixel))-int(GetRValue(background)))>40)++contrastPixels;
-                const auto near=[&](int r,int g,int b){return abs(int(GetRValue(pixel))-r)<=10&&abs(int(GetGValue(pixel))-g)<=10&&abs(int(GetBValue(pixel))-b)<=10;};
-                if(near(22,24,28)||near(250,250,250))++inkPixels;
+                const auto pixel=pixelAt(x,y);const auto sampleBackdrop=StatusBackdropColor(phase,StatusBackdropTile(phase,x-info.rcWork.left,info.rcWork.right-info.rcWork.left));
+                if(abs(int(GetRValue(pixel))-int(GetRValue(sampleBackdrop)))>40)++contrastPixels;
+                const auto nearInk=[&](int r,int g,int b){return abs(int(GetRValue(pixel))-r)<=10&&abs(int(GetGValue(pixel))-g)<=10&&abs(int(GetBValue(pixel))-b)<=10;};
+                if(nearInk(22,24,28)||nearInk(250,250,250))++inkPixels;
             }
             Check(contrastPixels>10&& (phase!=3||inkPixels>10),"real native status ink contrasts with background");
         }
