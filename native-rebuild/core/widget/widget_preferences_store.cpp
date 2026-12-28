@@ -128,7 +128,8 @@ bool ReadMarker(settings::IFileStore& files,const std::string& path,const std::s
     while(reader>>flag){
         if(!(reader>>suffix)||(flag!="0"&&flag!="1")||journal.originals.size()==MaxWrites)return false;
         if(suffix=="-")suffix.clear();
-        if(!AllowedSuffix(suffix,sidecar)||std::any_of(journal.originals.begin(),journal.originals.end(),
+        if(!AllowedSuffix(suffix,sidecar)||(flag=="1"&&suffix.rfind(".corrupt",0)==0)||
+           std::any_of(journal.originals.begin(),journal.originals.end(),
             [&](const Original& old){return old.suffix==suffix;}))return false;
         journal.originals.push_back({suffix,flag=="1"});
     }
@@ -273,8 +274,10 @@ PreferenceCommit CommitPreferenceWrites(settings::IFileStore& files,const std::s
     };
     for(std::size_t i=0;i<writes.size();++i){
         const auto destination=primary+writes[i].suffix;
-        if(files.Inspect(destination)!=(journal.originals[i].present?FilePresence::Regular:FilePresence::Missing)||
-           !ReplaceRegular(files,Stage(marker,i,false),destination))return failed();
+        const auto staged=Stage(marker,i,false);
+        if(journal.originals[i].present){
+            if(!Regular(files,destination)||!ReplaceRegular(files,staged,destination))return failed();
+        }else if(!Regular(files,staged)||!files.RenameNew(staged,destination))return failed();
     }
     journal.phase='C';
     // Only a published cleanup marker commits the multi-file operation.

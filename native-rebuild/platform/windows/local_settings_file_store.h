@@ -16,6 +16,7 @@ public:
     bool RemoveRegular(const std::string& path) override;
     bool Write(const std::string& path, const std::string& value) override;
     bool Rename(const std::string& from, const std::string& to) override;
+    bool RenameNew(const std::string& from,const std::string& to) override;
     bool Remove(const std::string& path) override;
 };
 

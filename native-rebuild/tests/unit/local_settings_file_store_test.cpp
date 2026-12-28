@@ -67,6 +67,10 @@ public:
     bool CreateNew(const std::string& p,const std::string& value)override{return files_.CreateNew(p,value);}
     bool Remove(const std::string& p)override{return files_.Remove(p);}
     bool RemoveRegular(const std::string& p)override{return files_.RemoveRegular(p);}
+    bool RenameNew(const std::string& from,const std::string& to)override{
+        if(to==target_&&from.find(".prefs-txn.")!=std::string::npos)throw std::runtime_error("interrupt sidecar publication");
+        return files_.RenameNew(from,to);
+    }
     bool Rename(const std::string& from,const std::string& to)override{
         if(to==target_&&from.find(".prefs-txn.")!=std::string::npos)throw std::runtime_error("interrupt sidecar publication");
         return files_.Rename(from,to);
@@ -259,6 +263,12 @@ void Run(const fs::path& root) {
     const auto exclusive=path+".exclusive";
     Expect(files.CreateNew(exclusive,"first")&&!files.CreateNew(exclusive,"second")&&
            files.Read(exclusive,retained)&&retained=="first","exclusive file creation cannot replace its target");
+    const auto staged=exclusive+".stage",vacant=exclusive+".vacant";
+    Expect(files.CreateNew(staged,"staged")&&!files.RenameNew(staged,exclusive)&&
+           files.Read(exclusive,retained)&&retained=="first"&&files.Read(staged,retained)&&retained=="staged",
+           "no-replace rename preserves both source and occupied destination");
+    Expect(files.RenameNew(staged,vacant)&&!files.Exists(staged)&&files.Read(vacant,retained)&&retained=="staged"&&
+           files.RemoveRegular(vacant),"no-replace rename consumes source only when the destination is vacant");
     const auto emptyDirectory=root/"reserved-directory";
     fs::create_directory(emptyDirectory);
     Expect(files.Inspect(emptyDirectory.u8string())==lume::settings::FilePresence::Other&&

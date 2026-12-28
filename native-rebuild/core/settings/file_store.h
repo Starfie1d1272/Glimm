@@ -32,6 +32,8 @@ public:
     virtual bool Write(const std::string& path, const std::string& value) = 0;
     // Success replaces the target. Failure leaves both source and target unchanged.
     virtual bool Rename(const std::string& from, const std::string& to) = 0;
+    // Publish only to a vacant name. Failure preserves both source and target.
+    virtual bool RenameNew(const std::string&,const std::string&) {return false;}
     virtual bool Remove(const std::string& path) = 0;
 };
 }  // namespace lume::settings

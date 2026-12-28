@@ -25,6 +25,7 @@ struct Files:settings::IFileStore {
     bool Write(const std::string& p,const std::string& v)override{if(fail)return false;data[p]=v;return true;}
     bool CreateNew(const std::string& p,const std::string& text)override{return !Exists(p)&&Write(p,text);}
     bool Rename(const std::string& a,const std::string& b)override{if(fail||!Exists(a))return false;data[b]=data[a];data.erase(a);return true;}
+    bool RenameNew(const std::string& a,const std::string& b)override{return !Exists(b)&&Rename(a,b);}
     bool Remove(const std::string& p)override{data.erase(p);return true;}
 };
 void Pump(unsigned milliseconds){

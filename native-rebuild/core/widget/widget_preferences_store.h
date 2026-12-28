@@ -20,6 +20,8 @@ private:
 
 // Only widgets that own both a window record and a separate feature record
 // need this transaction. Existing primary/sidecar/backup formats are unchanged.
+// A single active writer owns each widget's transaction and its stage names;
+// absent destinations are published without overwriting a newly appearing file.
 inline constexpr char PreferencesTransactionSuffix[]=".prefs-txn";
 enum class PreferenceCommit { Saved, Failed, RecoveryPending };
 bool RecoverPreferenceWrites(settings::IFileStore&,const std::string& primary,const std::string& sidecar);

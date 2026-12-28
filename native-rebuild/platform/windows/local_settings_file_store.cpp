@@ -106,6 +106,11 @@ bool LocalSettingsFileStore::Rename(const std::string& from, const std::string& 
     return MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
 }
 
+bool LocalSettingsFileStore::RenameNew(const std::string& from,const std::string& to) {
+    if(from.empty()||to.empty())return false;
+    return MoveFileExW(std::filesystem::u8path(from).c_str(),std::filesystem::u8path(to).c_str(),MOVEFILE_WRITE_THROUGH)!=FALSE;
+}
+
 bool LocalSettingsFileStore::Remove(const std::string& path) {
     if (path.empty()) return false;
     std::error_code error;

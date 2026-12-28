@@ -15,6 +15,7 @@ public:
     bool Write(const std::string& p,const std::string& text)override{if(fail)return false;values[p]=text;return true;}
     bool CreateNew(const std::string& p,const std::string& text)override{return !Exists(p)&&Write(p,text);}
     bool Rename(const std::string& a,const std::string& b)override{if(fail||!values.count(a))return false;values[b]=values[a];values.erase(a);return true;}
+    bool RenameNew(const std::string& a,const std::string& b)override{return !Exists(b)&&Rename(a,b);}
     bool Remove(const std::string& p)override{values.erase(p);return true;}
     std::map<std::string,std::string> values;bool fail=false;
 };

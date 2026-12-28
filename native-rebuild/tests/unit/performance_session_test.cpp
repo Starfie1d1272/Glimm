@@ -24,6 +24,10 @@ public:
         if(fail||!values.count(a)||(rejectRename&&rejectRename(a,b)))return false;
         values[b]=values[a];values.erase(a);return true;
     }
+    bool RenameNew(const std::string& a,const std::string& b)override{
+        if(fail||!values.count(a)||(rejectRename&&rejectRename(a,b))||values.count(b))return false;
+        values.emplace(b,values.at(a));values.erase(a);return true;
+    }
     bool Remove(const std::string& p)override{
         if(rejectRemove&&rejectRemove(p))return false;
         values.erase(p);return true;
@@ -130,6 +134,23 @@ void PreferenceTransactionScenario(HINSTANCE instance){
                "restart rolls back a pending transaction before loading either record");
     }
 
+    // A target can be claimed after planning, at the actual publication boundary.
+    {
+        Files raced;
+        raced.values[path]="original";
+        raced.rejectRename=[&](const std::string& a,const std::string& b){
+            if(a==marker+".1.new"&&b==lookPath)raced.values[b]="foreign after preflight";
+            return false;
+        };
+        Expect(lume::widget::CommitPreferenceWrites(raced,path,".look",{{"","replacement"},{".look","candidate"}})==
+                   lume::widget::PreferenceCommit::Failed&&raced.values.size()==2&&
+               raced.values.at(path)=="original"&&raced.values.at(lookPath)=="foreign after preflight",
+               "no-replace publication refuses a new foreign target and rolls back only published targets");
+        raced.values[path+".corrupt"]="prior evidence";
+        raced.values[marker]="GlimmPrefs2 R 3\n1 .corrupt\n";
+        Expect(!lume::widget::RecoverPreferenceWrites(raced,path,".look")&&raced.Exists(marker),
+               "a corrupt quarantine can never be recorded as a prior destination");
+    }
     // No previous sidecar or backup must remain absent after a failure either.
     Files fresh;
     fresh.values[path]="{broken";
@@ -162,6 +183,10 @@ public:
     bool Rename(const std::string& a,const std::string& b)override{
         if(b==target_&&a.find(".prefs-txn.")!=std::string::npos)ExitProcess(77);
         return files_.Rename(a,b);
+    }
+    bool RenameNew(const std::string& a,const std::string& b)override{
+        if(b==target_&&a.find(".prefs-txn.")!=std::string::npos)ExitProcess(77);
+        return files_.RenameNew(a,b);
     }
     bool Remove(const std::string& p)override{return files_.Remove(p);}
 private:
