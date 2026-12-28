@@ -1667,7 +1667,7 @@ struct DockSession::Impl {
                 dock_sources::ActivationResult::NotFound) {
                 // Do not launch a second copy while the legacy pin is being
                 // resolved against the registered default shortcut.
-                if (item.appId.empty() && pendingRunningPaths.count(pathKey(item.path))) {
+                if (item.appId.empty() && item.comparisonIdentity.empty() && pendingRunningPaths.count(pathKey(item.path))) {
                     SetTimer(helper, SettleTimer, 100, nullptr);
                     return;
                 }
@@ -2047,7 +2047,8 @@ struct DockSession::Impl {
             break;
         case CloseWindow:
             if (item && !IsLumePath(item->path) &&
-                (item->kind == dock::Kind::Running || (item->kind == dock::Kind::Pinned && !item->appId.empty())))
+                (item->kind == dock::Kind::Running || (item->kind == dock::Kind::Pinned && item->running &&
+                 (!item->appId.empty() || !item->comparisonIdentity.empty()))))
                 dock_sources::CloseProgram(item->path, item->appId, item->comparisonIdentity);
             SetTimer(helper, SettleTimer, 600, nullptr);
             break;

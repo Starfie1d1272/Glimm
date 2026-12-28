@@ -315,12 +315,20 @@ void NativeTaskbarMirrorProbe() {
         std::ofstream(iconPath) << "fixture profile resource";
     }
     link(L"ChromeProfile.lnk", chrome.c_str(), L"Chrome", L"--profile-directory=\"Profile 1\"", one.c_str());
+    link(L"ChromeProfileConflict.lnk", chrome.c_str(), L"Chrome", L"--profile-directory=Default --profile-directory=\"Profile 1\"", one.c_str());
+    link(L"ChromePwa.lnk", chrome.c_str(), L"Chrome._crx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Profile1",
+        L"--profile-directory=\"Profile 1\" --app-id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", one.c_str());
     const auto profile = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromeProfile.lnk").wstring()));
+    const auto conflict = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromeProfileConflict.lnk").wstring()));
+    const auto pwa = dock_sources::ShortcutIdentity(OrganizerUtf8((pins / L"ChromePwa.lnk").wstring()));
     const auto first = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome.Profile1", OrganizerUtf8(one.wstring()));
     const auto second = dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(two.wstring()));
     Check(!first.empty() && !second.empty() && first != second && profile.comparisonIdentity == first &&
-          profile.appId == "Chrome" && !profile.requiresOriginalLaunch,
+          profile.appId == "Chrome" && profile.name == "ChromeProfile" && !profile.requiresOriginalLaunch,
           "explicit Chrome profile shortcut and actual window resource form one comparison key, not a launch AUMID");
+    Check(conflict.comparisonIdentity.empty() && conflict.requiresOriginalLaunch &&
+          pwa.comparisonIdentity.empty() && !pwa.requiresOriginalLaunch,
+          "ambiguous profile selectors launch the original shortcut and a proven PWA keeps its independent AUMID");
     Check(dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome", OrganizerUtf8(one.wstring()), L"Profile 2").empty() &&
           dock_sources::ChromeProfileIdentity(OrganizerUtf8(chrome.wstring()), "Chrome._crx_fixture", OrganizerUtf8(one.wstring())).empty() &&
           dock_sources::ChromeProfileIdentity(OrganizerUtf8(browser.wstring()), "Chrome", OrganizerUtf8(one.wstring())).empty() &&

@@ -250,9 +250,11 @@ std::vector<Window> Windows() {
         const auto effectiveId = !rawId.empty() ? rawId : packageAppId;
         auto appId = hosted || folder ? std::string{} : AppIdKey(effectiveId);
         const bool nativePackage = !appId.empty() && effectiveId == packageAppId;
-        auto label = properties && !appId.empty() ? RelaunchName(*properties.Get()) : std::string{};
-        auto iconPath = properties && !appId.empty() ? RelaunchIcon(*properties.Get()) : std::string{};
+        const bool chrome = appId.empty() && _wcsicmp(std::filesystem::path(OrganizerWide(*normalized)).filename().c_str(), L"chrome.exe") == 0;
+        auto label = properties && (!appId.empty() || chrome) ? RelaunchName(*properties.Get()) : std::string{};
+        auto iconPath = properties && (!appId.empty() || chrome) ? RelaunchIcon(*properties.Get()) : std::string{};
         auto profile = ChromeProfileIdentity(*normalized, appId, iconPath);
+        if (appId.empty() && profile.empty()) { label.clear(); iconPath.clear(); }
         state.first->push_back({window, dock::ProgramKey(*normalized, appId, PathKey, profile), *normalized,
                                 std::move(label), std::move(appId), std::move(iconPath), folder, nativePackage, std::move(profile)});
         return TRUE;
@@ -265,6 +267,7 @@ std::vector<Window> Windows() {
 std::string PathKey(std::string_view path) { return OrganizerPathKey(path); }
 std::string ChromeProfileIdentity(std::string_view executable, std::string_view appId,
                                   std::string_view iconPath, std::wstring_view requestedProfile) {
+    if (iconPath.empty()) return {};
     const auto exe = std::filesystem::path(OrganizerWide(executable)).filename().wstring();
     if (_wcsicmp(exe.c_str(), L"chrome.exe") != 0) return {};
     auto id = OrganizerWide(appId);
@@ -511,17 +514,21 @@ void ReadShortcutVariant(IShellLinkW& link, dock::ProgramIdentity& identity) {
     if (!args) { identity.launchVariantKnown = false; return; }
     struct Args { LPWSTR* value; ~Args() { LocalFree(value); } } freeArgs{args};
     std::wstring profile, app;
-    bool other = false;
+    bool profileSeen = false, appSeen = false, other = false;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view arg(args[i]);
-        if (chromium && (arg.substr(0, 27) == L"--source-shortcut-location=" || arg == L"--profile-directory=Default"))
-            continue;
+        if (chromium && arg.substr(0, 27) == L"--source-shortcut-location=") continue;
         constexpr std::wstring_view profileFlag = L"--profile-directory=", appFlag = L"--app-id=";
-        if (chromium && arg.substr(0, profileFlag.size()) == profileFlag && profile.empty())
+        if (chromium && arg.substr(0, profileFlag.size()) == profileFlag && !profileSeen) {
+            profileSeen = true;
+            if (arg == L"--profile-directory=Default") continue;
             profile = arg.substr(profileFlag.size());
-        else if (chromium && arg.substr(0, appFlag.size()) == appFlag && app.empty())
+            if (profile.empty()) other = true;
+        } else if (chromium && arg.substr(0, appFlag.size()) == appFlag && !appSeen) {
+            appSeen = true;
             app = arg.substr(appFlag.size());
-        else other = true;
+            if (app.empty()) other = true;
+        } else other = true;
         const auto token = OrganizerUtf8(arg);
         identity.launchVariant += std::to_string(token.size()) + ":" + token;
     }
@@ -640,7 +647,10 @@ dock::ProgramIdentity ShortcutIdentity(const std::string& path) {
         int index = 0;
         if (link->GetIconLocation(icon, ARRAYSIZE(icon), &index) == S_OK && *icon) result.iconPath = path;
     }
-    if (!result.comparisonIdentity.empty() && result.iconPath.empty()) result.iconPath = path;
+    if (!result.comparisonIdentity.empty()) {
+        result.name = dock::EntryName(path);
+        result.iconPath = path;
+    }
     if (result.name.empty()) result.name = dock::EntryName(path);
     return result;
 }
