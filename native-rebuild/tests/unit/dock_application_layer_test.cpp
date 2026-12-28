@@ -475,9 +475,14 @@ int Scenario(bool toolbarOnly) {
     {
         TopStatusBar status;
         DisplayMonitor left,right;
-        left.bounds=info.rcWork;left.bounds.right=(left.bounds.left+left.bounds.right)/2;
+        left.bounds=info.rcWork;
+        // Private fixture geometry, not the runner's physical resolution. A
+        // narrow RDP display cannot fit two app cells beside the fixed status
+        // controls when its width is split into two synthetic displays.
+        const LONG fixtureWidth=std::max<LONG>((info.rcWork.right-info.rcWork.left)/2,MulDiv(1000,GetDpiForSystem(),96));
+        left.bounds.right=left.bounds.left+fixtureWidth;
         left.work=left.bounds;left.primary=true;left.device=L"fixture-left";
-        right.bounds=info.rcWork;right.bounds.left=left.bounds.right;
+        right.bounds=info.rcWork;right.bounds.left=left.bounds.right;right.bounds.right=right.bounds.left+fixtureWidth;
         right.work=right.bounds;right.device=L"fixture-right";
         unsigned clicks=0,nativeReveals=0;
         const auto firstArtwork=std::make_shared<WidgetBitmap>(WidgetBitmap{1,1,{0xff336699}});
@@ -570,10 +575,15 @@ int Scenario(bool toolbarOnly) {
         DeleteObject(region);
         status.Stop();
         Check(!status.Running()&&!IsWindow(bar)&&!IsWindow(other),"disabling releases both native HWNDs");
-        Check(status.Apply(GetModuleHandleW(nullptr),{left},true,false,{},{}),"select primary status display");
+        DisplayMonitor narrow=left;narrow.bounds.right=narrow.bounds.left+MulDiv(240,GetDpiForSystem(),96);narrow.work=narrow.bounds;
+        trayRows={{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};
+        Check(status.Apply(GetModuleHandleW(nullptr),{narrow},true,false,{}, {},
+            [&](bool active){return control_center::PromotedTraySnapshot{active?trayRows:std::vector<control_center::PromotedTrayIcon>{},false};}),
+            "select narrow primary status display");
         status.Observe({});
-        Check(status.Covers(left,TopStatusBar::Action::Tray)&&!status.Covers(right,TopStatusBar::Action::Tray),
-              "primary-only status bar cannot deduplicate controls on a secondary display");
+        Check(status.Covers(narrow,TopStatusBar::Action::Tray)&&!status.Covers(right,TopStatusBar::Action::Tray)&&
+              !status.Covers(narrow,TopStatusBar::Action::PromotedTray),
+              "narrow primary keeps overflow access rather than displacing fixed controls or deduplicating a secondary display");
         status.Stop();
     }
     HWND settings=Window(L"LumeProbeWindowedSettings",{100,100,700,600},WS_OVERLAPPEDWINDOW);
