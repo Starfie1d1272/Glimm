@@ -26,9 +26,18 @@ struct Targets {
     Destination clickDestination;
     ULONGLONG clickAppId;
 };
-// AppUserModelIDs are opaque, case-sensitive identities, unlike executable paths.
+// Only package-family!application AUMIDs are independent cold-launch identities here.
+// Generic Chromium AUMIDs may describe multiple profiles; their comparison-only
+// identity must never be replaced with a process or app-ID guess.
 inline ULONGLONG AppIdKey(std::wstring_view id) {
-    if (id.empty()) return 0;
+    const auto bang = id.find(L'!');
+    if (bang == id.npos || bang <= 14 || bang + 1 == id.size() || id.find(L'!', bang + 1) != id.npos ||
+        id[bang - 14] != L'_') return 0;
+    const auto isAlphaNumeric = [](wchar_t c) { return (c >= L'a' && c <= L'z') ||
+        (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9'); };
+    if (!std::all_of(id.begin(), id.begin() + bang - 14, [&](wchar_t c) {
+            return isAlphaNumeric(c) || c == L'.' || c == L'-'; }) ||
+        !std::all_of(id.begin() + bang - 13, id.begin() + bang, isAlphaNumeric)) return 0;
     ULONGLONG hash = 1469598103934665603ULL;
     for (const auto c : id) { hash ^= static_cast<unsigned short>(c); hash *= 1099511628211ULL; }
     return hash ? hash : 1;
@@ -148,7 +157,7 @@ inline bool ProgramClickMatchesWindow(const Targets& table, ULONGLONG window, UL
             same = same || EqualRect(&target, &rect);
         }
         MemoryBarrier();
-        if (before == table.sequence) return !exact || same;
+        if (before == table.sequence) return (!appId && !exact) || same;
     }
     return false;
 }
@@ -197,8 +206,14 @@ inline bool VisibleTarget(const Targets& table, HMONITOR monitor, DWORD owner,
     }
     return false;
 }
+// First-show has no verified existing HWND-to-program relationship. Require a
+// real Dock click or an exact published identity, never an executable guess.
+inline ULONGLONG FallbackProgram(ULONGLONG program, bool allowProgramFallback, ULONGLONG appId,
+                                 bool unresolvedApplicationClick) {
+    return allowProgramFallback && !appId && !unresolvedApplicationClick ? program : 0;
+}
 inline bool Find(HWND source, DWORD owner, Destination& result, bool consumeClick = false, bool clickOnly = false,
-                 bool minimizing = false) {
+                 bool minimizing = false, bool allowProgramFallback = true) {
     const auto monitor = MonitorFromWindow(source, MONITOR_DEFAULTTONULL);
     const auto name = Mapping(monitor, owner);
     if (name.empty()) return false;
@@ -228,7 +243,7 @@ inline bool Find(HWND source, DWORD owner, Destination& result, bool consumeClic
         // An unidentified or sibling browser window must not consume an app-ID
         // launch or fall back to the generic browser icon during that launch.
         if (!matched && !clickOnly) matched = VisibleTarget(*table, monitor, owner, source,
-            unresolvedApplicationClick ? 0 : program, result, minimizing, appId);
+            FallbackProgram(program, allowProgramFallback, appId, unresolvedApplicationClick), result, minimizing, appId);
         UnmapViewOfFile(table);
     }
     CloseHandle(mapping);

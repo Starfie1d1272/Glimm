@@ -465,8 +465,8 @@ void Scenario(bool visual) {
     Check(dock_animation::TargetPriority(table.slots[1],reinterpret_cast<UINT_PTR>(second),program) <
           dock_animation::TargetPriority(table.slots[0],reinterpret_cast<UINT_PTR>(second),program),
           "exact direct HWND takes precedence over generic running executable");
-    Check(dock_animation::Find(first,GetCurrentProcessId(),destination,true,true) && EqualRect(&destination.rect,&a),
-          "ordinary program-only launch still uses its clicked anchor");
+    Check(dock_animation::Find(first,GetCurrentProcessId(),destination,true,true,false,false) && EqualRect(&destination.rect,&a),
+          "ordinary program-only first show still uses its real clicked anchor");
     // Cold PWA launch: a fresh hidden HWND has its own explicit window
     // AppUserModelID. Recreate it, rather than restore either prior HWND.
     const auto createPwa=[&](const wchar_t* id) {
@@ -483,10 +483,12 @@ void Scenario(bool visual) {
         }
         return window;
     };
-    constexpr auto pwaId=L"Fixture.Browser._crx_zashboard";
+    constexpr auto pwaId=L"Fixture.Browser_s6bdmwz426cgr!Zashboard";
     const HWND oldPwa=createPwa(pwaId);
     DestroyWindow(oldPwa);
-    const HWND sibling=createPwa(L"Fixture.Browser._crx_other"), unknown=createPwa(nullptr), relaunched=createPwa(pwaId);
+    const HWND sibling=createPwa(L"Fixture.Browser_s6bdmwz426cgr!Other"), unknown=createPwa(nullptr), relaunched=createPwa(pwaId);
+    Check(!dock_animation::AppIdKey(L"Chrome") && !dock_animation::AppIdKey(L"Chrome.UserData.Profile1"),
+          "generic Chrome and profile AUMIDs must not be cold application anchors");
     const auto appId=dock_animation::AppIdKey(pwaId);
     Check(dock_animation::WindowAppId(relaunched)==appId,"real pre-show AUMID is available for recreated PWA");
     table.count=3;
@@ -498,6 +500,19 @@ void Scenario(bool visual) {
     Check(!dock_animation::Find(unknown,GetCurrentProcessId(),destination,true,true),"no-ID window cannot steal PWA click");
     Check(dock_animation::Find(relaunched,GetCurrentProcessId(),destination,true,true) && EqualRect(&destination.rect,&b),
           "recreated PWA starts from its own explicit AUMID tile before showing");
+    Check(!dock_animation::FallbackProgram(program,false,0,false) &&
+          !dock_animation::FallbackProgram(program,false,0,true) &&
+          !dock_animation::FallbackProgram(program,true,appId,false),
+          "first-show without a verified click and independent app identity never borrow a generic browser anchor");
+    Check(dock_animation::FallbackProgram(program,true,0,false)==program,
+          "ordinary non-first-show windows retain executable fallback");
+    shared->clickTime=GetTickCount()-3001;
+    InterlockedExchange(&shared->click,1);
+    Check(!dock_animation::Find(unknown,GetCurrentProcessId(),destination,true,false,false,false),
+          "expired unverified cold PWA launch cannot substitute the generic browser icon");
+    InterlockedExchange(&shared->click,0);
+    Check(!dock_animation::Find(unknown,GetCurrentProcessId(),destination,true,false,false,false),
+          "cold launch with no local pending click cannot substitute the generic browser icon");
     Check(dock_animation::TargetPriority(table.slots[2],reinterpret_cast<UINT_PTR>(relaunched),program,appId) <
           dock_animation::TargetPriority(table.slots[0],reinterpret_cast<UINT_PTR>(relaunched),program,appId),
           "PWA AUMID anchor wins over browser process anchor");

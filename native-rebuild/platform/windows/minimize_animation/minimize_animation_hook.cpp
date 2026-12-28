@@ -844,8 +844,8 @@ bool Start(HWND target,Kind kind,Origin origin=Origin::Command) {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animations,0);
         DWORD affinity=0;
         if (!animations || (GetWindowDisplayAffinity(target,&affinity) && affinity!=WDA_NONE) ||
-            !dock_animation::Find(target,link->state->ownerPid,destination,kind != Kind::Close,clickOnly,
-                                  kind==Kind::Minimize)) return false;
+            !dock_animation::Find(target,link->state->ownerPid,destination,kind==Kind::Launch || kind==Kind::Restore,clickOnly,
+                                  kind==Kind::Minimize,origin!=Origin::BeforeShow)) return false;
         if (kind==Kind::Zoom && FAILED(DwmGetWindowAttribute(target,DWMWA_EXTENDED_FRAME_BOUNDS,
             &destination.rect,sizeof(RECT))) && !GetWindowRect(target,&destination.rect)) return false;
     }
