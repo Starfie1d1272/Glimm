@@ -6,6 +6,9 @@
 #include <thread>
 using namespace lume::platform::windows;
 namespace {
+using namespace desktop_context;
+using shell_surface::ExplorerSurfaceClass;
+using shell_surface::ShellSurfaceImage;
 int failures=0;
 void Check(bool value,const char* why){if(!value){std::fprintf(stderr,"FAIL: %s\n",why);++failures;}}
 LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){return DefWindowProcW(h,m,w,l);}
@@ -19,6 +22,37 @@ HRESULT WINAPI PeekAttribute(HWND,DWORD attribute,LPCVOID value,DWORD bytes){
     peekAttribute=attribute;peekBytes=bytes;
     if(value&&bytes==sizeof(BOOL))peekValue=*static_cast<const BOOL*>(value);
     return failPeekAttribute?E_FAIL:S_OK;
+}
+void DesktopObservationScenario() {
+    Observation source;
+    int samples = 0;
+    const auto capture = [&](HWND foreground) {
+        ++samples;
+        DesktopContext result;
+        result.foreground = foreground;
+        if (samples > 2) result.passiveFullscreen.push_back({0, 0, 800, 600});
+        return result;
+    };
+    const HWND first = reinterpret_cast<HWND>(static_cast<UINT_PTR>(1));
+    const HWND second = reinterpret_cast<HWND>(static_cast<UINT_PTR>(2));
+    const RECT windowed{50, 50, 700, 500}, expanded{0, 0, 800, 600};
+    const auto initial = source.Read(first, windowed, 100, capture);
+    const auto reused = source.Read(first, windowed, 101, capture);
+    Check(samples == 1 && initial.revision != 0 && reused.revision == initial.revision,
+          "one capture serves a same-foreground window family");
+    const auto resized = source.Read(first, expanded, 102, capture);
+    Check(samples == 2 && resized.revision > reused.revision, "same-HWND frame change resamples immediately");
+    const auto switched = source.Read(second, expanded, 103, capture);
+    Check(samples == 3 && switched.foreground == second && switched.revision > resized.revision &&
+          switched.passiveFullscreen.size() == 1 && initial.passiveFullscreen.empty(),
+          "foreground transition advances the revision and does not mutate prior observations");
+    source.Invalidate();
+    const auto invalidated = source.Read(second, expanded, 104, capture);
+    Check(samples == 4 && invalidated.revision > switched.revision,
+          "watcher invalidation resamples even on an unchanged foreground");
+    const auto expired = source.Read(second, expanded, 120, capture);
+    Check(samples == 5 && expired.revision > invalidated.revision,
+          "passive changes without a foreground event cannot leave an indefinitely stale observation");
 }
 void BalancedGames(){
     using namespace window_layer;
@@ -268,7 +302,7 @@ void PassiveFullscreenLiveScenario(const wchar_t* desktopName){
         SetWindowPos(helper,HWND_TOP,0,0,0,0,restack);
         Pump();
         const auto protectedDisplay=[&]{
-            const auto found=CapturePassiveFullscreen(manager,{});
+            const auto found=CapturePassiveFullscreen(manager, {}, MonitorBounds());
             return std::any_of(found.begin(),found.end(),[&](const RECT& d){return EqualRect(&d,&r)!=FALSE;});
         };
         Check(protectedDisplay(),"production scan detects separate process projector behind tiny helper and foreground dialog");
@@ -839,6 +873,7 @@ void ImmediateRestackScenario(){
 }
 int main(int argc,char** argv){
     if(argc==2&&std::string(argv[1])=="--passive-projector")return ExternalProjector();
+    DesktopObservationScenario();
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;

@@ -1470,7 +1470,8 @@ struct DesktopApplication::State {
             DWORD pid=0;const auto& state=lume::platform::windows::window_layer::context;
             GetWindowThreadProcessId(state.foreground,&pid);
             lume::platform::windows::diag::Log("window-policy", "role="+std::to_string(static_cast<int>(kind))+
-                (hidden?" suppressed":" restored")+" foregroundPid="+std::to_string(pid)+
+                (hidden?" suppressed":" restored")+" contextRevision="+std::to_string(state.revision)+
+                " foregroundPid="+std::to_string(pid)+
                 " protectedDisplays="+std::to_string(state.allDisplays?-1:static_cast<int>(state.fullscreen.size()))+
                 " topmost="+std::to_string((GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0)+
                 " visible="+std::to_string(IsWindowVisible(window)!=FALSE));
