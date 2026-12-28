@@ -3,6 +3,7 @@
 #include "apps/shell/picker_graphics.h"
 #include "core/widget/widget_preferences_store.h"
 #include "platform/windows/local_settings_file_store.h"
+#include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/performance/performance_monitor.h"
 #include "platform/windows/performance/performance_view.h"
 #include "platform/windows/widget_ui/native_widget_window.h"
@@ -45,23 +46,21 @@ PerformanceLook LoadLook(settings::IFileStore& files,const std::string& path){
         (json.contains("customColor") && json.at("customColor")==true);
     return look;
 }
-bool SaveLook(settings::IFileStore& files,const std::string& path,const PerformanceLook& look){
-    if(path.empty())return true;
+std::string EncodeLook(const PerformanceLook& look){
     const nlohmann::json json{{"version",1},{"style",look.style},{"color",look.color},{"customColor",look.customColor},{"alpha",look.alpha}};
-    const auto pending=path+".tmp";
-    if(files.Write(pending,json.dump())&&files.Rename(pending,path))return true;
-    files.Remove(pending);return false;
+    return json.dump();
 }
 }
 struct PerformanceSession::Impl{
-    Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* files):
-        path(std::move(path)),notify(std::move(notify)),openSettings(std::move(settings)),
-        store(files?*files:localFiles,Limits),loaded(Unified(store.Load(this->path))),prefs(loaded.value),
-        lookFiles(files?*files:localFiles),lookPath(this->path.empty()?std::string{}:this->path+".look"),look(LoadLook(lookFiles,lookPath)),
+    Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* providedFiles):
+        path(std::move(path)),notify(std::move(notify)),openSettings(std::move(settings)),files(providedFiles?*providedFiles:localFiles),
+        recoveryPending(!widget::RecoverPreferenceWrites(files,this->path,".look")),stateLoaded(!recoveryPending),
+        store(files,Limits),loaded(stateLoaded?Unified(store.Load(this->path)):widget::LoadedPreferences{widget::Defaults(Limits),widget::LoadState::Failed}),
+        prefs(loaded.value),lookPath(this->path.empty()?std::string{}:this->path+".look"),look(stateLoaded?LoadLook(files,lookPath):PerformanceLook{}),
         window(instance,L"Glimm 性能",Limits,Ports()),monitor([this]{
             const auto hwnd=target.load();
             if(hwnd&&!pending.exchange(true)&&!PostMessageW(hwnd,NativeWidgetWindow::UpdateMessage,0,0))pending=false;
-        }){}
+        }){if(recoveryPending){error=L"rollback";diag::Log("performance","pending preference recovery");}}
     WidgetWindowPorts Ports(){
         WidgetWindowPorts ports{
             [this](WidgetCanvas& c,float w,float h){DrawPerformance(c,w,h,sample,sampleFailed,1.f,look);},
@@ -87,14 +86,10 @@ struct PerformanceSession::Impl{
         monitor.SetDemand(visible ? PerformanceDemand{true,true,!PerformanceIsSquare(look.style),true}
                                   : PerformanceDemand{});
     }
-    // A look that cannot be saved is not shown either, so what is on screen
-    // is what the next start brings.
-    bool ApplyLook(const PerformanceLook& next){
-        if(!SaveLook(lookFiles,lookPath,next)){error=L"save";return false;}
-        look=next;error.clear();SyncPerformance(window.ContentVisible());if(window.Handle())window.Paint();return true;
-    }
+    bool ApplyLook(const PerformanceLook& next){return ApplyChange(prefs,next,false,true);}
     std::wstring EditColor(HWND owner){
         if(stopped||applying||!owner||!IsWindow(owner))return State();
+        if(!ReadyForChange())return State(true,false);
         PickerGraphics graphics;
         LumeWidgetColor color{static_cast<BYTE>((look.color>>16)&255),static_cast<BYTE>((look.color>>8)&255),
                               static_cast<BYTE>(look.color&255),static_cast<BYTE>(look.alpha)};
@@ -117,22 +112,59 @@ struct PerformanceSession::Impl{
         if(!monitor.Start()){StopRuntime();return false;}
         return true;
     }
+    bool RecoverFiles(){
+        if(!recoveryPending)return true;
+        if(!widget::RecoverPreferenceWrites(files,path,".look")){error=L"rollback";return false;}
+        recoveryPending=false;
+        if(!stateLoaded){
+            loaded=Unified(store.Load(path));prefs=loaded.value;look=LoadLook(files,lookPath);stateLoaded=true;
+        }
+        error.clear();return true;
+    }
     bool Restore(){
-        if(stopped)return false;
+        if(stopped||!RecoverFiles())return false;
         applying=true;const bool ok=Runtime(prefs);applying=false;
         if(!ok){const bool layer=window.PlacementFailed();StopRuntime();error=layer?L"layer":L"runtime";}
         return ok;
     }
-    bool Apply(widget::Preferences next){
-        if(stopped||applying)return false;
-        applying=true;const auto previous=prefs;
-        if(!Runtime(next)){const bool layer=window.PlacementFailed();Runtime(previous);error=layer?L"layer":L"runtime";applying=false;return false;}
-        if(next.enabled){const auto bounds=widget::Clamped(window.PreferredBounds(),Limits);next.x=bounds.x;next.y=bounds.y;next.placed=bounds.placed;next.width=bounds.width;next.height=bounds.height;}
-        if(!store.Save(path,next)){
-            const bool rollback=Runtime(previous);error=rollback?L"save":L"rollback";applying=false;return false;
-        }
-        prefs=next;loaded.state=widget::LoadState::Loaded;error.clear();applying=false;return true;
+    bool ReadyForChange(){return stateLoaded?RecoverFiles():Restore();}
+    bool RefreshLook(){
+        SyncPerformance(window.ContentVisible());
+        return !window.Handle()||window.Paint();
     }
+    // A feature's appearance is part of its runtime configuration: the next
+    // style controls drawing and sampler demand while its candidate geometry
+    // is being applied. No acknowledged change escapes before both records
+    // are committed. An error restores that same old appearance and runtime.
+    bool ApplyChange(widget::Preferences next,const PerformanceLook& nextLook,bool saveWindow,bool saveLook){
+        if(stopped||applying||!stateLoaded||!RecoverFiles())return false;
+        applying=true;const auto previous=prefs;const auto previousLook=look;
+        look=nextLook;
+        const auto fail=[&](const wchar_t* why){
+            look=previousLook;
+            const bool restored=saveWindow?Runtime(previous):RefreshLook();
+            if(!restored)StopRuntime();
+            error=restored&&!recoveryPending?why:L"rollback";applying=false;return false;
+        };
+        if(!(saveWindow?Runtime(next):RefreshLook()))
+            return fail(window.PlacementFailed()?L"layer":L"runtime");
+        if(saveWindow&&next.enabled){
+            const auto bounds=widget::Clamped(window.PreferredBounds(),Limits);
+            next.x=bounds.x;next.y=bounds.y;next.placed=bounds.placed;next.width=bounds.width;next.height=bounds.height;
+        }
+        std::vector<widget::PreferenceWrite> writes;
+        if(saveWindow&&!store.PlanSave(path,next,writes))return fail(L"save");
+        if(saveLook&&!lookPath.empty())writes.push_back({".look",EncodeLook(look)});
+        const auto saved=widget::CommitPreferenceWrites(files,path,".look",writes);
+        if(saved!=widget::PreferenceCommit::Saved){
+            recoveryPending=saved==widget::PreferenceCommit::RecoveryPending;
+            if(recoveryPending)diag::Log("performance","preference recovery retained for retry");
+            return fail(L"save");
+        }
+        if(saveWindow){prefs=next;loaded.state=widget::LoadState::Loaded;}
+        error.clear();applying=false;return true;
+    }
+    bool Apply(widget::Preferences next){return ApplyChange(next,look,true,false);}
     std::optional<std::wstring> HandlePage(ui::PageCommand command){
         if(stopped||applying)return {};
         if(command==ui::PageCommand::Ready)return State();
@@ -141,11 +173,17 @@ struct PerformanceSession::Impl{
             return State(true,saved);
         }
         if(command>=ui::PageCommand::PerformanceScaleFirst&&command<=ui::PageCommand::PerformanceScaleLast){
+            if(!ReadyForChange())return State(true,false);
             const int percent=widget::MinScalePercent+static_cast<int>(command)-static_cast<int>(ui::PageCommand::PerformanceScaleFirst);
             const int defaultWidth=PerformanceIsSquare(look.style)?190:Limits.defaultWidth;
             const auto next=widget::Scaled(prefs,percent,defaultWidth,Limits);
             const bool saved=Apply(next);return State(true,saved);
         }
+        if(command!=ui::PageCommand::PerformanceEnable&&command!=ui::PageCommand::PerformanceDisable&&
+           command!=ui::PageCommand::PerformanceLiquidGlass&&command!=ui::PageCommand::PerformanceFrostedGlass&&
+           command!=ui::PageCommand::PerformanceAcrylic&&command!=ui::PageCommand::PerformanceMaterialNone&&
+           command!=ui::PageCommand::PerformanceReset)return {};
+        if(!ReadyForChange())return State(true,false);
         auto next=prefs;
         switch(command){
             case ui::PageCommand::PerformanceEnable:next.enabled=true;break;
@@ -158,9 +196,11 @@ struct PerformanceSession::Impl{
             default:return {};
         }
         // Restore defaults keeps the style in use and puts its colour back.
-        bool saved=Apply(next);
-        if(command==ui::PageCommand::PerformanceReset){auto plain=PerformanceLook{};plain.style=look.style;saved=ApplyLook(plain)&&saved;}
-        return State(true,saved);
+        if(command==ui::PageCommand::PerformanceReset){
+            auto plain=PerformanceLook{};plain.style=look.style;
+            return State(true,ApplyChange(next,plain,true,true));
+        }
+        return State(true,Apply(next));
     }
     void Native(WidgetAction action,const widget::Preferences& bounds){
         if(stopped||applying)return;
@@ -177,11 +217,11 @@ struct PerformanceSession::Impl{
     }
     // A style and the window size that goes with it.
     bool ApplyStyle(int style){
+        if(!ReadyForChange())return false;
         if(style==look.style)return true;
         auto next=look;next.style=style;
         const bool changesShape=PerformanceIsSquare(style)!=PerformanceIsSquare(look.style);
-        if(!ApplyLook(next))return false;
-        return !changesShape||Apply(Fitted(prefs,style));
+        return ApplyChange(changesShape?Fitted(prefs,style):prefs,next,changesShape,true);
     }
     // 性能样式 from the right-click menu; the colour is on the settings page.
     void MenuCommand(UINT command){
@@ -190,7 +230,7 @@ struct PerformanceSession::Impl{
         const bool ok=ApplyStyle(static_cast<int>(command-LumeWidgetMenu::PerformanceStyleCommand)+1);if(notify)notify(State(),!ok);
     }
     void Updated(){
-        pending=false;if(stopped||!window.ContentVisible())return;
+        pending=false;if(stopped||applying||!window.ContentVisible())return;
         sample=monitor.Latest();const bool failed=!sample;
         const bool changed=failed!=sampleFailed;sampleFailed=failed;
         window.Paint();if(changed&&notify)notify(State(),false);
@@ -198,8 +238,9 @@ struct PerformanceSession::Impl{
     void Shutdown(){if(stopped)return;stopped=true;StopRuntime();}
     std::string path;Notify notify;std::function<void()> openSettings;MaterialSelectionHandler materialSelection;
     std::function<void()> create;
-    LocalSettingsFileStore localFiles;widget::PreferencesStore store;widget::LoadedPreferences loaded;widget::Preferences prefs;
-    settings::IFileStore& lookFiles;std::string lookPath;PerformanceLook look;
+    LocalSettingsFileStore localFiles;settings::IFileStore& files;bool recoveryPending,stateLoaded;
+    widget::PreferencesStore store;widget::LoadedPreferences loaded;widget::Preferences prefs;
+    std::string lookPath;PerformanceLook look;
     std::optional<performance::Snapshot> sample;bool sampleFailed=false,stopped=false,applying=false;std::wstring error;
     std::atomic<HWND> target{nullptr};std::atomic<bool> pending{false};
     NativeWidgetWindow window;PerformanceMonitor monitor;

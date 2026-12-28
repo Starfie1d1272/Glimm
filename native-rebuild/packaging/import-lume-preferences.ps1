@@ -31,6 +31,13 @@ $fallback = Join-Path $env:LOCALAPPDATA 'GlazeNook'
 if (($registered -and $target -ine $registered.TrimEnd('\')) -or (!$registered -and $target -ine $fallback)) {
     throw 'Start and exit Glimm once. Use its recorded data directory.'
 }
+# Never import a single window record out of an unfinished paired transaction.
+$transactionName = '^performance-preferences\.json(?:\.instance-(?:[1-9]|1[0-5])\.json)?\.prefs-txn(?:\.tmp|\.[0-2]\.(?:new|old))?$'
+foreach ($folder in @($source, $target)) {
+    if (Get-ChildItem -LiteralPath $folder -Force | Where-Object { $_.Name -match $transactionName } | Select-Object -First 1) {
+        throw 'Pending or conflicting Performance preference transaction. Start and exit Glimm on its current profile before importing.'
+    }
+}
 function ReadObject([string]$Name) {
     $path = Join-Path $source $Name
     $item = Get-Item -LiteralPath $path

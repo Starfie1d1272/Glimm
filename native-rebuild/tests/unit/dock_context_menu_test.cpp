@@ -429,6 +429,42 @@ void SummonEdgeScenario() {
               "occupied top, left and right require a point inside the work area");
     }
 }
+void TopBarCompatibilityScenario() {
+    using namespace lume::platform::windows;
+    Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)),"initialize isolated topbar session");
+    {
+        const DisplayMonitor primary{L"DISPLAY1",{0,0,1440,900},{0,0,1440,860},true,L"A",L"Primary panel"};
+        Files files;
+        lume::dock::Preferences prefs;
+        prefs.enabled=false; prefs.transparent=true; prefs.topStatusBar=true;
+        prefs.topStatusBarReserve=true; prefs.replaceTaskbar=false;
+        Check(lume::dock::Encode(prefs,files.values["topbar"]),"encode saved topbar preference with disabled Dock");
+        DockSession session(GetModuleHandleW(nullptr),{"topbar",true,{},[&]{return std::vector<DisplayMonitor>{primary};}},
+            {},{},{},{},&files);
+        auto running=[&]{return nlohmann::json::parse(session.State()).value("topStatusBarRunning",false);};
+        const auto change=[&](PageCommand command){
+            const auto result=session.HandlePage(command);
+            return result&&nlohmann::json::parse(*result).value("saved",false);
+        };
+        Check(session.Restore()&&!session.Running()&&!running()&&!session.CanReplaceTaskbar(),
+              "saved topbar preference does not enable disabled Dock or take over taskbar");
+        Check(change(PageCommand::DockEnable)&&session.Running()&&running()&&Find(L"GlimmTopStatusBar")&&
+              !session.CanReplaceTaskbar(),"topbar restores with Dock while takeover stays off");
+        Check(change(PageCommand::DockReplaceTaskbarOn)&&session.CanReplaceTaskbar(),"ready running Dock with explicit replacement grants demand");
+        Check(change(PageCommand::DockDisable)&&session.Snapshot().topStatusBar&&!running()&&
+              !Find(L"GlimmTopStatusBar")&&!session.CanReplaceTaskbar(),"Dock disable releases both views but retains topbar preference");
+        Check(change(PageCommand::DockEnable)&&running()&&session.CanReplaceTaskbar(),"re-enable restores both compatible views");
+        files.failWrites=true;
+        Check(!change(PageCommand::DockTopStatusBarOff)&&session.Snapshot().topStatusBar&&running()&&session.CanReplaceTaskbar(),
+              "failed saved topbar toggle restores previous surface and replacement demand");
+        files.failWrites=false;
+        Check(change(PageCommand::DockTopStatusBarOff)&&!running()&&!Find(L"GlimmTopStatusBar")&&
+              session.Running()&&session.CanReplaceTaskbar(),"topbar only disable keeps enabled Dock and its taskbar policy");
+        session.Shutdown();
+        Check(!session.CanReplaceTaskbar()&&!Find(L"GlimmTopStatusBar"),"shutdown releases all compatible views and demand");
+    }
+    CoUninitialize();
+}
 void DisplayScenario() {
     using namespace lume::platform::windows;
     const DisplayMonitor primary{L"DISPLAY1", {0,0,1440,900}, {0,0,1440,860}, true, L"A", L"First panel"};
@@ -715,7 +751,8 @@ void Scenario() {
             SendMessageW(helper, WM_HOTKEY, summonHotkeyId, MAKELPARAM(MOD_CONTROL | MOD_ALT | MOD_SHIFT, VK_F24));
         };
         const auto summoned = [&] {
-            return window_layer::windows.at(icons).dockSummon == window_layer::DockSummon::Normal;
+            return lume::platform::windows::window_layer::windows.at(icons).dockSummon ==
+                   lume::platform::windows::window_layer::DockSummon::Normal;
         };
         Check(topmost(icons) && topmost(bar) && !summoned(), "toolbar needs no summon");
         summon();
@@ -1206,6 +1243,11 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("PASS isolated animated Dock repeated toggle latency and first-frame icons");
         return 0;
     }
+    if (argc > 1 && wcscmp(argv[1], L"--topbar-lifecycle-scenario") == 0) {
+        TopBarCompatibilityScenario();
+        std::puts("PASS topbar compatibility lifecycle, rollback and taskbar demand");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--preview") == 0) { PopupProbe(true); return 0; }
     if (argc > 1 && wcscmp(argv[1], L"--startup-recovery-scenario") == 0) {
         StartupRecoveryScenario();
@@ -1231,7 +1273,9 @@ int wmain(int argc, wchar_t** argv) {
     const bool toggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-latency") == 0;
     const bool animationToggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
-    auto command = std::wstring(L"\"") + executable + (animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
+    const bool topBarOnly = argc > 1 && wcscmp(argv[1],L"--topbar-lifecycle") == 0;
+    auto command = std::wstring(L"\"") + executable + (topBarOnly ? L"\" --topbar-lifecycle-scenario" :
+        animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :
         diagnosticOnly ? L"\" --drag-diagnostics-scenario" : L"\" --scenario");

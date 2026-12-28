@@ -11,8 +11,12 @@ public:
     bool Read(const std::string& path, std::string& out) const override;
     bool ReadBounded(const std::string& path,std::size_t limit,std::string& out) const override;
     bool Exists(const std::string& path) const override;
+    settings::FilePresence Inspect(const std::string& path) const override;
+    bool CreateNew(const std::string& path,const std::string& value) override;
+    bool RemoveRegular(const std::string& path) override;
     bool Write(const std::string& path, const std::string& value) override;
     bool Rename(const std::string& from, const std::string& to) override;
+    bool RenameNew(const std::string& from,const std::string& to) override;
     bool Remove(const std::string& path) override;
 };
 

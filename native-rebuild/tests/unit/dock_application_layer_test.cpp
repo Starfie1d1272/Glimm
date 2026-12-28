@@ -6,6 +6,7 @@
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/dock_desktop_layer.h"
 #include "platform/windows/menu_bar/top_status_bar.h"
+#include "apps/shell/top_bar_session.h"
 #include "platform/windows/widget_ui/island_layout_registry.h"
 #include "platform/windows/widget_ui/desktop_level.h"
 #include "platform/windows/widget_ui/windows_theme.h"
@@ -585,6 +586,54 @@ int Scenario(bool toolbarOnly) {
               !status.Covers(narrow,TopStatusBar::Action::PromotedTray),
               "narrow primary keeps overflow access rather than displacing fixed controls or deduplicating a secondary display");
         status.Stop();
+
+        // Exercise the actual session's independent resource owner: primary
+        // selection, coverage preference, queued observer and restart.
+        using lume::shell::TopBarSession;
+        unsigned panelCloses=0;
+        HWND panel=nullptr;
+        TopBarSession session(GetModuleHandleW(nullptr),true,{
+            {},[&]{return panel&&IsWindowVisible(panel);},[&]{return panel;},
+            [&]{++panelCloses;if(panel)ShowWindow(panel,SW_HIDE);}});
+        TopBarSession::Preferences prefs{true,true,false,true};
+        Check(session.Configure(prefs,{right,left}),"session selects primary independently of inventory order");
+        session.Observe({});Pump(20);
+        Check(session.Running()&&session.CoversControls(left)&&session.DedupCoverage(left)!=0&&
+              session.DedupCoverage(right)==0,"only primary contributes current dedup coverage");
+        prefs.autoDedup=false;
+        Check(session.Configure(prefs,{right,left})&&session.CoversControls(left)&&session.DedupCoverage(left)==0,
+              "automatic dedup is independent of native bar visibility");
+        prefs.allDisplays=true;prefs.autoDedup=true;
+        Check(session.Configure(prefs,{right,left}),"session applies both independent display instances");
+        session.Observe({});Pump(20);
+        Check(session.DedupCoverage(left)!=0&&session.DedupCoverage(right)!=0,"secondary bar has its own coverage");
+        bars.clear();
+        EnumThreadWindows(GetCurrentThreadId(),[](HWND window,LPARAM data)->BOOL {
+            wchar_t name[64]{};GetClassNameW(window,name,64);
+            if (!wcscmp(name,L"GlimmTopStatusBar")) reinterpret_cast<std::vector<HWND>*>(data)->push_back(window);
+            return TRUE;
+        },reinterpret_cast<LPARAM>(&bars));
+        Check(bars.size()==2,"session owns two native bars");
+        for(auto window:bars){RECT bounds{};GetWindowRect(window,&bounds);if(bounds.left==left.bounds.left)bar=window;}
+        panel=Window(L"GlimmTopBarPanelFixture",{30,30,100,80});
+        SetWindowLongPtrW(panel,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(bar));
+        ShowWindow(panel,SW_SHOWNOACTIVATE);
+        auto hides=panelCloses;
+        session.Observe(full);Pump(20);
+        Check(session.DedupCoverage(left)==0&&session.DedupCoverage(right)!=0&&panelCloses==hides+1,
+              "observer hides one bar and dismisses its shared panel only");
+        session.Observe({});
+        session.Observe(all);
+        prefs.enabled=false;
+        Check(session.Configure(prefs,{right,left})&&!session.Running()&&!IsWindow(bars[0])&&!IsWindow(bars[1]),
+              "disable releases both instances and pending observation");
+        DestroyWindow(panel);panel=nullptr;
+        prefs.enabled=true;prefs.allDisplays=false;
+        Check(session.Configure(prefs,{right,left}),"restart with primary only");
+        Pump(20);
+        Check(session.CoversControls(left)&&!session.CoversControls(right),
+              "old pending fullscreen observation cannot suppress a new session");
+        session.Stop();
     }
     HWND settings=Window(L"LumeProbeWindowedSettings",{100,100,700,600},WS_OVERLAPPEDWINDOW);
     ShowWindow(settings,SW_SHOW);SetForegroundWindow(settings);
