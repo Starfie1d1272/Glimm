@@ -120,7 +120,10 @@ private:
             self->submitting=true;
             auto result=self->commit?self->commit(name):ItemRenameResult{};
             self->submitting=false;
-            if(!IsWindow(window))return 0;
+            if(!IsWindow(window)){
+                if(!result.message.empty())MessageBoxW(nullptr,result.message.c_str(),L"重命名",MB_OK|MB_ICONWARNING);
+                return 0;
+            }
             if(result.done){
                 if(!result.message.empty())MessageBoxW(window,result.message.c_str(),L"重命名",MB_OK|MB_ICONWARNING);
                 DestroyWindow(window);

@@ -926,7 +926,7 @@ int RenamePathIntegrity(){
         session.Snapshot().collections.front().items.front().path==source.u8string(),"configuration failure restores original file and references");
     contextAt(0);
     auto success=respond(L"renamed",true,false);
-    SendMessageW(hwnd,ipc::ContextMenuFinishedMessage,ipc::RenameItem,tokens.back());success.join();
+    SendMessageW(hwnd,WM_KEYDOWN,VK_F2,0);success.join();
     const auto after=session.Snapshot();
     const auto& originalChild=organizer::Find(before,childCollection)->items.front();
     const auto& renamedChild=organizer::Find(after,childCollection)->items.front();
@@ -940,24 +940,38 @@ int RenamePathIntegrity(){
         organizer::Find(saved.value,childCollection)->items.front().path==renamedChild.path,"renamed child reference persisted");
     session.Shutdown();
     {
+        const auto original=directory/L"identity.txt",retired=directory/L"retired.txt";
+        std::ofstream(original)<<"original";
+        const auto identity=ReadItemRenameIdentity(original.wstring());
+        Expect(identity.has_value(),"capture selected file identity");
+        std::filesystem::rename(original,retired);
+        std::ofstream(original)<<"replacement";
+        ItemRenameFile stale(original.wstring(),*identity);
+        Expect(!stale,"a replacement path is not the originally selected file");
+        Expect(std::filesystem::exists(original)&&std::filesystem::exists(retired),"both original and replacement survive stale identity rejection");
+    }
+    {
         const auto oldChild=(source/L"child.txt").wstring(),newChild=(target/L"child.txt").wstring();
         const auto untouched=other.wstring();
         const auto stalePixels=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff112233}});
         const auto freshPixels=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff334455}});
-        std::atomic_bool loading{false},release{false};
+        std::atomic_bool loading{false},release{false},renamed{false};std::atomic_uint untouchedLoads{0};
         OrganizerIconCache icons([&](const std::wstring& path,const std::atomic_bool& cancelled,unsigned){
             if(path==oldChild){loading=true;while(!release&&!cancelled)Sleep(2);return stalePixels;}
+            if(path==untouched)++untouchedLoads;
+            if(path==newChild&&!renamed)return stalePixels;
             return freshPixels;
         },true);
-        Expect(icons.SetPaths({untouched},{}),"prime unrelated icon");WaitForIconBatch();
+        Expect(icons.SetPaths({untouched,newChild},{}),"prime unrelated and prior target icons");WaitForIconBatch();
+        Expect(icons.Find(newChild)==stalePixels,"target had stale cached pixels");
         Expect(icons.SetPaths({oldChild,untouched},{}),"begin old descendant extraction");
         const auto deadline=GetTickCount64()+3000;
         while(!loading&&GetTickCount64()<deadline)Sleep(2);
         Expect(loading,"old descendant extraction is in flight");
-        icons.ForgetRenamedPath(source.wstring(),target.wstring(),true);
+        icons.ForgetRenamedPath(source.wstring(),target.wstring(),true);renamed=true;
         Expect(icons.SetPaths({newChild,untouched},{}),"queue renamed child");
         release=true;WaitForIconBatch();
-        Expect(!icons.Find(oldChild)&&icons.Find(newChild)==freshPixels&&icons.Find(untouched)==freshPixels,
+        Expect(!icons.Find(oldChild)&&icons.Find(newChild)==freshPixels&&icons.Find(untouched)==freshPixels&&untouchedLoads==1,
             "in-flight old descendant is discarded without evicting unrelated bitmap");
     }
     std::filesystem::remove_all(directory);

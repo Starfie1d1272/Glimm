@@ -1021,10 +1021,10 @@ struct OrganizerSession::Impl {
                 return entry.path==paths.front();
             });
             if(item==collection->items.end())return {};
-            const auto path=Wide(item->path);
-            const auto native=std::filesystem::path(path);
+            const auto selectedPath=Wide(item->path);
+            const auto native=std::filesystem::path(selectedPath);
             if(!native.has_filename()||!native.has_parent_path())return {};
-            const auto identity=ReadItemRenameIdentity(path);
+            const auto identity=ReadItemRenameIdentity(selectedPath);
             if(!identity)return {};
             return OrganizerRenameTarget{0,collection->id,item->id,item->path,*identity};
         }
@@ -1996,7 +1996,6 @@ struct OrganizerSession::Impl {
         ItemRenameFile file(source,target.identity);
         if(!file)return {false,L"原文件已变化或正被占用，请重新选择文件。"};
         if(!file.RenameTo(*destination))return {false,L"请检查文件占用或是否有同名文件。"};
-        file.Close();
         const auto forget=[&]{
             for(auto& pair:entries)pair.second->icons.ForgetRenamedPath(source,*destination,directory);
         };
@@ -2006,11 +2005,11 @@ struct OrganizerSession::Impl {
         };
         forget();
         if(Apply(updateReferences))return {true,{}};
-        // Apply has restored the prior reference state. Restore the actual
-        // selected file using its identity, without overwriting any new source.
-        ItemRenameFile rollback(*destination,target.identity);
-        const bool restored=rollback&&rollback.RenameTo(source);rollback.Close();
-        if(restored){refresh();return {false,L"保存收纳引用失败，原文件名称已恢复。"};}
+        // Keep the selected entry pinned by the same handle through the save
+        // and any rollback. No other handle may delete/rename it meanwhile.
+        // The old name is restored only if it remains unoccupied.
+        const bool restored=file.RenameTo(source);
+        if(restored){file.Close();refresh();return {false,L"保存收纳引用失败，原文件名称已恢复。"};}
         // Filesystem interference can prevent rollback. Do not retarget
         // references unless the original selected entry is still verified.
         const auto remaining=ReadItemRenameIdentity(*destination);
