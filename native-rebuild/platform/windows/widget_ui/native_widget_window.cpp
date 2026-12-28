@@ -184,13 +184,15 @@ struct NativeWidgetWindow::State {
         else if(!ports.bottom&&!display)canvas->Rounded(pane,radius,0xffffff,!prefs.transparent&&!ports.glass&&ports.hoverPane&&(hover||pressed)?.08f:1.f/255);
         const bool clipped=reveal&&canvas->PushClip(pane);
         if(clipped)canvas->Offset(pane.x,pane.y);
+        canvas->defaultInk = darkInk && !prefs.transparent && !prefs.acrylic && !prefs.solid &&
+            material.State()==WidgetMaterialState::Ready ? 0x19191c : 0xffffff;
         if(ports.draw)ports.draw(*canvas,w,h);
         if(clipped){canvas->Offset(0,0);canvas->PopClip();}
         if(ports.showCloseButton&&(hover||pressed)){
             const WidgetRect close{w-26,4,20,20};
-            if(closeHover||pressed)canvas->Rounded(close,4,0xffffff,pressed?.15f:.12f);
-            canvas->Line(w-20,10,w-12,18,0xffffff,.9f,1.2f);
-            canvas->Line(w-12,10,w-20,18,0xffffff,.9f,1.2f);
+            if(closeHover||pressed)canvas->Rounded(close,4,canvas->defaultInk,pressed?.15f:.12f);
+            canvas->Line(w-20,10,w-12,18,canvas->defaultInk,.9f,1.2f);
+            canvas->Line(w-12,10,w-20,18,canvas->defaultInk,.9f,1.2f);
         }
         const unsigned edges=snap.Edges()|remoteEdges;
         widget_snap::SetEdges(window,edges);
@@ -456,6 +458,9 @@ struct NativeWidgetWindow::State {
                 if(!s->stopping&&s->ports.event)s->ports.event(hwnd,message,w,l);
                 return 0;}
             case WM_DISPLAYCHANGE:s->WorkAreaChanged();return 0;
+            case LumeMaterialInkChangedMessage:
+                if(!s->stopping && s->darkInk!=(w!=0)){s->darkInk=w!=0;s->Paint();}
+                return 0;
             case LumeMaterialStatusChangedMessage:
                 if(!s->stopping){
                     // The first layered foreground may have been submitted
@@ -483,6 +488,7 @@ struct NativeWidgetWindow::State {
     HWND display=nullptr;LayeredSurface displaySurface;WidgetBitmap hitBitmap;bool hitDirty=true;
     bool configuring=false,stopping=false,hover=false,closeHover=false,pressed=false,menu=false,resizing=false;
     bool placementFailed=false;
+    bool darkInk=false;
     bool visibilityKnown=false,contentVisible=false;
 };
 NativeWidgetWindow::NativeWidgetWindow(HINSTANCE instance,std::wstring title,widget::Limits limits,WidgetWindowPorts ports):
