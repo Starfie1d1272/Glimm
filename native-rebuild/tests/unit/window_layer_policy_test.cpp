@@ -6,6 +6,9 @@
 #include <thread>
 using namespace lume::platform::windows;
 namespace {
+using namespace desktop_context;
+using shell_surface::ExplorerSurfaceClass;
+using shell_surface::ShellSurfaceImage;
 int failures=0;
 void Check(bool value,const char* why){if(!value){std::fprintf(stderr,"FAIL: %s\n",why);++failures;}}
 LRESULT CALLBACK Proc(HWND h,UINT m,WPARAM w,LPARAM l){return DefWindowProcW(h,m,w,l);}
@@ -268,7 +271,7 @@ void PassiveFullscreenLiveScenario(const wchar_t* desktopName){
         SetWindowPos(helper,HWND_TOP,0,0,0,0,restack);
         Pump();
         const auto protectedDisplay=[&]{
-            const auto found=CapturePassiveFullscreen(manager,{});
+            const auto found=CapturePassiveFullscreen(manager, {}, MonitorBounds());
             return std::any_of(found.begin(),found.end(),[&](const RECT& d){return EqualRect(&d,&r)!=FALSE;});
         };
         Check(protectedDisplay(),"production scan detects separate process projector behind tiny helper and foreground dialog");
@@ -276,11 +279,37 @@ void PassiveFullscreenLiveScenario(const wchar_t* desktopName){
         Pump();Check(!protectedDisplay(),"production scan excludes background fullscreen behind a covering ordinary app");
         SetWindowPos(manager,HWND_TOP,r.left+20,r.top+20,width/4,height/4,SWP_NOACTIVATE);
         Pump();Check(protectedDisplay(),"production scan restores passive fullscreen after covering window shrinks");
+        // Exercise the production Dock HWND show gate without waiting on a
+        // watcher timer. Only the passive projector changes; the foreground
+        // handle and rectangle stay the same on both transitions.
+        const auto dock=Make(L"GlimmPassiveLiveDock",
+            {r.left+width/4,r.bottom-64,r.right-width/4,r.bottom-16},WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,nullptr,WS_POPUP);
+        contextReader=[&]{return desktop_context::Capture(manager,QUNS_ACCEPTS_NOTIFICATIONS);};
+        Check(Register(dock,Kind::Dock),"register passive projector Dock root");
+        Start(false);
+        const auto protectedBefore=context;
+        RECT before{};
+        GetWindowRect(manager,&before);
+        const auto showDock=[&]{SetWindowPos(dock,nullptr,0,0,0,0,restack|SWP_NOZORDER);};
+
         SendMessageW(projector,ProjectorMaximize,0,0);
-        Pump();Check(!protectedDisplay(),"production scan excludes ordinary maximized external app");
-        SendMessageW(projector,ProjectorRestore,0,0);Pump();
-        Check(protectedDisplay(),"production scan recognizes restored external borderless presentation");
-        DestroyWindow(helper);DestroyWindow(manager);
+        showDock();
+        const auto windowed=context;
+        Check(IsWindowVisible(dock)&&!Suppressed(dock)&&!ToolbarFullscreenOn(r,windowed)&&
+              windowed.revision>protectedBefore.revision,
+              "live Dock show is allowed immediately after passive projection ends");
+
+        ShowWindow(dock,SW_HIDE);
+        SendMessageW(projector,ProjectorRestore,0,0);
+        showDock();
+        RECT after{};
+        GetWindowRect(manager,&after);
+        Check(!IsWindowVisible(dock)&&Suppressed(dock)&&ToolbarFullscreenOn(r,context)&&
+              context.revision>windowed.revision&&context.foreground==windowed.foreground&&EqualRect(&before,&after),
+              "live Dock show yields immediately to restored projection with unchanged foreground geometry");
+
+        Stop();contextReader={};
+        DestroyWindow(dock);DestroyWindow(helper);DestroyWindow(manager);
         PostMessageW(projector,WM_CLOSE,0,0);
     }
     if(WaitForSingleObject(child.hProcess,5000)!=WAIT_OBJECT_0){

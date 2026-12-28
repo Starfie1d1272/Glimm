@@ -1,225 +1,21 @@
 #pragma once
 #include "platform/windows/lume_window_ids.h"
-#include "platform/windows/shell_surface.h"
+#include "platform/windows/widget_ui/desktop_context.h"
 #include "platform/windows/widget_ui/desktop_peek.h"
 #include <windows.h>
 #include <commctrl.h>
-#include <dwmapi.h>
-#include <shellapi.h>
 #include <algorithm>
 #include <functional>
 #include <unordered_map>
-#include <cwchar>
+#include <utility>
 #include <vector>
 
 namespace lume::platform::windows::window_layer {
 enum class Kind { Desktop, Popup, Editor, ExplicitTool, Island, DockPreview, Dock };
 inline bool TransientPopup(Kind kind) { return kind == Kind::Popup || kind == Kind::DockPreview; }
-struct Context {
-    HWND foreground = nullptr;
-    bool foreignForeground = false;
-    bool allDisplays = false;
-    bool exclusive = false;
-    std::vector<RECT> fullscreen;
-    // Cached with the foreground policy, independently of fullscreen hiding.
-    // Used only to suspend invisible desktop content, never to hide overlays.
-    RECT foregroundBounds{};
-    // Visible nonforeground fullscreen (e.g. a projector on another monitor).
-    // Separate from foreground coverage: never globally pause desktop workers.
-    std::vector<RECT> passiveFullscreen;
-};
-inline bool Covers(const RECT& window, const RECT& monitor) {
-    return window.left <= monitor.left && window.top <= monitor.top &&
-           window.right >= monitor.right && window.bottom >= monitor.bottom;
-}
-inline bool Intersects(const RECT& a, const RECT& b) {
-    RECT overlap{}; return IntersectRect(&overlap, &a, &b) != FALSE;
-}
-inline bool ShellDesktop(HWND window, DWORD pid, DWORD shell) {
-    if (!shell || pid != shell) return false;
-    wchar_t name[64]{}; GetClassNameW(window, name, 64);
-    return !wcscmp(name, L"Progman") || !wcscmp(name, L"WorkerW");
-}
-inline bool ShellDesktop(HWND window) {
-    DWORD pid = 0, shell = 0;
-    GetWindowThreadProcessId(window, &pid); GetWindowThreadProcessId(GetShellWindow(), &shell);
-    return ShellDesktop(window,pid,shell);
-}
-using shell_surface::ShellSurfaceImage;
-using shell_surface::ExplorerSurfaceClass;
-using shell_surface::ShellSurface;
-inline bool ExclusiveNotificationState(QUERY_USER_NOTIFICATION_STATE state) {
-    return state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE;
-}
-inline bool ForegroundCoversMonitor(const RECT& bounds, const RECT& monitor, bool maximized, DWORD style,
-                                   QUERY_USER_NOTIFICATION_STATE notification) {
-    // Changing taskbar/work-area visibility can give an ordinary maximized
-    // window the full monitor rectangle for a few frames. Chromium custom
-    // frames may retain THICKFRAME without CAPTION, so account for both.
-    // A borderless/POPUP fullscreen can also report IsZoomed: its geometry,
-    // and genuine exclusive/presentation state, must continue to protect.
-    const bool ordinaryFrame = !(style & WS_POPUP) &&
-        ((style & WS_THICKFRAME) || (style & WS_CAPTION) == WS_CAPTION);
-    return Covers(bounds, monitor) &&
-        (!maximized || !ordinaryFrame || ExclusiveNotificationState(notification));
-}
-inline bool ForegroundCanOccludeContent(DWORD exStyle) {
-    return !(exStyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT));
-}
-// Keep geometry and notification-state decisions together. Clearing only the
-// monitor list for a taskbar thumbnail would let stale QUNS fullscreen state
-// immediately turn that same shell foreground into global suppression.
-inline void ApplyForegroundProtection(Context& result, bool shellForeground, QUERY_USER_NOTIFICATION_STATE state) {
-    result.exclusive = false;
-    result.allDisplays = false;
-    if (shellForeground) {
-        result.fullscreen.clear();
-        result.foreignForeground = false;
-        result.foregroundBounds = {};
-        return;
-    }
-    if (ExclusiveNotificationState(state)) {
-        result.exclusive = true;
-        result.allDisplays = result.fullscreen.empty();
-    }
-}
-// A fullscreen presentation is still visible when a small window overlaps
-// it. Only a higher surface occupying at least half the display supersedes
-// the projector. This avoids edge seams, helper HWNDs and small dialogs
-// accidentally exposing both bars over the presentation.
-struct VisibleSurface {
-    RECT bounds{};
-    bool fullscreenEligible=false;
-    bool maximized=false;
-    DWORD style=0;
-};
-inline bool MeaningfulCoverage(const RECT& bounds,const RECT& display) {
-    RECT overlap{};
-    if(!IntersectRect(&overlap,&bounds,&display))return false;
-    const auto width=static_cast<long long>(overlap.right)-overlap.left;
-    const auto height=static_cast<long long>(overlap.bottom)-overlap.top;
-    const auto area=(static_cast<long long>(display.right)-display.left)*
-                    (static_cast<long long>(display.bottom)-display.top);
-    return width>2 && height>2 && width*height >= (area+1)/2;
-}
-inline void InspectVisibleSurface(const VisibleSurface& surface,std::vector<RECT>& unresolved,
-                                  std::vector<RECT>& result) {
-    const bool borderless=(surface.style&WS_POPUP)||
-        (!(surface.style&WS_THICKFRAME)&&(surface.style&WS_CAPTION)!=WS_CAPTION);
-    unresolved.erase(std::remove_if(unresolved.begin(),unresolved.end(),[&](const RECT& display){
-        if(!MeaningfulCoverage(surface.bounds,display))return false;
-        if(surface.fullscreenEligible && borderless &&
-            ForegroundCoversMonitor(surface.bounds,display,surface.maximized,surface.style,QUNS_ACCEPTS_NOTIFICATIONS))
-            result.push_back(display);
-        return true;
-    }),unresolved.end());
-}
-inline std::vector<RECT> VisibleFullscreen(const std::vector<VisibleSurface>& ordered,
-                                          std::vector<RECT> displays) {
-    std::vector<RECT> result;
-    for(const auto& surface:ordered){
-        InspectVisibleSurface(surface,displays,result);
-        if(displays.empty())break;
-    }
-    return result;
-}
-inline std::vector<RECT> CapturePassiveFullscreen(HWND foreground,const std::vector<RECT>& foregroundDisplays) {
-    struct Scan {
-        HWND foreground;
-        DWORD self;
-        DWORD shell;
-        std::vector<RECT> displays;
-        std::vector<RECT> result;
-    } scan{foreground,GetCurrentProcessId(),0,{},{}};
-    GetWindowThreadProcessId(GetShellWindow(),&scan.shell);
-    EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR monitor,HDC,LPRECT,LPARAM data)->BOOL {
-        auto& scan=*reinterpret_cast<Scan*>(data);
-        MONITORINFO info{sizeof(info)};
-        if(GetMonitorInfoW(monitor,&info))scan.displays.push_back(info.rcMonitor);
-        return TRUE;
-    },reinterpret_cast<LPARAM>(&scan));
-    // Foreground geometry already has its own policy (including exclusive
-    // modes and explicit summons). Only inspect the remaining monitors.
-    scan.displays.erase(std::remove_if(scan.displays.begin(),scan.displays.end(),[&](const RECT& d){
-        return std::any_of(foregroundDisplays.begin(),foregroundDisplays.end(),
-            [&](const RECT& existing){return EqualRect(&d,&existing)!=FALSE;});
-    }),scan.displays.end());
-    if(scan.displays.empty())return {};
-    EnumWindows([](HWND hwnd,LPARAM data)->BOOL {
-        auto& scan=*reinterpret_cast<Scan*>(data);
-        if(!IsWindowVisible(hwnd)||IsIconic(hwnd))return TRUE;
-        RECT bounds{};
-        // Cheap geometry rejects most unrelated windows and tiny helpers
-        // before class, process and DWM queries.
-        if(!GetWindowRect(hwnd,&bounds)||
-            !std::any_of(scan.displays.begin(),scan.displays.end(),[&](const RECT& d){return MeaningfulCoverage(bounds,d);}))return TRUE;
-        DWORD pid=0;GetWindowThreadProcessId(hwnd,&pid);
-        if(!pid)return TRUE;
-        const bool desktop=ShellDesktop(hwnd,pid,scan.shell);
-        const bool own=pid==scan.self;
-        // Ignore Glimm overlay families, not its normal manager window. A
-        // raised shell desktop occludes older fullscreen apps.
-        if(own&&(GetPropW(hwnd,lume::window_ids::LayerRoleProp)||
-            GetPropW(hwnd,lume::window_ids::GlassSurfaceOwnerProp)||
-            GetPropW(hwnd,lume::window_ids::DesktopCompanionOwnerProp)))return TRUE;
-        const auto ex=static_cast<DWORD>(GetWindowLongPtrW(hwnd,GWL_EXSTYLE));
-        if(!desktop&&!ForegroundCanOccludeContent(ex))return TRUE;
-        DWORD cloaked=0;
-        if(SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))&&cloaked)return TRUE;
-        RECT frame{};
-        if(SUCCEEDED(DwmGetWindowAttribute(hwnd,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame)))&&!IsRectEmpty(&frame))bounds=frame;
-        const bool covers=std::any_of(scan.displays.begin(),scan.displays.end(),[&](const RECT& d){return Covers(bounds,d);});
-        const DWORD style=static_cast<DWORD>(GetWindowLongPtrW(hwnd,GWL_STYLE));
-        // Ignore small notification/tool overlays, but allow a bona fide
-        // monitor-sized NOACTIVATE/TOOLWINDOW projector.
-        if(!desktop&&hwnd!=scan.foreground&&!covers&&(ex&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE)))return TRUE;
-        const bool shell=desktop||((covers||hwnd==scan.foreground)&&ShellSurface(hwnd));
-        if(shell&&!desktop&&hwnd!=scan.foreground)return TRUE;
-        const VisibleSurface surface{bounds,hwnd!=scan.foreground&&covers&&!own&&!shell,IsZoomed(hwnd)!=FALSE,style};
-        InspectVisibleSurface(surface,scan.displays,scan.result);
-        return scan.displays.empty()?FALSE:TRUE;
-    },reinterpret_cast<LPARAM>(&scan));
-    return scan.result;
-}
+using desktop_context::Covers;
+using desktop_context::Intersects;
 
-inline Context Capture() {
-    Context result; result.foreground = GetForegroundWindow();
-    const HWND foreground = result.foreground;
-    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (FAILED(SHQueryUserNotificationState(&state))) state = QUNS_ACCEPTS_NOTIFICATIONS;
-    DWORD pid = 0; GetWindowThreadProcessId(foreground, &pid);
-    const bool application = foreground && IsWindowVisible(foreground) && !IsIconic(foreground) &&
-        pid && pid != GetCurrentProcessId() && !ShellDesktop(foreground);
-    result.foreignForeground = application;
-    if (application) {
-        RECT bounds{};
-        DWORD cloaked = 0;
-        const bool hidden = SUCCEEDED(DwmGetWindowAttribute(foreground, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
-        if (!hidden && (SUCCEEDED(DwmGetWindowAttribute(foreground, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) ||
-                        GetWindowRect(foreground, &bounds))) {
-            const auto exStyle = GetWindowLongPtrW(foreground, GWL_EXSTYLE);
-            if (ForegroundCanOccludeContent(static_cast<DWORD>(exStyle))) result.foregroundBounds = bounds;
-            struct Scan {
-                RECT bounds; bool maximized; DWORD style; QUERY_USER_NOTIFICATION_STATE notification;
-                std::vector<RECT>* displays;
-            } scan{bounds, IsZoomed(foreground) != FALSE,
-                   static_cast<DWORD>(GetWindowLongPtrW(foreground, GWL_STYLE)), state, &result.fullscreen};
-            EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
-                auto& value = *reinterpret_cast<Scan*>(data); MONITORINFO info{sizeof(info)};
-                if (GetMonitorInfoW(monitor, &info) && ForegroundCoversMonitor(value.bounds, info.rcMonitor,
-                    value.maximized, value.style, value.notification)) value.displays->push_back(info.rcMonitor);
-                return TRUE;
-            }, reinterpret_cast<LPARAM>(&scan));
-        }
-    }
-    bool shellForeground = ShellDesktop(foreground) || ShellDesktop(GetAncestor(foreground, GA_ROOT));
-    // Avoid opening the foreground process on ordinary windowed-app refreshes.
-    if (!shellForeground && (!result.fullscreen.empty() || ExclusiveNotificationState(state)))
-        shellForeground = ShellSurface(foreground);
-    ApplyForegroundProtection(result, shellForeground, state);
-    if (!result.allDisplays) result.passiveFullscreen=CapturePassiveFullscreen(foreground,result.fullscreen);
-    return result;
-}
 // Global budget for desktop surfaces, set on the watcher's UI thread.
 inline thread_local bool balancedIdle=false;
 inline thread_local bool balancedPolicyIdle=false;
@@ -230,24 +26,29 @@ inline bool PassiveFullscreenOn(const RECT& bounds,const Context& state) {
     return std::any_of(state.passiveFullscreen.begin(),state.passiveFullscreen.end(),
         [&](const RECT& display){return Intersects(bounds,display);});
 }
+inline bool ForegroundFullscreenOn(const RECT& bounds, const Context& state) {
+    return std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
+        [&](const RECT& display) { return Intersects(bounds, display); });
+}
 inline bool ToolbarFullscreenOn(const RECT& bounds, const Context& state) {
-    return PassiveFullscreenOn(bounds,state) ||
-        std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
-            [&](const RECT& display) { return Intersects(bounds, display); });
+    return PassiveFullscreenOn(bounds, state) || ForegroundFullscreenOn(bounds, state);
+}
+inline bool DisplayProtected(const RECT& bounds, const Context& state, bool hideFullscreen) {
+    return state.allDisplays || ((hideFullscreen || state.exclusive) && ForegroundFullscreenOn(bounds, state));
 }
 inline bool Protected(const RECT& bounds, const Context& state, bool hideFullscreen = true) {
-    return fullscreenProtection && (state.allDisplays || ((hideFullscreen || state.exclusive) &&
-        std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
-            [&](const RECT& display) { return Intersects(bounds, display); })));
+    return fullscreenProtection && DisplayProtected(bounds, state, hideFullscreen);
 }
 inline thread_local Context context;
 inline thread_local bool enabled = false, applying = false;
 inline thread_local std::function<void(HWND, Kind, bool)> observer;
 inline thread_local std::function<HWND()> applicationCeiling;
 inline thread_local std::function<bool()> desktopForeground;
-// Injection seam for isolated tests; production always reads the actual desktop.
+// Injection seam for isolated tests; production uses the shared desktop observation.
 inline thread_local std::function<Context()> contextReader;
-inline Context ReadContext() { return contextReader ? contextReader() : Capture(); }
+inline Context ReadContext() {
+    return contextReader ? desktop_context::WithRevision(contextReader()) : desktop_context::Read();
+}
 enum class DockSummon { None, Normal, Fullscreen };
 struct Entry {
     Kind kind; HWND owner; bool wanted; bool suppressed; bool pending = false;
@@ -307,34 +108,51 @@ inline bool DesktopFamily(HWND window) {
     return role==static_cast<ULONG_PTR>(Kind::Desktop)+1 || role==static_cast<ULONG_PTR>(Kind::Popup)+1 ||
         role==static_cast<ULONG_PTR>(Kind::Dock)+1 || role==static_cast<ULONG_PTR>(Kind::Island)+1 || role==static_cast<ULONG_PTR>(Kind::DockPreview)+1;
 }
+struct SuppressionFacts {
+    RECT bounds{};
+    bool ownerAvailable = true;
+    bool dockFamily = false;
+    bool configuredGame = false;
+    bool balancedIdle = false;
+    bool protectFullscreen = true;
+    bool hideFullscreen = true;
+};
+
+// Pure visibility decision. The caller observes HWND ownership/geometry and
+// applies the result in the existing root-then-child order.
+inline bool ShouldSuppress(const Entry& entry, const Context& state, const SuppressionFacts& facts) {
+    if (entry.kind == Kind::DockPreview && entry.wanted && entry.previewForeground != state.foreground) return true;
+    if (!facts.ownerAvailable) return true;
+    if (facts.dockFamily) {
+        // Children follow their toolbar root even across a DPI seam.
+        if (entry.owner) return false;
+        if (state.allDisplays || facts.configuredGame) return true;
+        // A passive projector cannot be overridden by an unrelated foreground HWND.
+        if (PassiveFullscreenOn(facts.bounds, state)) return true;
+        return ForegroundFullscreenOn(facts.bounds, state) && (state.exclusive ||
+            entry.dockSummon != DockSummon::Fullscreen || entry.summonedFullscreen != state.foreground);
+    }
+    return (facts.balancedIdle && entry.kind != Kind::Editor) ||
+        (facts.protectFullscreen && DisplayProtected(facts.bounds, state, facts.hideFullscreen));
+}
 inline bool Blocked(HWND window, const Entry& entry, const Context& state, const RECT* proposed = nullptr) {
     if (!enabled || entry.kind == Kind::ExplicitTool) return false;
-    RECT bounds{};
-    if (entry.kind == Kind::DockPreview && entry.wanted && entry.previewForeground != state.foreground)
-        return true;
-    if (entry.owner && (!IsWindow(entry.owner) || Suppressed(entry.owner))) return true;
-    if (entry.owner && TransientPopup(entry.kind) && !IsWindowVisible(entry.owner)) return true;
+    SuppressionFacts facts;
+    facts.ownerAvailable = !entry.owner || (IsWindow(entry.owner) && !Suppressed(entry.owner) &&
+        (!TransientPopup(entry.kind) || IsWindowVisible(entry.owner)));
     const auto* policy = SurfacePolicy(entry);
-    if (policy && policy->kind == Kind::Dock) {
-        // The shell disables general widget hiding. The toolbar still yields
-        // on its own monitor. Children follow the root even across a DPI seam.
-        if (entry.owner) return false;
-        if (state.allDisplays || (state.foreignForeground && configuredGame && configuredGame(state.foreground)))
-            return true;
-        if (proposed) bounds = *proposed;
-        else GetWindowRect(window, &bounds);
-        // A passive projector is not an interactive foreground app; never
-        // permit an edge reveal keyed to an unrelated foreground HWND.
-        if (PassiveFullscreenOn(bounds,state)) return true;
-        const bool fullscreen = std::any_of(state.fullscreen.begin(), state.fullscreen.end(),
-            [&](const RECT& display) { return Intersects(bounds, display); });
-        return fullscreen && (state.exclusive || entry.dockSummon != DockSummon::Fullscreen ||
-                              entry.summonedFullscreen != state.foreground);
+    facts.dockFamily = policy && policy->kind == Kind::Dock;
+    facts.balancedIdle = balancedIdle;
+    facts.protectFullscreen = fullscreenProtection;
+    facts.hideFullscreen = !policy || policy->hideFullscreen;
+    if (facts.ownerAvailable && !(facts.dockFamily && entry.owner)) {
+        if (proposed) facts.bounds = *proposed;
+        else GetWindowRect(window, &facts.bounds);
+        if (!facts.dockFamily && IsRectEmpty(&facts.bounds) && entry.owner) GetWindowRect(entry.owner, &facts.bounds);
+        if (facts.dockFamily && !state.allDisplays && state.foreignForeground && configuredGame)
+            facts.configuredGame = configuredGame(state.foreground);
     }
-    if(proposed)bounds=*proposed;else GetWindowRect(window, &bounds);
-    if (IsRectEmpty(&bounds) && entry.owner) GetWindowRect(entry.owner, &bounds);
-    if (balancedIdle && entry.kind!=Kind::Editor) return true;
-    return Protected(bounds,state,policy?policy->hideFullscreen:true);
+    return ShouldSuppress(entry, state, facts);
 }
 inline void HideCompanions(HWND owner) {
     EnumWindows([](HWND window, LPARAM data) -> BOOL {
@@ -355,8 +173,8 @@ inline void HideCompanions(HWND owner) {
 inline UINT RestackMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.DesktopLevel.v1"); return value; }
 inline UINT PolicyMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.DisplayPolicy.v1"); return value; }
 inline UINT ContentVisibilityMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.ContentVisibility.v1"); return value; }
-inline bool ContentOccluded(HWND window) {
-    if (!enabled || !context.foreignForeground || IsRectEmpty(&context.foregroundBounds)) return false;
+inline bool ContentOccluded(HWND window, const Context& snapshot) {
+    if (!enabled || !snapshot.foreignForeground || IsRectEmpty(&snapshot.foregroundBounds)) return false;
     const auto found = windows.find(window);
     if (found == windows.end()) return false;
     const Entry* entry=&found->second;
@@ -365,14 +183,15 @@ inline bool ContentOccluded(HWND window) {
     }
     if(!ResidentDesktop(*entry))return false;
     RECT bounds{};
-    return GetWindowRect(window, &bounds) && !IsRectEmpty(&bounds) && Covers(context.foregroundBounds, bounds);
+    return GetWindowRect(window, &bounds) && !IsRectEmpty(&bounds) && Covers(snapshot.foregroundBounds, bounds);
 }
+inline bool ContentOccluded(HWND window) { return ContentOccluded(window, context); }
 inline bool ContentVisible(HWND window) {
     return window && IsWindowVisible(window) && !IsIconic(window) && !Suppressed(window) && !ContentOccluded(window);
 }
-inline void Apply(HWND window) {
+inline void Apply(HWND window, const Context& snapshot) {
     const auto found = windows.find(window); if (found == windows.end() || !IsWindow(window)) return;
-    const bool occluded = ContentOccluded(window);
+    const bool occluded = ContentOccluded(window, snapshot);
     if (found->second.contentOccluded != occluded) {
         found->second.contentOccluded = occluded;
         if(occluded)SetPropW(window,lume::window_ids::ContentOccludedProp,reinterpret_cast<HANDLE>(1));
@@ -388,12 +207,12 @@ inline void Apply(HWND window) {
     }
     if (found->second.kind == Kind::Dock && !found->second.owner &&
         found->second.dockSummon == DockSummon::Fullscreen &&
-        (found->second.summonedFullscreen != context.foreground || context.fullscreen.empty() || context.exclusive || context.allDisplays)) {
+        (found->second.summonedFullscreen != snapshot.foreground || snapshot.fullscreen.empty() || snapshot.exclusive || snapshot.allDisplays)) {
         found->second.dockSummon = DockSummon::None;
         found->second.summonedFullscreen = nullptr;
     }
     const Entry previous = found->second;
-    const bool blocked = Blocked(window, previous, context);
+    const bool blocked = Blocked(window, previous, snapshot);
     if (blocked == previous.suppressed && !(Suppressed(window) && !blocked) &&
         !(blocked && IsWindowVisible(window))) return;
     found->second.suppressed = blocked;
@@ -427,19 +246,22 @@ inline void Apply(HWND window) {
     applying = wasApplying;
     if (observer) observer(window, previous.kind, blocked);
 }
-inline void Update(const Context& next) {
+inline void Apply(HWND window) { Apply(window, context); }
+inline void Update(Context next) {
     context = next;
     std::vector<HWND> roots, children;
     for (const auto& pair : windows) (pair.second.owner ? children : roots).push_back(pair.first);
-    for (const auto window : roots) Apply(window);
-    for (const auto window : children) Apply(window);
+    // Share one observation inside this synchronous watcher pass, not across
+    // separate show, summon or configuration decisions.
+    for (const auto window : roots) Apply(window, next);
+    for (const auto window : children) Apply(window, next);
 }
 inline void Refresh() {
     if (!enabled) return;
-    auto next=ReadContext();
+    auto next = ReadContext();
     balancedPolicyIdle=balancedPolicy && balancedPolicy(next);
     balancedIdle=fullscreenProtection && balancedPolicyIdle;
-    Update(next);
+    Update(std::move(next));
 }
 inline void WantVisible(HWND window) {
     const auto i=windows.find(window);if(i==windows.end())return;

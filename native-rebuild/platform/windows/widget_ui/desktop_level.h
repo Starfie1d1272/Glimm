@@ -198,7 +198,7 @@ inline HWND ApplicationCeiling(HWND host) {
         auto& s = *reinterpret_cast<Scan*>(data);
         if (s.desktop && window == s.host) return FALSE;
         if (window == s.host || !IsWindowVisible(window) || IsIconic(window) || InDesktopLayer(window) ||
-            window_layer::DesktopFamily(window) || window_layer::ShellDesktop(window) || NotificationSink(window) ||
+            window_layer::DesktopFamily(window) || desktop_context::ShellDesktop(window) || NotificationSink(window) ||
             (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) return TRUE;
         DWORD cloak = 0; RECT bounds{};
         if (!GetWindowRect(window, &bounds) || IsRectEmpty(&bounds) ||
