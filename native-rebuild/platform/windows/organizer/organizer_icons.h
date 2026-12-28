@@ -39,12 +39,19 @@ public:
     // Input order is load priority. Recent mode retains up to the larger of
     // MaxIconPaths and the current request count. Current paths cannot be evicted.
     bool SetPaths(const std::vector<std::wstring>&,Notify,unsigned pixelSize=64);
+    // Shell/file resource changes invalidate only matching cached paths or
+    // descendants, including in-flight work. Keep current pixels until a
+    // fresh lookup succeeds. Association changes invalidate the entire cache.
+    bool Invalidate(const std::vector<std::wstring>& paths,bool descendants=false);
+    bool InvalidateAll();
     // After an actual rename, discard pixels and in-flight results for both
     // spellings (including cached descendants). The owner then sets new paths.
     void ForgetRenamedPath(const std::wstring& source,const std::wstring& target,bool directory);
     // Explicit owner polling: two delayed recovery batches, then stop until
-    // the wanted paths/DPI change. Successful icons are reused until size or app-list theme changes.
+    // the wanted paths/DPI/resources change. A failed replacement is retried
+    // within the same limit even when the previous bitmap remains visible.
     bool RetryMissing();
+    bool HasPendingRefresh()const;
     std::shared_ptr<const WidgetBitmap> Find(const std::wstring&)const;
     std::size_t CachedPaths()const;
     // Stop pending extraction and callbacks while keeping the bounded completed

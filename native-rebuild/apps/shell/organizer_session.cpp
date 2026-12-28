@@ -565,7 +565,7 @@ struct OrganizerSession::Impl {
         }
         void PlanIconRetry(bool visible){
             const auto hwnd=window.Handle();if(!hwnd)return;
-            if(!visible||!missingIcons||stopping||owner.stopped){
+            if(!visible||(!missingIcons&&!icons.HasPendingRefresh())||stopping||owner.stopped){
                 if(iconRetryArmed)KillTimer(hwnd,IconRetryTimer);
                 iconRetryArmed=false;
                 return;
@@ -1284,17 +1284,19 @@ struct OrganizerSession::Impl {
                 HideNameTip();
                 break;
             }
-            if(message==WM_SETTINGCHANGE){
+            if(message==WM_SETTINGCHANGE||message==WM_THEMECHANGED){
                 RefreshMotionSettings();
+                RefreshIcons();
                 if(reducedMotion&&(view.folding||view.unfold<1.f))Configure();
                 else window.Paint();
                 return {};
             }
             if(message==WM_TIMER&&w==IconRetryTimer){
                 if(!iconRetryArmed)return 0;
-                if(!missingIcons||!window.ContentVisible()){PlanIconRetry(false);return 0;}
+                if((!missingIcons&&!icons.HasPendingRefresh())||!window.ContentVisible()){PlanIconRetry(false);return 0;}
                 // The cache owns the five- and thirty-second cooldowns and
-                // per-path attempt limit. Successful icons are never reloaded.
+                // per-path attempt limit, even for a failed replacement with
+                // the previous bitmap still visible.
                 icons.RetryMissing();
                 if(++iconRetryChecks>=7)PlanIconRetry(false);
                 return 0;
@@ -1703,7 +1705,18 @@ struct OrganizerSession::Impl {
     Impl(HINSTANCE instance,std::string path,Notify notify,std::function<void()> settings,settings::IFileStore* files,OpenTarget open,DragTargets drag,bool automaticDesktop,std::vector<std::wstring> desktopRoots,ShellContextMenu shellContextMenu):
         instance(instance),path(std::move(path)),notify(std::move(notify)),openSettings(std::move(settings)),open(std::move(open)),drag(std::move(drag)),shellContextMenu(std::move(shellContextMenu)),
         store(files?*files:localFiles,PathKey),loaded(store.Load(this->path)),state(std::move(loaded.value)),automaticDesktop(automaticDesktop),
-        desktopSource(instance,[this](auto snapshot){SynchronizeDesktop(std::move(snapshot));},std::move(desktopRoots)){
+        desktopSource(instance,[this](auto snapshot){SynchronizeDesktop(std::move(snapshot));},std::move(desktopRoots),
+            [this](const auto& paths,bool descendants){
+                if(stopped)return;
+                for(auto& [id,entry]:entries){
+                    (void)id;
+                    if(!entry->window.Handle())continue;
+                    // Shell notifications are hints, not verified rename
+                    // identities. Keep visible pixels while they are refreshed.
+                    if(paths.empty())entry->icons.InvalidateAll();
+                    else entry->icons.Invalidate(paths,descendants);
+                }
+            }){
         if(automaticDesktop&&loaded.state==organizer::LoadState::Fresh)state=organizer::DesktopDefaults();
         if(loaded.state==organizer::LoadState::Fresh||loaded.state==organizer::LoadState::Failed)
             for(auto& entry:state.collections)entry.enabled=false;

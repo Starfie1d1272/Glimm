@@ -1,6 +1,7 @@
 #include "apps/shell/organizer_session.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/organizer/organizer_icons.h"
+#include "platform/windows/organizer/desktop_organizer_source.h"
 #include "platform/windows/organizer/organizer_view.h"
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -54,6 +55,24 @@ int main(){
     Link(common/L"Lume.lnk",executable);Link(user/L"Folder link.lnk",user/L"Folder");Link(user/L"Document link.lnk",user/L"report.docx");
     std::ofstream(user/L"Folder"/L"nested.txt")<<"not a desktop entry";
     std::ofstream(fixture/L"outside.mp4")<<"not a desktop entry";
+    {
+        bool updatedItem=false,updatedDirectory=false;
+        DesktopOrganizerSource source(GetModuleHandleW(nullptr),[](auto){},{user.wstring(),common.wstring()},
+            [&](const auto& paths,bool descendants){
+                for(const auto& path:paths){
+                    if(!descendants&&OrganizerPathKey(OrganizerUtf8(path))==OrganizerPathKey(OrganizerUtf8((user/L"photo.png").wstring())))
+                        updatedItem=true;
+                    if(descendants&&OrganizerPathKey(OrganizerUtf8(path))==OrganizerPathKey(OrganizerUtf8(user.wstring())))
+                        updatedDirectory=true;
+                }
+            });
+        Check(source.Start(),"start existing desktop Shell notification receiver for isolated fixture");
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSH,(user/L"photo.png").c_str(),nullptr);
+        Check(Until([&]{return updatedItem;}),"same-path resource replacement reports only the changed item");
+        SHChangeNotify(SHCNE_UPDATEDIR,SHCNF_PATHW|SHCNF_FLUSH,user.c_str(),nullptr);
+        Check(Until([&]{return updatedDirectory;}),"coalesced directory update reports its descendants");
+        source.Stop();
+    }
     Files files;unsigned attention=0;
     {
         shell::OrganizerSession session(GetModuleHandleW(nullptr),"organizer.json",[&](const auto&,bool value){attention+=value?1:0;},[]{},&files,{},{},true,{user.wstring(),common.wstring()});

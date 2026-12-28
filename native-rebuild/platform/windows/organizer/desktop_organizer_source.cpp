@@ -95,12 +95,37 @@ organizer::DesktopSnapshot ReadDesktop(const std::atomic_bool& stop,const std::v
 }
 }
 struct DesktopOrganizerSource::Impl {
-    Impl(HINSTANCE instance,Receive receive,std::vector<std::wstring> roots):instance(instance),receive(std::move(receive)),roots(std::move(roots)){}
+    Impl(HINSTANCE instance,Receive receive,std::vector<std::wstring> roots,IconChanges icons):
+        instance(instance),receive(std::move(receive)),icons(std::move(icons)),roots(std::move(roots)){}
     ~Impl(){Stop();}
+    void NotifyIcons(WPARAM w,LPARAM l){
+        if(!icons||stop)return;
+        std::vector<std::wstring> affected;
+        bool associations=false,descendants=false;
+        {
+            PIDLIST_ABSOLUTE* items=nullptr;LONG event=0;
+            const auto lock=SHChangeNotification_Lock(reinterpret_cast<HANDLE>(w),static_cast<DWORD>(l),&items,&event);
+            if(!lock)return;
+            struct Unlock {HANDLE lock;~Unlock(){SHChangeNotification_Unlock(lock);}} unlock{lock};
+            associations=(event&SHCNE_ASSOCCHANGED)!=0;
+            descendants=(event&(SHCNE_UPDATEDIR|SHCNE_RENAMEFOLDER|SHCNE_MKDIR|SHCNE_RMDIR))!=0;
+            if(!associations&&items){
+                const auto add=[&](PCIDLIST_ABSOLUTE item){
+                    wchar_t path[32768]{};
+                    if(item&&SHGetPathFromIDListEx(item,path,ARRAYSIZE(path),GPFIDL_DEFAULT)&&*path)
+                        affected.emplace_back(path);
+                };
+                add(items[0]);
+                if(event&(SHCNE_RENAMEITEM|SHCNE_RENAMEFOLDER))add(items[1]);
+            }
+        }
+        // Unknown/virtual items do not flush unrelated cached resources.
+        if(associations||!affected.empty())icons(affected,descendants);
+    }
     static LRESULT CALLBACK Procedure(HWND hwnd,UINT message,WPARAM w,LPARAM l){
         auto* self=reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd,GWLP_USERDATA));
         if(message==WM_NCCREATE){self=static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);SetWindowLongPtrW(hwnd,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}
-        if(self&&message==Changed){SetTimer(hwnd,ScanTimer,250,nullptr);return 0;}
+        if(self&&message==Changed){self->NotifyIcons(w,l);SetTimer(hwnd,ScanTimer,250,nullptr);return 0;}
         if(self&&message==WM_TIMER){
             if(w==ScanTimer)KillTimer(hwnd,ScanTimer);
             if(w==ScanTimer||w==ReconcileTimer)self->Request();
@@ -128,11 +153,17 @@ struct DesktopOrganizerSource::Impl {
         }else for(const auto& root:roots){
             PIDLIST_ABSOLUTE pidl=nullptr;SHParseDisplayName(root.c_str(),nullptr,&pidl,0,nullptr);if(pidl)identifiers.push_back(pidl);
         }
-        std::vector<SHChangeNotifyEntry> registrations;for(const auto id:identifiers)registrations.push_back({id,FALSE});
-        if(!registrations.empty())watch=SHChangeNotifyRegister(window,SHCNRF_ShellLevel|SHCNRF_InterruptLevel,
-            SHCNE_CREATE|SHCNE_DELETE|SHCNE_MKDIR|SHCNE_RMDIR|SHCNE_RENAMEITEM|SHCNE_RENAMEFOLDER|SHCNE_UPDATEDIR|SHCNE_ATTRIBUTES,
-            Changed,static_cast<int>(registrations.size()),registrations.data());
-        for(const auto id:identifiers)CoTaskMemFree(id);
+        for(const auto id:identifiers){
+            // Windows requires one registration entry per cookie for reliable
+            // deregistration. Each desktop root keeps its existing scope.
+            SHChangeNotifyEntry registration{id,FALSE};
+            const LONG events=SHCNE_CREATE|SHCNE_DELETE|SHCNE_MKDIR|SHCNE_RMDIR|SHCNE_RENAMEITEM|SHCNE_RENAMEFOLDER|
+                SHCNE_UPDATEDIR|SHCNE_ATTRIBUTES|SHCNE_UPDATEITEM|(watches.empty()?SHCNE_ASSOCCHANGED:0);
+            const auto watch=SHChangeNotifyRegister(window,SHCNRF_ShellLevel|SHCNRF_InterruptLevel|SHCNRF_NewDelivery,
+                events,Changed,1,&registration);
+            if(watch)watches.push_back(watch);
+            CoTaskMemFree(id);
+        }
         stop=false;requested=true;
         try{worker=std::thread([this]{Run();});}catch(...){Stop();return false;}
         if(!SetTimer(window,ReconcileTimer,30000,nullptr)){Stop();return false;}
@@ -150,16 +181,18 @@ struct DesktopOrganizerSource::Impl {
     }
     void Stop(){
         {std::lock_guard lock(mutex);stop=true;}wake.notify_one();if(worker.joinable())worker.join();
-        if(watch){SHChangeNotifyDeregister(watch);watch=0;}
+        for(const auto watch:watches)SHChangeNotifyDeregister(watch);
+        watches.clear();
         if(window){DestroyWindow(window);window=nullptr;}
         latest.reset();requested=false;
     }
-    HINSTANCE instance;Receive receive;HWND window=nullptr;ULONG watch=0;
+    HINSTANCE instance;Receive receive;IconChanges icons;HWND window=nullptr;std::vector<ULONG> watches;
     const std::vector<std::wstring> roots;
     std::atomic_bool stop{true};std::thread worker;std::mutex mutex;std::condition_variable wake;
     bool requested=false;std::optional<organizer::DesktopSnapshot> latest;
 };
-DesktopOrganizerSource::DesktopOrganizerSource(HINSTANCE instance,Receive receive,std::vector<std::wstring> roots):impl_(std::make_unique<Impl>(instance,std::move(receive),std::move(roots))){}
+DesktopOrganizerSource::DesktopOrganizerSource(HINSTANCE instance,Receive receive,std::vector<std::wstring> roots,IconChanges icons):
+    impl_(std::make_unique<Impl>(instance,std::move(receive),std::move(roots),std::move(icons))){}
 DesktopOrganizerSource::~DesktopOrganizerSource()=default;
 bool DesktopOrganizerSource::Start(){return impl_->Start();}
 void DesktopOrganizerSource::Refresh(){if(impl_->window)impl_->Request();}

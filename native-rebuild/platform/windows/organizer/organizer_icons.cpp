@@ -9,7 +9,6 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <string_view>
 #include <thread>
 
 namespace lume::platform::windows {
@@ -19,6 +18,25 @@ bool Local(const std::wstring& path){
     return path.size()>=3&&path.size()<=32767&&
         ((path[0]>=L'A'&&path[0]<=L'Z')||(path[0]>=L'a'&&path[0]<=L'z'))&&
         path[1]==L':'&&(path[2]==L'\\'||path[2]==L'/')&&path.find(L'\0')==std::wstring::npos;
+}
+bool Matches(const std::wstring& path,const std::wstring& root,bool descendants){
+    if(root.empty()||path.size()<root.size())return false;
+    const auto separator=[](wchar_t c){return c==L'\\'||c==L'/';};
+    if(path.size()!=root.size()&&(!descendants||
+       (!separator(root.back())&&!separator(path[root.size()]))))return false;
+    if(CompareStringOrdinal(path.data(),static_cast<int>(root.size()),
+        root.data(),static_cast<int>(root.size()),TRUE)==CSTR_EQUAL)return true;
+    // Local cache keys permit either separator; Shell notifications normally
+    // use backslashes. Match components without locale-dependent folding.
+    std::size_t start=0;
+    for(std::size_t i=0;i<=root.size();++i){
+        if(i<root.size()&&!separator(root[i])&&!separator(path[i]))continue;
+        if(i<root.size()&&(!separator(root[i])||!separator(path[i])))return false;
+        const auto length=static_cast<int>(i-start);
+        if(length&&CompareStringOrdinal(path.data()+start,length,root.data()+start,length,TRUE)!=CSTR_EQUAL)return false;
+        start=i+1;
+    }
+    return true;
 }
 }
 unsigned OrganizerIconPixelsForDpi(unsigned dpi){
@@ -33,6 +51,7 @@ struct OrganizerIconCache::Impl {
         unsigned requestedSize=0;
         ULONGLONG retryAfter=0;
         std::uint64_t used=0;
+        bool refreshNeeded=false;
     };
     Impl(Loader loader,bool keepRecent,std::size_t maxWanted,OrganizerImagePurpose purpose)
         : loader(std::move(loader)),keepRecent(keepRecent),maxWanted(maxWanted),purpose(purpose){}
@@ -60,27 +79,37 @@ struct OrganizerIconCache::Impl {
             attempts.erase(oldest->first);cache.erase(oldest);
         }
     }
-    // Theme-specific app-list assets share the existing cache. Invalidate
-    // only AppsFolder entries, including any request already in flight.
+    // Called under mutex. There is exactly one extracting worker, so a
+    // revision for that job is sufficient; unrelated paths retain their work.
+    template<class Affected>bool InvalidateMatching(const Affected& affected,bool discard){
+        bool refresh=std::any_of(wanted.begin(),wanted.end(),affected);
+        for(auto it=cache.begin();it!=cache.end();){
+            if(!affected(it->first)){++it;continue;}
+            if(discard)it=cache.erase(it);
+            else{it->second.requestedSize=0;it->second.refreshNeeded=false;++it;}
+        }
+        for(auto it=attempts.begin();it!=attempts.end();){
+            if(affected(it->first))it=attempts.erase(it);else ++it;
+        }
+        if(!loading.empty()&&affected(loading))++revision;
+        // Rename's old location must not be loaded again before the owner has
+        // committed the reference change and supplied the new working set.
+        if(discard)queue.erase(std::remove_if(queue.begin(),queue.end(),affected),queue.end());
+        return refresh;
+    }
     bool RefreshTheme(){
         const bool light=ThemeRegistryValue(L"SystemUsesLightTheme",0)!=0;
         if(light==lightTheme)return false;
         lightTheme=light;
-        bool refresh=false;
-        for(auto& [path,entry]:cache)if(IsAppsFolderItem(path)){
-            entry.requestedSize=0;
-            attempts.erase(path);
-            if(wanted.count(path))refresh=true;
-        }
-        if(IsAppsFolderItem(loading)){loadingSize=0;refresh=true;}
-        return refresh;
+        return InvalidateMatching([](const auto& path){return IsAppsFolderItem(path);},false);
     }
     bool SetPaths(const std::vector<std::wstring>& paths,Notify nextNotify,unsigned pixelSize){
         if(!pixelSize||pixelSize>256)return false;
         std::set<std::wstring> nextWanted;
+        std::vector<std::wstring> nextOrder;
         for(const auto& path:paths){
             if(!Local(path)&&!IsDockShellTarget(path)&&!IsAppsFolderItem(path))return false;
-            nextWanted.insert(path);
+            if(nextWanted.insert(path).second)nextOrder.push_back(path);
         }
         // Count unique paths: the Dock often supplies the same executable via
         // pinned, running and launchpad entries. Validate before touching the
@@ -91,8 +120,8 @@ struct OrganizerIconCache::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             RefreshTheme();
-            wanted=std::move(nextWanted);notify=std::move(nextNotify);
-            if(pixelSize!=requestedSize){requestedSize=pixelSize;attempts.clear();}
+            wanted=std::move(nextWanted);wantedOrder=std::move(nextOrder);notify=std::move(nextNotify);
+            if(pixelSize!=requestedSize){requestedSize=pixelSize;attempts.clear();++revision;}
             for(auto it=cache.begin();it!=cache.end();){
                 if(!keepRecent&&!wanted.count(it->first))it=cache.erase(it);
                 else{if(wanted.count(it->first))it->second.used=++useSerial;++it;}
@@ -102,12 +131,11 @@ struct OrganizerIconCache::Impl {
                 if(!wanted.count(it->first)&&(!keepRecent||!cache.count(it->first)))it=attempts.erase(it);else ++it;
             }
             queue.clear();
-            std::set<std::wstring_view> queued;
-            for(const auto& path:paths){
+            for(const auto& path:wantedOrder){
                 const auto found=cache.find(path);
                 if((found==cache.end()||found->second.requestedSize!=requestedSize)&&
-                   !(path==loading&&loadingSize==requestedSize)&&
-                   queued.insert(path).second)queue.push_back(path);
+                   !(path==loading&&loadingSize==requestedSize&&loadingRevision==revision))
+                    queue.push_back(path);
             }
             // The worker changes accepting under this same lock before ending
             // an empty batch. No enqueue can fall between that check and exit.
@@ -130,12 +158,13 @@ struct OrganizerIconCache::Impl {
         OrganizerIconExtractor extractor;
         ++workers;ready.set_value(true);
         for(;;){
-            std::wstring path;unsigned pixelSize=0;
+            std::wstring path;unsigned pixelSize=0;std::uint64_t jobRevision=0;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if(cancelled||queue.empty()){accepting=false;break;}
                 path=std::move(queue.front());queue.pop_front();loading=path;
                 pixelSize=requestedSize;loadingSize=pixelSize;
+                jobRevision=loadingRevision=revision;
                 ++attempts[path];
             }
             std::shared_ptr<const WidgetBitmap> pixels;
@@ -153,10 +182,9 @@ struct OrganizerIconCache::Impl {
             Notify callback;
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                const bool stale=!loadingSize;
                 loading.clear();loadingSize=0;
-                if(stale)continue;
                 if(cancelled){accepting=false;break;}
+                if(jobRevision!=revision)continue;
                 const bool active=wanted.count(path)!=0;
                 if((active||keepRecent)&&pixelSize==requestedSize){
                     // A cold Shell lookup may fail once. Retry only inside this
@@ -165,6 +193,7 @@ struct OrganizerIconCache::Impl {
                     if(!pixels&&active&&attempts[path]%2==1&&attempts[path]<6)queue.push_back(path);
                     else{
                         auto& entry=cache[path];
+                        entry.refreshNeeded=!pixels&&static_cast<bool>(entry.pixels);
                         if(pixels)entry.pixels=std::move(pixels);
                         entry.used=++useSerial;
                         entry.retryAfter=GetTickCount64()+(attempts[path]<=2?5000:30000);
@@ -183,39 +212,41 @@ struct OrganizerIconCache::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             retry=RefreshTheme();
             for(auto& [path,entry]:cache)
-                if(wanted.count(path)&&!entry.pixels&&entry.requestedSize==requestedSize&&attempts[path]<6&&GetTickCount64()>=entry.retryAfter){
+                if(wanted.count(path)&&(!entry.pixels||entry.refreshNeeded)&&entry.requestedSize==requestedSize&&
+                   attempts[path]<6&&GetTickCount64()>=entry.retryAfter){
                     entry.requestedSize=0;retry=true;
                 }
             if(!retry)return true;
-            paths.assign(wanted.begin(),wanted.end());callback=notify;size=requestedSize;
+            paths=wantedOrder;callback=notify;size=requestedSize;
+        }
+        return SetPaths(paths,std::move(callback),size);
+    }
+    template<class Affected>bool Invalidate(const Affected& affected){
+        std::vector<std::wstring> paths;Notify callback;unsigned size=0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if(!InvalidateMatching(affected,false))return true;
+            paths=wantedOrder;callback=notify;size=requestedSize;
         }
         return SetPaths(paths,std::move(callback),size);
     }
     void ForgetRenamedPath(const std::wstring& source,const std::wstring& target,bool directory){
-        const auto belongs=[&](const std::wstring& path,const std::wstring& root){
-            if(root.empty()||path.size()<root.size()||
-               (path.size()!=root.size()&&(!directory||path[root.size()]!=L'\\')))return false;
-            return CompareStringOrdinal(path.data(),static_cast<int>(root.size()),
-                root.data(),static_cast<int>(root.size()),TRUE)==CSTR_EQUAL;
-        };
-        const auto affected=[&](const std::wstring& path){return belongs(path,source)||belongs(path,target);};
         std::lock_guard<std::mutex> lock(mutex);
-        for(auto it=cache.begin();it!=cache.end();){
-            if(affected(it->first))it=cache.erase(it);else ++it;
+        InvalidateMatching([&](const auto& path){return Matches(path,source,directory)||Matches(path,target,directory);},true);
+    }
+    bool HasPendingRefresh()const{
+        std::lock_guard<std::mutex> lock(mutex);
+        for(const auto& [path,entry]:cache){
+            const auto count=attempts.find(path);
+            if(wanted.count(path)&&entry.refreshNeeded&&count!=attempts.end()&&count->second<6)return true;
         }
-        for(auto it=attempts.begin();it!=attempts.end();){
-            if(affected(it->first))it=attempts.erase(it);else ++it;
-        }
-        queue.erase(std::remove_if(queue.begin(),queue.end(),affected),queue.end());
-        // Existing theme refresh already uses loadingSize=0 to reject an
-        // obsolete extraction and let the next SetPaths enqueue it again.
-        if(affected(loading))loadingSize=0;
+        return false;
     }
     void Suspend(){
         cancelled=true;
         if(worker.joinable())worker.join();
         std::lock_guard<std::mutex> lock(mutex);
-        wanted.clear();queue.clear();loading.clear();loadingSize=0;notify={};accepting=false;
+        wanted.clear();wantedOrder.clear();queue.clear();loading.clear();loadingSize=0;notify={};accepting=false;
     }
     void Stop(){
         Suspend();
@@ -230,21 +261,32 @@ struct OrganizerIconCache::Impl {
     mutable std::mutex mutex;bool accepting=false;
     std::atomic_bool cancelled{false};
     std::set<std::wstring> wanted;
+    std::vector<std::wstring> wantedOrder;
     std::map<std::wstring,CachedIcon> cache;
     std::map<std::wstring,unsigned> attempts;
     std::deque<std::wstring> queue;std::wstring loading;
     bool lightTheme=false;
     unsigned requestedSize=64,loadingSize=0;
-    std::uint64_t useSerial=0;
+    std::uint64_t useSerial=0,revision=0,loadingRevision=0;
 };
 OrganizerIconCache::OrganizerIconCache(Loader loader,bool keepRecent,std::size_t maxWanted,OrganizerImagePurpose purpose)
     :impl_(std::make_unique<Impl>(std::move(loader),keepRecent,maxWanted,purpose)){}
 OrganizerIconCache::~OrganizerIconCache()=default;
 bool OrganizerIconCache::SetPaths(const std::vector<std::wstring>& paths,Notify notify,unsigned pixelSize){return impl_->SetPaths(paths,std::move(notify),pixelSize);}
+bool OrganizerIconCache::Invalidate(const std::vector<std::wstring>& paths,bool descendants){
+    if(std::any_of(paths.begin(),paths.end(),[](const auto& path){
+        return !Local(path)&&!IsDockShellTarget(path)&&!IsAppsFolderItem(path);
+    }))return false;
+    return impl_->Invalidate([&](const auto& path){
+        return std::any_of(paths.begin(),paths.end(),[&](const auto& root){return Matches(path,root,descendants);});
+    });
+}
+bool OrganizerIconCache::InvalidateAll(){return impl_->Invalidate([](const auto&){return true;});}
 void OrganizerIconCache::ForgetRenamedPath(const std::wstring& source,const std::wstring& target,bool directory){
     impl_->ForgetRenamedPath(source,target,directory);
 }
 bool OrganizerIconCache::RetryMissing(){return impl_->RetryMissing();}
+bool OrganizerIconCache::HasPendingRefresh()const{return impl_->HasPendingRefresh();}
 std::shared_ptr<const WidgetBitmap> OrganizerIconCache::Find(const std::wstring& path)const{return impl_->Find(path);}
 std::size_t OrganizerIconCache::CachedPaths()const{std::lock_guard<std::mutex> lock(impl_->mutex);return impl_->cache.size();}
 void OrganizerIconCache::Suspend(){impl_->Suspend();}

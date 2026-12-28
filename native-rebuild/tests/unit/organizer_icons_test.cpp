@@ -156,6 +156,88 @@ int main(){
             "in-flight old-DPI extraction cannot overwrite current-DPI pixels");
         Check(calls==2&&notices==1,"discarded old-DPI result is not published or retained");
     }
+    {
+        const auto stale=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff112233}});
+        const auto current=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff334455}});
+        std::atomic_uint loads{0},notices{0};std::atomic_bool hold{true};
+        OrganizerIconCache cache([&](const std::wstring&,const std::atomic_bool& cancelled,unsigned){
+            const auto call=++loads;
+            while(hold&&!cancelled)Sleep(2);
+            return call==1?stale:current;
+        });
+        const auto notify=[&]{++notices;};
+        const std::wstring path=L"C:\\dpi-cycle.png";
+        Check(cache.SetPaths({path},notify,64)&&Until([&]{return loads==1;}),"initial extraction starts");
+        Check(cache.SetPaths({path},notify,88)&&cache.SetPaths({path},notify,64),"request size returns to initial value before extraction completes");
+        hold=false;
+        Check(Until([&]{return cache.Find(path)==current&&OrganizerIconCache::ActiveWorkers()==0;}),"matching numeric size cannot publish obsolete revision");
+        Check(loads==2&&notices==1,"only the final request publishes after DPI cycle");
+    }
+    {
+        const auto old=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff112233}});
+        const auto stale=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff223344}});
+        const auto fresh=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff334455}});
+        const std::wstring child=L"C:\\Folder\\media.png",other=L"C:\\FolderSuffix\\other.png";
+        std::atomic_uint childLoads{0},otherLoads{0},notices{0};
+        std::atomic_bool release{false},holdOther{false},otherEntered{false};
+        OrganizerIconCache cache([&](const std::wstring& path,const std::atomic_bool& cancelled,unsigned){
+            if(path==other){
+                ++otherLoads;otherEntered=true;
+                while(holdOther&&!cancelled)Sleep(2);
+                return fresh;
+            }
+            const auto call=++childLoads;
+            if(call==1)return old;
+            if(call==2){while(!release&&!cancelled)Sleep(2);return stale;}
+            return fresh;
+        },true);
+        const auto notify=[&]{++notices;};
+        Check(cache.SetPaths({child},notify),"prime current thumbnail");
+        Check(Until([&]{return cache.Find(child)==old&&OrganizerIconCache::ActiveWorkers()==0;}),"old visible thumbnail ready");
+        Check(cache.Invalidate({child}),"invalidate replaced resource by exact path");
+        Check(Until([&]{return childLoads==2;}),"outdated replacement in flight");
+        Check(cache.Invalidate({L"c:/folder"},true),"second invalidation matches a case/slash variant and descendants");
+        Check(cache.Find(child)==old,"both invalidations retain visible pixels before publication");
+        release=true;
+        Check(Until([&]{return cache.Find(child)==fresh&&OrganizerIconCache::ActiveWorkers()==0;}),"late obsolete extraction cannot replace the old visible bitmap");
+        Check(childLoads==3&&notices==2,"only the original and current replacement publish");
+        holdOther=true;
+        Check(cache.SetPaths({other,child},notify),"start unrelated visible work");
+        Check(Until([&]{return otherEntered.load();}),"unrelated extraction is in progress");
+        Check(cache.Invalidate({L"C:\\Folder"},true),"invalidate folder again but not a similarly prefixed sibling");
+        holdOther=false;
+        Check(Until([&]{return cache.Find(other)==fresh&&childLoads==4&&OrganizerIconCache::ActiveWorkers()==0;}),"current resource reload and unrelated extraction complete");
+        Check(otherLoads==1,"scoped invalidation never restarts unrelated in-flight work");
+        Check(cache.SetPaths({other},notify)&&cache.Invalidate({child}),"mark inactive tab's retained thumbnail stale");
+        Check(cache.Find(child)==fresh&&childLoads==4,"inactive cache keeps pixels without starting a worker");
+        Check(cache.SetPaths({child,other},notify),"revisit invalidated tab");
+        Check(Until([&]{return childLoads==5&&OrganizerIconCache::ActiveWorkers()==0;}),"inactive stale resource refreshes only when wanted");
+        Check(cache.InvalidateAll(),"explicit icon association invalidation");
+        Check(Until([&]{return childLoads==6&&otherLoads==2&&OrganizerIconCache::ActiveWorkers()==0;}),"association change refreshes all active resources");
+    }
+    {
+        const auto old=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff112233}});
+        const auto fresh=std::make_shared<const WidgetBitmap>(WidgetBitmap{1,1,{0xff334455}});
+        std::atomic_uint calls{0};std::atomic_bool unavailable{false};
+        const std::wstring path=L"C:\\retained.png";
+        OrganizerIconCache cache([&](const std::wstring&,const std::atomic_bool&,unsigned){
+            if(++calls==1)return old;
+            return unavailable?std::shared_ptr<const WidgetBitmap>{}:fresh;
+        });
+        Check(cache.SetPaths({path},{}),"prime replacement-recovery fixture");
+        Check(Until([&]{return cache.Find(path)==old&&OrganizerIconCache::ActiveWorkers()==0;}),"old bitmap ready");
+        unavailable=true;
+        Check(cache.Invalidate({path}),"invalidate current resource");
+        Check(Until([&]{return calls==3&&OrganizerIconCache::ActiveWorkers()==0;}),"two failed replacement attempts finish");
+        Check(cache.Find(path)==old&&cache.HasPendingRefresh(),"old bitmap remains and replacement recovery is visible to owner");
+        Check(cache.RetryMissing(),"poll replacement during cooldown");
+        Check(calls==3,"replacement respects cooldown despite retained pixels");
+        unavailable=false;
+        const auto deadline=GetTickCount64()+6500;
+        while(cache.Find(path)!=fresh&&GetTickCount64()<deadline){Check(cache.RetryMissing(),"poll retained old bitmap for recovery");Sleep(20);}
+        Check(Until([&]{return cache.Find(path)==fresh&&OrganizerIconCache::ActiveWorkers()==0;}),"successful delayed replacement updates retained pixels");
+        Check(calls==4&&!cache.HasPendingRefresh(),"successful replacement ends recovery");
+    }
     std::atomic_uint calls{0},notices{0};
     std::atomic_bool hold{true};
     const auto owner=GetCurrentThreadId();
