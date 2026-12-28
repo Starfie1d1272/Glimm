@@ -134,6 +134,39 @@ void PreferenceTransactionScenario(HINSTANCE instance){
                "restart rolls back a pending transaction before loading either record");
     }
 
+    // Explicit percentage commands use the style's original dimensions, not
+    // the ratio of the last hand-resized or limit-clamped native rectangle.
+    {
+        Files sizes;
+        sizes.values[path]=R"({"version":1,"enabled":true,"locked":false,"material":"frosted-glass","placed":true,"x":70,"y":80,"width":420,"height":280})";
+        sizes.values[lookPath]=R"({"version":1,"style":1,"color":1193046,"customColor":true,"alpha":200})";
+        lume::shell::PerformanceSession session(instance,path,{},[]{},&sizes);
+        Expect(session.Restore()&&session.Running()&&session.Snapshot().width==420&&session.Snapshot().height==280,
+               "opening an existing hand-resized rectangle preserves its size");
+        const auto scale=[&](int percent,int width,int height){
+            const auto cmd=static_cast<PageCommand>(static_cast<int>(PageCommand::PerformanceScaleFirst)+percent-50);
+            const auto reply=session.HandlePage(cmd);
+            lume::widget::Preferences persisted;
+            RECT bounds{};
+            return Saved(reply)&&session.Snapshot().width==width&&session.Snapshot().height==height&&
+                GetWindowRect(session.Handle(),&bounds)&&
+                MulDiv(bounds.right-bounds.left,96,GetDpiForWindow(session.Handle()))==width&&
+                MulDiv(bounds.bottom-bounds.top,96,GetDpiForWindow(session.Handle()))==height&&
+                lume::widget::Decode(sizes.values.at(path),persisted,{400,190,152,152,720,720})&&
+                persisted.width==width&&persisted.height==height&&persisted.frosted&&
+                sizes.values.at(lookPath)==R"({"version":1,"style":1,"color":1193046,"customColor":true,"alpha":200})";
+        };
+        Expect(scale(100,400,190)&&scale(50,320,152)&&scale(100,400,190)&&scale(300,720,342)&&scale(100,400,190),
+               "rectangular percentage changes, limits and persisted bounds do not distort the original shape");
+        Expect(Saved(session.HandlePage(PageCommand::PerformanceStyle3))&&session.Snapshot().width==190&&session.Snapshot().height==190,
+               "square style retains its original fitted dimensions");
+        const auto square=[&](int percent,int expected){
+            const auto cmd=static_cast<PageCommand>(static_cast<int>(PageCommand::PerformanceScaleFirst)+percent-50);
+            return Saved(session.HandlePage(cmd))&&session.Snapshot().width==expected&&session.Snapshot().height==expected;
+        };
+        Expect(square(50,152)&&square(130,247)&&square(100,190)&&square(300,570)&&square(100,190),
+               "square minimum, arbitrary percentage and repeated return to original stay exact");
+    }
     // A target can be claimed after planning, at the actual publication boundary.
     {
         Files raced;

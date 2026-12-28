@@ -175,8 +175,9 @@ struct PerformanceSession::Impl{
         if(command>=ui::PageCommand::PerformanceScaleFirst&&command<=ui::PageCommand::PerformanceScaleLast){
             if(!ReadyForChange())return State(true,false);
             const int percent=widget::MinScalePercent+static_cast<int>(command)-static_cast<int>(ui::PageCommand::PerformanceScaleFirst);
-            const int defaultWidth=PerformanceIsSquare(look.style)?190:Limits.defaultWidth;
-            const auto next=widget::Scaled(prefs,percent,defaultWidth,Limits);
+            const auto original=PerformanceIsSquare(look.style)?widget::SizeBasis{kPerformanceSquare,kPerformanceSquare}:
+                widget::SizeBasis{Limits.defaultWidth,Limits.defaultHeight};
+            const auto next=widget::Scaled(prefs,percent,original,Limits);
             const bool saved=Apply(next);return State(true,saved);
         }
         if(command!=ui::PageCommand::PerformanceEnable&&command!=ui::PageCommand::PerformanceDisable&&

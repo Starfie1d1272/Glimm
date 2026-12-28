@@ -15,10 +15,10 @@ export function syncWidgetSize(root,id,width,defaultWidth,disabled,min=50){
   const value=Math.max(min,widgetSizePercent(width,defaultWidth));
   syncSettingsRange(root,id,value,min,300,'%',disabled);
 }
-export function settingsRange(id,label,value,min,max,unit,disabled,scope,key){
+export function settingsRange(id,label,value,min,max,unit,disabled,scope,key,reapply=false){
   const current=integer(value,min,max)?value:Math.min(max,Math.max(min,100));
   const marker=scope==='dock'?`data-dock-range="${id}"`:scope==='organizer'?'data-organizer-range':'';
-  return `<div class="setting-range" data-setting-range="${id}"><div class="setting-range-head"><label for="${id}">${h(label)}</label><output id="${id}-value" for="${id} ${id}-number">${current}${h(unit)}</output></div><div class="setting-range-controls"><input id="${id}" type="range" ${marker} data-setting-slider data-numeric-scope="${scope}" data-numeric-key="${key}" data-range-unit="${h(unit)}" data-confirmed="${current}" min="${min}" max="${max}" step="1" value="${current}" aria-label="${h(label)}" aria-valuetext="${current}${h(unit)}" style="--range-progress:${(current-min)/(max-min)*100}%" ${disabled?'disabled':''}><div class="setting-range-entry"><input class="setting-number" id="${id}-number" type="number" data-setting-number="${id}" min="${min}" max="${max}" step="1" value="${current}" aria-label="${h(label)}${h(unit)}" ${disabled?'disabled':''}><span aria-hidden="true">${h(unit.trim())}</span></div></div><div class="setting-range-scale" aria-hidden="true"><span>${min}${h(unit)}</span><span>${max}${h(unit)}</span></div></div>`;
+  return `<div class="setting-range" data-setting-range="${id}"><div class="setting-range-head"><label for="${id}">${h(label)}</label><output id="${id}-value" for="${id} ${id}-number">${current}${h(unit)}</output></div><div class="setting-range-controls"><input id="${id}" type="range" ${marker} data-setting-slider data-numeric-scope="${scope}" data-numeric-key="${key}" data-range-unit="${h(unit)}" data-confirmed="${current}"${reapply?' data-reapply':''} min="${min}" max="${max}" step="1" value="${current}" aria-label="${h(label)}" aria-valuetext="${current}${h(unit)}" style="--range-progress:${(current-min)/(max-min)*100}%" ${disabled?'disabled':''}><div class="setting-range-entry"><input class="setting-number" id="${id}-number" type="number" data-setting-number="${id}" min="${min}" max="${max}" step="1" value="${current}" aria-label="${h(label)}${h(unit)}" ${disabled?'disabled':''}><span aria-hidden="true">${h(unit.trim())}</span></div></div><div class="setting-range-scale" aria-hidden="true"><span>${min}${h(unit)}</span><span>${max}${h(unit)}</span></div></div>`;
 }
 function preview(slider,value,includeNumber=true){
   const group=slider.closest('[data-setting-range]'),unit=slider.dataset.rangeUnit||'';
@@ -27,10 +27,16 @@ function preview(slider,value,includeNumber=true){
   const output=group.querySelector('output');if(output)output.textContent=`${value}${unit}`;
   const number=group.querySelector('[data-setting-number]');if(number&&includeNumber)number.value=String(value);
 }
-export function syncSettingsRange(root,id,value,min,max,unit,disabled){
+export function syncSettingsRange(root,id,value,min,max,unit,disabled,reapply=false){
   const slider=root.querySelector(`#${id}`);if(!slider)return;
   const current=integer(value,min,max)?value:100;slider.dataset.confirmed=String(current);
   const group=slider.closest('[data-setting-range]'),number=group.querySelector('[data-setting-number]');
+  slider.toggleAttribute('data-reapply',reapply);
+  if(Number(slider.min)!==min||Number(slider.max)!==max){
+    for(const control of [slider,number])if(control){control.min=String(min);control.max=String(max);}
+    const labels=group.querySelectorAll('.setting-range-scale span');
+    if(labels.length===2){labels[0].textContent=min+unit;labels[1].textContent=max+unit;}
+  }
   const submitted=Number(slider.dataset.submitted);
   const shown=disabled&&slider.dataset.submitted!==undefined&&integer(submitted,min,max)?submitted:current;
   if(!disabled)delete slider.dataset.submitted;
@@ -60,7 +66,7 @@ export function mountSettingsRanges(root,onChange){
     const value=target.valueAsNumber;
     if(!valid(slider,value)){restore(slider);return;}
     preview(slider,value);
-    if(value===Number(slider.dataset.confirmed))return;
+    if(value===Number(slider.dataset.confirmed)&&!slider.hasAttribute('data-reapply'))return;
     slider.dataset.submitted=String(value);onChange(slider.dataset.numericScope,slider.dataset.numericKey,value);
   };
   const change=event=>commit(event.target);

@@ -35,6 +35,35 @@ test('real component controls route selections and number commits through the co
     assert.equal(await delay.inputValue(),'5');
     await delay.fill('3');await delay.press('Tab');
     assert.equal(await last(),'v1|icons|delay|3');
+    // A hand-resized box can still be normalized by explicitly entering
+    // its already displayed percentage, and style changes update both bounds.
+    await page.evaluate(()=>{
+      componentFixture.prepare('performance',true);
+      const current=componentFixture.received.findLast(message=>message.type==='performance-state');
+      componentFixture.receive({...current,width:400,height:280,style:'1'});
+      componentFixture.navigate('performance');
+    });
+    await page.locator('[data-settings-scope="performance"] [data-tab="settings"]').click();
+    const size=page.locator('#performance-size'),sizeNumber=page.locator('#performance-size-number');
+    assert.equal(await size.getAttribute('min'),'80');
+    assert.equal(await sizeNumber.getAttribute('max'),'180');
+    assert.equal(await sizeNumber.inputValue(),'100');
+    await sizeNumber.focus();await sizeNumber.press('Enter');
+    assert.equal(await last(),'v1|performance|scale|100');
+    await page.evaluate(()=>{
+      const current=componentFixture.received.findLast(message=>message.type==='performance-state');
+      componentFixture.receive({...current,width:400,height:190,result:'applied',saved:true});
+    });
+    const confirmed=await page.evaluate(()=>componentFixture.commands.length);
+    await sizeNumber.press('Enter');
+    assert.equal(await page.evaluate(()=>componentFixture.commands.length),confirmed,'a canonical repeat is a no-op');
+    await page.evaluate(()=>{
+      const current=componentFixture.received.findLast(message=>message.type==='performance-state');
+      componentFixture.receive({...current,width:190,height:190,style:'3',result:'snapshot',saved:false});
+    });
+    assert.equal(await size.getAttribute('max'),'300');
+    assert.equal(await sizeNumber.getAttribute('max'),'300');
+    assert.match(await page.locator('[data-setting-range="performance-size"] .setting-range-scale').textContent(),/300%/);
     assert.deepEqual(fixture.report.errors,[]);
     assert.deepEqual(fixture.report.consoleErrors,[]);
   } finally {await fixture.context.close();await harness.close();}
