@@ -87,6 +87,7 @@ struct Worker {
             if(generation!=current){generation=current;display.clear();view.clear();joining.clear();joinStatus.clear();joinDeadline=0;}
             bool full = false;
             const auto& v = job.value;
+            if (job.key == "status") return Json{{"statusOnly",Encode(cc::ReadStatus())}}.dump(-1, ' ', false, Json::error_handler_t::replace);
             if (job.key == "refresh") full = v.is_boolean() && v.get<bool>();
             else if (job.key == "wifi" && v.is_boolean()) cc::SetRadio(true, v.get<bool>());
             else if (job.key == "bluetooth" && v.is_boolean()) cc::SetRadio(false, v.get<bool>());
@@ -199,7 +200,7 @@ struct ControlCenterWindow::Impl : std::enable_shared_from_this<Impl> {
     LayeredSurface surface;
     WidgetMaterialRuntime material;
     std::unique_ptr<todo_ui::Surface> passwordSurface;
-    Json state=Json::object(),bluetoothState=Json::object();
+    Json state=Json::object(),bluetoothState=Json::object(),statusSnapshot=Json::object();
     std::vector<HitTarget> hits;
     std::optional<HitTarget> pressedTarget;
     std::map<std::string,Pending> pending;
@@ -653,8 +654,9 @@ struct ControlCenterWindow::Impl : std::enable_shared_from_this<Impl> {
                 self->Render();
             }}return 0;
         case kState:if(self->workerGeneration&&static_cast<cc::PanelWorker::Generation>(wp)==self->workerGeneration){auto value=Json::parse(self->worker->Take(self->workerGeneration),nullptr,false);if(value.is_object()){
-            self->state=std::move(value);self->fresh=self->haveState=true;self->ReadBluetooth();
-            if(self->shown)self->Render();}if(!self->shown)self->worker->Unbind(std::exchange(self->workerGeneration,0));}return 0;
+            if(value.contains("statusOnly") && value["statusOnly"].is_object()) self->statusSnapshot=std::move(value["statusOnly"]);
+            else {self->state=std::move(value);self->statusSnapshot=self->state;self->fresh=self->haveState=true;self->ReadBluetooth();
+                if(self->shown)self->Render();}}if(!self->shown)self->worker->Unbind(std::exchange(self->workerGeneration,0));}return 0;
         case WM_DPICHANGED:self->Place();self->Render();return 0;
         case WM_CLOSE:self->Close();return 0;
         case WM_DESTROY:if(self->window==hwnd){self->Close();self->window=nullptr;self->closing=true;SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);}return 0;
@@ -690,6 +692,43 @@ bool ControlCenterWindow::Toggle(HINSTANCE instance,HWND owner,RECT anchor,Mater
     if(GetTickCount64()-lastDismiss.load()<350)return true;
     if(impl_&&impl_->window&&impl_->owner==owner&&impl_->look==look){impl_->anchor=anchor;impl_->edge=edge;return impl_->Show();}
     return Create(instance,owner,anchor,look,true,edge);
+}
+TopStatusLabels ControlCenterWindow::RefreshStatus(HINSTANCE instance, HWND owner, Material look) {
+    TopStatusLabels labels;
+    const auto now=GetTickCount64();
+    if (!IsOpen() && impl_ && impl_->workerGeneration && statusReadStarted_ && now-statusReadStarted_>=10000) {
+        impl_->worker->Unbind(std::exchange(impl_->workerGeneration,0));
+        statusReadStarted_=0;
+    }
+    if (!IsOpen() && (!lastStatusRead_ || now-lastStatusRead_>=5000)) {
+        lastStatusRead_=now;
+        if (!impl_ || !impl_->window || impl_->owner!=owner || impl_->look!=look)
+            Create(instance,owner,{},look,false);
+        if (impl_ && impl_->window && !impl_->workerGeneration) {
+            statusReadStarted_=now;
+            bool accepted=false;
+            try {
+                impl_->BindWorker();
+                accepted=impl_->worker->Push(impl_->workerGeneration,{"status",false});
+            } catch (...) {}
+            if (!accepted) {
+                if (impl_->workerGeneration) impl_->worker->Unbind(std::exchange(impl_->workerGeneration,0));
+                statusReadStarted_=0;
+            }
+        }
+    }
+    if (!impl_) return labels;
+    const auto& snapshot=impl_->statusSnapshot;
+    const auto wifi=snapshot.value("wifi",Json::object()), audio=snapshot.value("audio",Json::object()),
+        battery=snapshot.value("battery",Json::object());
+    if (snapshot.value("ethernet",false)) labels.network=L"LAN";
+    else if (wifi.value("connected",false)) labels.network=L"Wi-Fi";
+    else if (wifi.value("on",false)) labels.network=L"Wi-Fi –";
+    if (audio.value("available",false))
+        labels.volume=audio.value("muted",false)?L"🔇":L"♪ "+std::to_wstring(audio.value("volume",0))+L"%";
+    if (battery.value("available",false))
+        labels.battery=(battery.value("charging",false)?L"⚡ ":L"▰ ")+std::to_wstring(battery.value("percent",0))+L"%";
+    return labels;
 }
 void ControlCenterWindow::Close(){if(impl_)impl_->Close();}
 bool ControlCenterWindow::IsOpen()const noexcept{return impl_&&impl_->window&&impl_->shown;}

@@ -37,6 +37,8 @@ struct State {
 // display: selected display (empty picks the first adjustable one).
 // readBrightness=false keeps the cached value (DDC/CI reads are slow).
 State Read(const std::wstring& display, bool readBrightness);
+// Narrow status projection: no radio enumeration, tethering or brightness reads.
+State ReadStatus();
 bool SetRadio(bool wifi, bool on);
 bool SetAirplane(bool on);
 bool SetHotspot(bool on);

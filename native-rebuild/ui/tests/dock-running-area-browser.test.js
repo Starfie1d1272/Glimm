@@ -29,7 +29,7 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
             if(!this.pending)throw new Error('No Dock request is pending');
             const [,,key,value]=this.pending.split('|');this.pending=null;
             if(!fail){
-              if(['showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','replaceTaskbar','reserveWorkArea','summonEnabled','reflection'].includes(key))state[key]=value==='true';
+              if(['showRunning','runningPreview','animation','animateRestore','animateLaunch','animateClose','showStartMenu','launchpadEnabled','replaceTaskbar','reserveWorkArea','topStatusBar','topStatusBarReserve','summonEnabled','reflection'].includes(key))state[key]=value==='true';
               else if(['screen','animationDuration','reflectionRatio','reflectionTransparency'].includes(key))state[key]=Number(value);
               else if(['material','edge','summonMode'].includes(key))state[key]=value;
               else if(key==='summonShortcut')Object.assign(state,{summonShortcutCode:Number(value),summonHotkeyRegistered:!!Number(value)});
@@ -89,6 +89,23 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
           await takeover.click();
           assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|replaceTaskbar|false');
           await page.evaluate(()=>runningAreaFixture.reply());
+          const topBar=page.locator('[data-action="dock-top-status-bar"]');
+          const topReserve=page.locator('[data-action="dock-top-status-bar-reserve"]');
+          assert.equal(await topBar.getAttribute('aria-checked'),'false');
+          assert.ok(await topReserve.isHidden());
+          await topBar.click();
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBar|true');
+          await page.evaluate(()=>runningAreaFixture.reply());
+          assert.equal(await topBar.getAttribute('aria-checked'),'true');
+          assert.equal(await topReserve.getAttribute('aria-checked'),'true');
+          await topReserve.click();
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBarReserve|false');
+          await page.evaluate(()=>runningAreaFixture.reply());
+          assert.equal(await topReserve.getAttribute('aria-checked'),'false');
+          await topBar.click();
+          assert.equal(await page.evaluate(()=>runningAreaFixture.pending),'v1|dock|topStatusBar|false');
+          await page.evaluate(()=>runningAreaFixture.reply());
+          assert.ok(await topReserve.isHidden());
           const reserve=page.locator('[data-action="dock-reserve-work-area"]');
           assert.equal(await reserve.getAttribute('aria-checked'),'false');
           await reserve.click();
@@ -173,8 +190,8 @@ test('Dock running-area switch uses the real page, acknowledgement and saved sta
         const groups=await page.locator('[data-settings-scope="dock"] .settings-group__body').evaluateAll(boxes=>boxes.map(box=>
           [...box.querySelectorAll('[data-action],[data-dock-material],[data-dock-summon-shortcut]')].map(control=>
             control.dataset.action||control.dataset.dockMaterial||'shortcut')));
-        assert.deepEqual(groups,[['liquid-glass','frosted-glass','acrylic','none'],['dock-animation','dock-animateRestore','dock-animateLaunch','dock-animateClose'],['dock-launchpad-enabled'],['dock-show-start-menu','dock-show-running','dock-system-tray','dock-show-notification-area'],
-          ['dock-summon-enabled','shortcut','dock-summon-clear']]);
+        assert.deepEqual(groups,[['liquid-glass','frosted-glass','acrylic','none'],['dock-animation','dock-animateRestore','dock-animateLaunch','dock-animateClose'],['dock-launchpad-enabled'],['dock-show-start-menu','dock-show-running','dock-system-tray','dock-show-notification-area','dock-replace-taskbar','dock-reserve-work-area'],
+          ['dock-top-status-bar','dock-top-status-bar-reserve'],['dock-summon-enabled','shortcut','dock-summon-clear']]);
         const motion=page.locator('[data-action="dock-animation"]');
         const options=page.locator('[data-dock-animation-options]');
         assert.equal(await options.isVisible(),false);
