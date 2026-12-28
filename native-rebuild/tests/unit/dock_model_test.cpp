@@ -69,6 +69,8 @@ int main() {
     }
     Check(lume::ui::ParsePageCommand(L"v1|dock|topStatusBar|true") == lume::ui::PageCommand::DockTopStatusBarOn &&
           lume::ui::ParsePageCommand(L"v1|dock|topStatusBarReserve|false") == lume::ui::PageCommand::DockTopStatusBarReserveOff &&
+          lume::ui::ParsePageCommand(L"v1|dock|topStatusBarAllDisplays|true") == lume::ui::PageCommand::DockTopStatusBarAllDisplaysOn &&
+          lume::ui::ParsePageCommand(L"v1|dock|topStatusBarAutoDedup|false") == lume::ui::PageCommand::DockTopStatusBarAutoDedupOff &&
           lume::ui::ParsePageCommand(L"v1|dock|topStatusBar|1") == lume::ui::PageCommand::Invalid, "top bar bridge accepts explicit booleans");
     Check(Preferences{}.reflectionTransparency == 50, "Dock reflection defaults to half opacity");
     Preferences defaultReflection, savedReflection;

@@ -33,6 +33,8 @@ jobs:
           $selected = $env:GITHUB_REF -eq 'refs/heads/main'
           $shellSelected = $selected
           $installSelected = $selected
+          $performanceSelected = $selected
+          $glassSelected = $selected
           if (!$selected) {
             # Compare the whole push, not just its last commit. Only fetch the
             # previous tip when the shallow checkout is missing it.
@@ -41,6 +43,8 @@ jobs:
               $selected = $true
               $shellSelected = $true
               $installSelected = $true
+              $performanceSelected = $true
+              $glassSelected = $true
             } else {
               git cat-file -e "$before^{commit}" 2>$null
               if ($LASTEXITCODE -ne 0) { git fetch --no-tags --depth=1 origin $before }
@@ -48,18 +52,24 @@ jobs:
                 $selected = $true
                 $shellSelected = $true
                 $installSelected = $true
+                $performanceSelected = $true
+                $glassSelected = $true
               } else {
                 $changed = git diff --name-only $before HEAD
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/dock/|core/dock/|apps/shell/dock_session\.cpp$|platform/windows/control_center/|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_(application_layer|model|interaction)|organizer_model|organizer_session|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)' }).Count -gt 0
-                $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons)/|tests/unit/(taskbar_.*|desktop_icons_.*)_test\.cpp$)' }).Count -gt 0
+                $selected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/dock/|core/dock/|apps/shell/dock_session\.cpp$|platform/windows/control_center/|platform/windows/menu_bar/|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_icon_host|window_layer_policy|dock_(application_layer|model|interaction)|organizer_model|organizer_session|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)' }).Count -gt 0
+                $shellSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons|diagnostics)/|apps/shell/(self_check|diagnostic_operations|taskbar_session)\.cpp$|tests/unit/(taskbar_.*|desktop_icons_.*|diagnostic_report)_test\.cpp$)' }).Count -gt 0
                 $installSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(packaging/|apps/setup-shutdown/|apps/shell/(desktop_application|application_settings_session)\.cpp$|platform/windows/(installer_shutdown\.|product_identity\.h$|application_settings/|shell_activation\.|local_settings_file_store\.)|core/application_settings/|tests/(scripts/glimm-installer-smoke\.ps1$|unit/installer_shutdown_test\.cpp$)))' }).Count -gt 0
+                $performanceSelected = @($changed | Where-Object { $_ -match '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|tests/unit/performance_runtime_test\.cpp$))' }).Count -gt 0
+                $glassSelected = @($changed | Where-Object { $_ -match '^native-rebuild/(platform/windows/(material/|widget_ui/|calendar/|clock/|countdown/|performance/|pomodoro/|weather/|music_desktop_controls\.cpp$)|core/calendar/|apps/shell/(countdown|performance|pomodoro)_session\.cpp$|tests/unit/(calendar_.*|native_calendar_window|material_studio_shader|weather_view|music_desktop_controls)_test\.cpp$|tests/unit/widget_live_ink_probe\.cpp$)' }).Count -gt 0
               }
             }
           }
           "selected=$($selected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "shell_selected=$($shellSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "install_selected=$($installSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "performance_selected=$($performanceSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "glass_selected=$($glassSelected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Install pinned CMake and Ninja
         shell: pwsh
         run: |
@@ -87,6 +97,8 @@ jobs:
           RUN_PREVIEW_FIXTURES: ${{ steps.fixtures.outputs.selected }}
           RUN_SHELL_FIXTURES: ${{ steps.fixtures.outputs.shell_selected }}
           RUN_INSTALL_FIXTURES: ${{ steps.fixtures.outputs.install_selected }}
+          RUN_PERFORMANCE_FIXTURE: ${{ steps.fixtures.outputs.performance_selected }}
+          RUN_GLASS_FIXTURES: ${{ steps.fixtures.outputs.glass_selected }}
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -107,12 +119,22 @@ jobs:
           }
           if ($env:RUN_SHELL_FIXTURES -eq 'true') {
             @'
-          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-desktop-icons-windows-test lume-desktop-icons-runtime-test || exit /b 1
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-taskbar-controller-test lume-taskbar-port-test lume-taskbar-visibility-test lume-taskbar-runtime-test lume-desktop-icons-windows-test lume-desktop-icons-runtime-test lume-diagnostic-report-test || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           if ($env:RUN_INSTALL_FIXTURES -eq 'true') {
             @'
           "%GLIMM_CMAKE%" --build --preset windows-release --target lume-installer-shutdown-test || exit /b 1
+          '@ | Add-Content $build -Encoding ascii
+          }
+          if ($env:RUN_PERFORMANCE_FIXTURE -eq 'true') {
+            @'
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-performance-runtime-test || exit /b 1
+          '@ | Add-Content $build -Encoding ascii
+          }
+          if ($env:RUN_GLASS_FIXTURES -eq 'true') {
+            @'
+          "%GLIMM_CMAKE%" --build --preset windows-release --target lume-material-studio-shader-test lume-native-calendar-window-test lume-calendar-controller-test lume-calendar-preferences-codec-test lume-weather-view-test lume-music-desktop_controls-test lume-widget-live-ink-probe || exit /b 1
           '@ | Add-Content $build -Encoding ascii
           }
           & $build
@@ -151,6 +173,35 @@ jobs:
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
           & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-application-settings-(service|session|file)-test$'
           exit $LASTEXITCODE
+      - name: Capture current top status bar transparency and contrast
+        if: steps.fixtures.outputs.selected == 'true'
+        shell: pwsh
+        run: |
+          $env:LUME_STATUS_BAR_PREVIEW = Join-Path $env:RUNNER_TEMP 'status-bar-preview'
+          New-Item -ItemType Directory -Path $env:LUME_STATUS_BAR_PREVIEW -Force | Out-Null
+          # This step runs only on the disposable GitHub runner. Verify both
+          # actual system preference states and restore the original value.
+          $theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          $original = Get-ItemPropertyValue -Path $theme -Name EnableTransparency -ErrorAction SilentlyContinue
+          try {
+            if (!(Test-Path $theme)) { New-Item -Path $theme -Force | Out-Null }
+            New-ItemProperty -Path $theme -Name EnableTransparency -PropertyType DWord -Value 1 -Force | Out-Null
+            & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview
+            if ($LASTEXITCODE -ne 0) { throw 'Transparent status bar fixture failed' }
+            New-ItemProperty -Path $theme -Name EnableTransparency -PropertyType DWord -Value 0 -Force | Out-Null
+            & ../build-artifacts/native-rebuild/release/lume-dock-application-layer-test.exe --status-preview --opaque
+            if ($LASTEXITCODE -ne 0) { throw 'Opaque status bar fixture failed' }
+          } finally {
+            if ($null -eq $original) { Remove-ItemProperty -Path $theme -Name EnableTransparency -ErrorAction SilentlyContinue }
+            else { New-ItemProperty -Path $theme -Name EnableTransparency -PropertyType DWord -Value $original -Force | Out-Null }
+          }
+      - name: Upload status bar comparisons
+        if: always() && steps.fixtures.outputs.selected == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: status-bar-preview
+          path: ${{ runner.temp }}/status-bar-preview/*.bmp
+          retention-days: 3
       - name: Check organizer drag and drop on an isolated desktop
         if: steps.fixtures.outputs.selected == 'true'
         shell: pwsh
@@ -162,8 +213,45 @@ jobs:
         shell: pwsh
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
-          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime))-test$'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(taskbar-(controller|port|visibility|runtime)|desktop-icons-(windows|runtime)|diagnostic-report)-test$'
           exit $LASTEXITCODE
+      - name: Check native performance runtime sampling
+        if: steps.fixtures.outputs.performance_selected == 'true'
+        shell: pwsh
+        run: |
+          $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-performance-runtime-test$'
+          exit $LASTEXITCODE
+      - name: Verify local glass sample and persisted foreground contracts
+        if: steps.fixtures.outputs.glass_selected == 'true'
+        shell: pwsh
+        run: |
+          $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-(material-studio-shader|calendar-controller|calendar-preferences-codec)-test$'
+          exit $LASTEXITCODE
+      - name: Capture default foreground on contrasting glass
+        if: steps.fixtures.outputs.glass_selected == 'true'
+        shell: pwsh
+        run: |
+          $out = $env:LUME_CALENDAR_PROBE_OUTPUT = Join-Path $env:RUNNER_TEMP 'calendar-ink'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          & ../build-artifacts/native-rebuild/release/lume-native-calendar-window-test.exe --glass-ink
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/tests/unit/lume-weather-view-test.exe --glass-ink $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/tests/unit/lume-music-desktop_controls-test.exe $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ../build-artifacts/native-rebuild/release/lume-widget-live-ink-probe.exe $out
+          exit $LASTEXITCODE
+      - name: Upload glass foreground comparisons
+        if: always() && steps.fixtures.outputs.glass_selected == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: calendar-ink
+          path: |
+            ${{ runner.temp }}/calendar-ink/*.bmp
+            ${{ runner.temp }}/calendar-ink/live-widget-ink.json
+          retention-days: 3
       - name: Stage Windows preview
         shell: pwsh
         run: |

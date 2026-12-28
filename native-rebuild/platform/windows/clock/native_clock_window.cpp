@@ -97,7 +97,7 @@ void NativeClockWindow::Stop() {
         KillTimer(closing,kDragSnapTimer);
         dragging_=false;resize_.reset();
         if(GetCapture()==closing) ReleaseCapture();
-        material_.Detach();
+        material_.Detach();darkInk_=false;
         DestroyWindow(closing);
         window_=nullptr;
     }
@@ -122,7 +122,7 @@ void NativeClockWindow::Suspend() {
     KillTimer(window_,kRefreshTimer);
     window_layer::WantHidden(window_);
     ShowWindow(window_,SW_HIDE);
-    material_.Detach();
+    material_.Detach();darkInk_=false;
     renderer_.reset();
 }
 void NativeClockWindow::Resume() {
@@ -166,7 +166,12 @@ bool NativeClockWindow::Paint() {
     if(!window_ || !renderer_ || suspended_) return false;
     SYSTEMTIME time{}; GetLocalTime(&time);
     ClockBitmap bitmap;
-    const auto look=resize_ ? resize_->preview : appearance_;
+    auto look=resize_ ? resize_->preview : appearance_;
+    if(darkInk_ && lume::material::UsesAutomaticInk(glassScope_) && !look.customColor && material_.State()==WidgetMaterialState::Ready &&
+       (look.material==clock::kMaterialLiquid || look.material==clock::kMaterialFrosted)) {
+        look.customColor=true;
+        look.color=0x19191c;
+    }
     const bool acrylic=look.material==clock::kMaterialAcrylic;
     renderer_->SetGlassScope(glassScope_);
     if(!renderer_->Render(style_,look,time,dpi_,bitmap,true)) return false;
@@ -293,7 +298,7 @@ void NativeClockWindow::EndResize(bool accept) {
 
 void NativeClockWindow::UpdateMaterial(float cornerRadius) {
     if(appearance_.material==clock::kMaterialNone || appearance_.material==clock::kMaterialAcrylic) {
-        if(material_.State()!=WidgetMaterialState::Detached) material_.Detach();
+        if(material_.State()!=WidgetMaterialState::Detached) material_.Detach();darkInk_=false;
         return;
     }
     // The clock repaints every second; the surface only changes with its shape or kind.
@@ -305,7 +310,7 @@ void NativeClockWindow::UpdateMaterial(float cornerRadius) {
     p.lightForeground=1;p.studioScope=glassScope_;p.cornerRadius=cornerRadius;
     BOOL animation=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animation,0);p.reducedMotion=!animation;
     p.contactX=-.62f;p.contactY=-.85f;
-    if(attached) material_.Update(p); else material_.Attach(p);
+    if(attached) material_.Update(p); else {darkInk_=false;material_.Attach(p);}
     attachedMaterial_=appearance_.material;attachedRadius_=cornerRadius;attachedSize_=size_;
 }
 
@@ -423,6 +428,9 @@ LRESULT CALLBACK NativeClockWindow::WindowProc(HWND window,UINT message,WPARAM w
         if(wparam==kRefreshTimer) { KillTimer(window,kRefreshTimer); self->Paint(); self->ArmRefreshTimer(); }
         return 0;
     case WM_TIMECHANGE: self->Paint(); self->ArmRefreshTimer(); return 0;
+    case LumeMaterialInkChangedMessage:
+        if(MaterialInkMessageMatches(window,self->glassScope_,wparam,lparam) && self->darkInk_ != ((wparam&1)!=0)) { self->darkInk_ = (wparam&1)!=0; self->Paint(); }
+        return 0;
     case LumeMaterialStatusChangedMessage: self->Paint(); return 0;
     case LumeAcrylicChangedMessage:
         if(self->appearance_.material==clock::kMaterialAcrylic) self->Paint();

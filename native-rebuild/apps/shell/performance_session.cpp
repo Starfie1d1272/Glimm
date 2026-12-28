@@ -41,11 +41,13 @@ PerformanceLook LoadLook(settings::IFileStore& files,const std::string& path){
         if(found!=json.end()&&found->is_number_integer()&&*found>=low&&*found<=high)out=found->get<int>();
     };
     number("style",1,kPerformanceStyles,look.style);number("color",0,0xffffff,look.color);number("alpha",0,255,look.alpha);
+    look.customColor=look.color!=0xffffff || look.alpha!=255 ||
+        (json.contains("customColor") && json.at("customColor")==true);
     return look;
 }
 bool SaveLook(settings::IFileStore& files,const std::string& path,const PerformanceLook& look){
     if(path.empty())return true;
-    const nlohmann::json json{{"version",1},{"style",look.style},{"color",look.color},{"alpha",look.alpha}};
+    const nlohmann::json json{{"version",1},{"style",look.style},{"color",look.color},{"customColor",look.customColor},{"alpha",look.alpha}};
     const auto pending=path+".tmp";
     if(files.Write(pending,json.dump())&&files.Rename(pending,path))return true;
     files.Remove(pending);return false;
@@ -67,7 +69,7 @@ struct PerformanceSession::Impl{
             [this]{Updated();},
             [this]{if(!stopped&&!applying&&this->notify)this->notify(State(),false);}
         };
-        ports.contentVisibilityChanged=[this](bool visible){monitor.SetActive(visible);};
+        ports.contentVisibilityChanged=[this](bool visible){SyncPerformance(visible);};
         ports.glassScope=lume::platform::windows::glass_scope::Performance;
         ports.menu=[this](HWND owner,POINT point,const widget::Preferences& appearance){
             return LumeWidgetMenu::ShowPerformance(owner,point,look.style,appearance.frosted,appearance.locked,create?L"新建性能":nullptr,appearance.transparent,true,appearance.acrylic);
@@ -81,11 +83,15 @@ struct PerformanceSession::Impl{
         json.pop_back();
         return json+L",\"style\":\""+std::to_wstring(look.style)+L"\",\"color\":\""+widget_session::ColorText(look.color)+L"\"}";
     }
+    void SyncPerformance(bool visible) {
+        monitor.SetDemand(visible ? PerformanceDemand{true,true,!PerformanceIsSquare(look.style),true}
+                                  : PerformanceDemand{});
+    }
     // A look that cannot be saved is not shown either, so what is on screen
     // is what the next start brings.
     bool ApplyLook(const PerformanceLook& next){
         if(!SaveLook(lookFiles,lookPath,next)){error=L"save";return false;}
-        look=next;error.clear();if(window.Handle())window.Paint();return true;
+        look=next;error.clear();SyncPerformance(window.ContentVisible());if(window.Handle())window.Paint();return true;
     }
     std::wstring EditColor(HWND owner){
         if(stopped||applying||!owner||!IsWindow(owner))return State();
@@ -93,7 +99,7 @@ struct PerformanceSession::Impl{
         LumeWidgetColor color{static_cast<BYTE>((look.color>>16)&255),static_cast<BYTE>((look.color>>8)&255),
                               static_cast<BYTE>(look.color&255),static_cast<BYTE>(look.alpha)};
         if(!graphics.Ready()||!LumeWidgetColorPicker::Show(owner,color,RGB(255,255,255))||stopped)return State();
-        auto next=look;next.color=(color.red<<16)|(color.green<<8)|color.blue;next.alpha=color.alpha;
+        auto next=look;next.customColor=true;next.color=(color.red<<16)|(color.green<<8)|color.blue;next.alpha=color.alpha;
         const bool saved=ApplyLook(next);return State(true,saved);
     }
     bool Running()const{return window.Handle()!=nullptr&&monitor.Running();}
@@ -107,6 +113,7 @@ struct PerformanceSession::Impl{
         if(!value.enabled){StopRuntime();return window.Configure(value);}
         if(!window.Configure(value)||!window.Start())return false;
         target=window.Handle();
+        SyncPerformance(window.ContentVisible());
         if(!monitor.Start()){StopRuntime();return false;}
         return true;
     }

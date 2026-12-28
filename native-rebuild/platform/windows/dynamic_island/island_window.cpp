@@ -2812,8 +2812,24 @@ struct IslandWindow::Impl {
     void SyncPerformance() {
         const bool want = preview != nullptr || (hwnd && (CompactPerformance()||ExpandedPerformance()));
         if (want) {
-            performance.SetActive(preview!=nullptr||(window_layer::ContentVisible(hwnd)&&
-                (expanded?(!notificationDetail&&page==IslandPage::Music&&ExpandedPerformance()):(!notice&&CompactPerformance()))));
+            PerformanceDemand demand;
+            if (preview) demand = PerformanceDemand::All();
+            else if (window_layer::ContentVisible(hwnd)) {
+                if (expanded) {
+                    if (!notificationDetail && page == IslandPage::Music && ExpandedPerformance())
+                        demand = {true,true,false,true};
+                } else if (!notice) {
+                    using W=dynamic_island::CompactWidget;
+                    const auto add=[&](W widget) {
+                        demand.cpu |= widget==W::Cpu || widget==W::CpuMemory;
+                        demand.memory |= widget==W::Memory || widget==W::CpuMemory;
+                        demand.network |= widget==W::Network;
+                    };
+                    add(display.leftWidget);
+                    add(display.rightWidget);
+                }
+            }
+            performance.SetDemand(demand);
             // A preview may have started sampling before the HWND existed.
             performanceTarget = hwnd;
             if (!performance.Running()) {

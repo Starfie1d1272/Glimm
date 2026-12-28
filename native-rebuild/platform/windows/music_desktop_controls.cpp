@@ -128,14 +128,14 @@ void Ellipsis(WidgetCanvas& canvas, const std::wstring& text, WidgetRect rect,
         if (low && value[low-1] >= 0xd800 && value[low-1] <= 0xdbff) --low;
         value = value.substr(0, low)+L"\u2026";
     }
-    canvas.Text(value, rect, size, 0xffffff, alpha, bold);
+    canvas.Text(value, rect, size, canvas.defaultInk, alpha, bold);
 }
 
 void Triangle(WidgetCanvas& canvas, float cx, float cy, float width, float height,
               bool left, float alpha) {
     const float w = width-2, h = height-2;
     const float tip = cx+(left ? -w/2 : w/2), base = cx+(left ? w/2 : -w/2);
-    canvas.Polygon({base, cy-h/2, tip, cy, base, cy+h/2}, 0xffffff, alpha, 2);
+    canvas.Polygon({base, cy-h/2, tip, cy, base, cy+h/2}, canvas.defaultInk, alpha, 2);
 }
 
 void DrawTransportIcon(WidgetCanvas& canvas, WidgetRect r,
@@ -143,8 +143,8 @@ void DrawTransportIcon(WidgetCanvas& canvas, WidgetRect r,
     const float alpha = enabled ? 1.f : .3f;
     const float cx = r.x+r.width/2, cy = r.y+r.height/2, scale = r.width/40.f;
     if (index == 1 && playing) {
-        canvas.Rounded({cx-7*scale, cy-10*scale, 5*scale, 20*scale}, 2*scale, 0xffffff, alpha);
-        canvas.Rounded({cx+2*scale, cy-10*scale, 5*scale, 20*scale}, 2*scale, 0xffffff, alpha);
+        canvas.Rounded({cx-7*scale, cy-10*scale, 5*scale, 20*scale}, 2*scale, canvas.defaultInk, alpha);
+        canvas.Rounded({cx+2*scale, cy-10*scale, 5*scale, 20*scale}, 2*scale, canvas.defaultInk, alpha);
     } else if (index == 1) {
         Triangle(canvas, cx+scale, cy, 18*scale, 22*scale, false, alpha);
     } else {
@@ -926,13 +926,13 @@ struct MusicDesktopControls::Impl {
             coverAttempted = true;
         }
         const auto art = layout.artwork;
-        canvas.Rounded(art, 6, 0xffffff, .08f);
+        canvas.Rounded(art, 6, canvas.defaultInk, .08f);
         if (cover) canvas.ImageBitmap(cover, art);
         else {
             const float x = art.x+art.width*.45f, y = art.y+art.height*.28f;
-            canvas.Line(x, y, x, y+art.height*.4f, 0xffffff, .5f, 2);
-            canvas.Line(x, y, x+art.width*.22f, y+art.height*.1f, 0xffffff, .5f, 2);
-            canvas.Rounded({x-8, y+art.height*.35f, 9, 6}, 3, 0xffffff, .5f);
+            canvas.Line(x, y, x, y+art.height*.4f, canvas.defaultInk, .5f, 2);
+            canvas.Line(x, y, x+art.width*.22f, y+art.height*.1f, canvas.defaultInk, .5f, 2);
+            canvas.Rounded({x-8, y+art.height*.35f, 9, 6}, 3, canvas.defaultInk, .5f);
         }
         Ellipsis(canvas, state.title.empty() ? L"\u6682\u65e0\u64ad\u653e" : state.title,
             layout.title, layout.titleSize, 1, true);
@@ -945,20 +945,20 @@ struct MusicDesktopControls::Impl {
         const auto textWidth = std::max(canvas.MeasureText(elapsed, layout.timeSize),
             canvas.MeasureText(remaining, layout.timeSize));
         const float timeSize = layout.timeSize*std::min(1.f, layout.elapsed.width/std::max(1.f, textWidth));
-        canvas.Text(elapsed, layout.elapsed, timeSize, 0xffffff, .72f);
-        canvas.Text(remaining, layout.remaining, timeSize, 0xffffff, .72f, false, WidgetTextAlign::Right);
+        canvas.Text(elapsed, layout.elapsed, timeSize, canvas.defaultInk, .72f);
+        canvas.Text(remaining, layout.remaining, timeSize, canvas.defaultInk, .72f, false, WidgetTextAlign::Right);
         const auto seek = layout.seek;
         const float progress = hasTimeline ? static_cast<float>(position/state.duration) : 0;
-        canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width, 6}, 3, 0xffffff, .34f);
-        if (progress > 0) canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width*progress, 6}, 3, 0xffffff);
-        if (hasTimeline) canvas.Rounded({seek.x+seek.width*progress-5, seek.y+seek.height/2-5, 10, 10}, 5, 0xffffff);
-        if (focus == 3) canvas.Line(seek.x, seek.y+seek.height-1, seek.x+seek.width, seek.y+seek.height-1, 0xffffff);
+        canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width, 6}, 3, canvas.defaultInk, .34f);
+        if (progress > 0) canvas.Rounded({seek.x, seek.y+seek.height/2-3, seek.width*progress, 6}, 3, canvas.defaultInk);
+        if (hasTimeline) canvas.Rounded({seek.x+seek.width*progress-5, seek.y+seek.height/2-5, 10, 10}, 5, canvas.defaultInk);
+        if (focus == 3) canvas.Line(seek.x, seek.y+seek.height-1, seek.x+seek.width, seek.y+seek.height-1, canvas.defaultInk);
         for (int i = 0; i < 3; ++i) {
             const auto& button = layout.buttons[i];
             if (Enabled(i) && (hover == i || pressed == i || focus == i)) {
                 const float highlight = pressed == i ? .18f : .11f;
                 canvas.Rounded({button.x+2, button.y+2, button.width-4, button.height-4},
-                    (button.height-4)/2, 0xffffff, highlight);
+                    (button.height-4)/2, canvas.defaultInk, highlight);
             }
             DrawTransportIcon(canvas, layout.buttons[i], i, state.playing, Enabled(i));
         }

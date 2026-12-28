@@ -252,6 +252,7 @@ struct DockSession::Impl {
     lume::platform::windows::ControlCenterWindow controlCenter;
     TopStatusBar topStatusBar;
     std::optional<window_layer::Context> pendingTopStatus;
+    std::vector<unsigned> statusCoverage;
     lume::platform::windows::ControlCenterWindow::Material ControlCenterLook() const {
         using M = lume::platform::windows::ControlCenterWindow::Material;
         return prefs.transparent ? M::None : prefs.acrylic ? M::Acrylic : prefs.frosted ? M::Frosted : M::Liquid;
@@ -271,7 +272,7 @@ struct DockSession::Impl {
     DockWindowPorts Ports(std::size_t slot) {
         return DockWindowPorts{[this](const dock::Item& item) { return Icon(item); },
             [this,slot](std::size_t index, HWND pressedForeground) {
-                activeSlot=slot; Activate(ResolveDockItem(index), dock_sources::ActivationClick{pressedForeground, GetForegroundWindow()});
+                activeSlot=slot; Activate(ResolveDockItem(index), dock_sources::ActivationClick{pressedForeground, GetForegroundWindow()}, index);
             },
             [this,slot](std::size_t index, POINT point) { activeSlot=slot; DockMenu(ResolveDockItem(index), point); },
             [this,slot](std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
@@ -349,6 +350,7 @@ struct DockSession::Impl {
         controlCenter.Close();
         pendingTopStatus.reset();
         topStatusBar.Stop();
+        statusCoverage.clear();
         EndSummon();
         for (auto& window : docks) window->Stop();
         projected.clear();
@@ -633,7 +635,7 @@ struct DockSession::Impl {
             {"showNotificationArea", prefs.showNotificationArea},
             {"mirrorTaskbarPins", prefs.mirrorTaskbarPins}, {"hiddenTaskbarPinsCount", prefs.hiddenTaskbarPins.size()},
             {"replaceTaskbar",prefs.replaceTaskbar}, {"reserveWorkArea",prefs.reserveWorkArea},
-            {"topStatusBar",prefs.topStatusBar}, {"topStatusBarReserve",prefs.topStatusBarReserve}, {"topStatusBarRunning",topStatusBar.Running()}, {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
+            {"topStatusBar",prefs.topStatusBar}, {"topStatusBarReserve",prefs.topStatusBarReserve}, {"topStatusBarAllDisplays",prefs.topStatusBarAllDisplays},{"topStatusBarAutoDedup",prefs.topStatusBarAutoDedup},{"topStatusBarRunning",topStatusBar.Running()}, {"summonEnabled",prefs.summonEnabled}, {"summonShortcutCode",prefs.summonShortcutCode},
             {"summonMode",dock::SummonModeName(prefs.summonMode)},
             {"summonHotkeyRegistered",summonHotkeyRegistered},
             {"launchpadScale",prefs.launchpadScale},{"launchpadIconScale",prefs.launchpadIconScale},
@@ -899,7 +901,17 @@ struct DockSession::Impl {
             error = "runtime";
             return FinishLayout(false);
         }
-        SyncTopStatusBar(desired);
+        SyncTopStatusBar(prefs.topStatusBarAllDisplays ? screens : std::vector<DisplayMonitor>{screens[Primary(screens)-1]});
+        std::vector<unsigned> coverage;
+        for (const auto& display:desired) {
+            unsigned controls=0;
+            if (prefs.topStatusBarAutoDedup) {
+                if (topStatusBar.Covers(display,TopStatusBar::Action::Controls)) controls|=1;
+                if (topStatusBar.Covers(display,TopStatusBar::Action::Tray)) controls|=2;
+            }
+            coverage.push_back(controls);
+        }
+        const bool coverageChanged=coverage!=statusCoverage;
         const bool moved = desired != projected;
         auto running = dock_sources::RunningApps();
         const bool managerOpen = managerVisible && managerVisible();
@@ -916,10 +928,11 @@ struct DockSession::Impl {
         // Explorer can hide one of the two layered Dock windows while
         // restarting its desktop host. Keep refreshing in that state so the
         // Dock re-shows and restacks instead of waiting for a process restart.
-        if (!force && !moved && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
+        if (!force && !moved && !coverageChanged && SameItems(next, items) && std::all_of(docks.begin(), docks.begin() + projected.size(),
                 [](const auto& window) { return window->LayersVisible(); }))
             return FinishLayout(true, inventoryChanged);
         items = std::move(next);
+        statusCoverage=std::move(coverage);
         if (moved) {
             EndSummon();
             controlCenter.Close(); collectionPopup.Hide(); launchpad.Hide();
@@ -934,13 +947,21 @@ struct DockSession::Impl {
         look.reserveWorkArea = prefs.reserveWorkArea && !options.verification;
         for (std::size_t slot = 0; slot < projected.size(); ++slot) {
             look.monitor = projected[slot];
-            if (!docks[slot]->Show(items, look)) {
+            auto visible=items;
+            if (statusCoverage[slot]) {
+                visible.erase(std::remove_if(visible.begin(),visible.end(),[&](const auto& item) {
+                    return (item.kind==dock::Kind::SystemTray&&(statusCoverage[slot]&1)) ||
+                           (item.kind==dock::Kind::NotificationArea&&(statusCoverage[slot]&2));
+                }),visible.end());
+                if (!visible.empty()&&visible.back().kind==dock::Kind::Separator) visible.pop_back();
+            }
+            if (!docks[slot]->Show(visible, look)) {
                 diag::Log("dock", "window show or paint failed, slot=" + std::to_string(slot));
                 error = "runtime"; return FinishLayout(false);
             }
         }
         UpdateIcons();
-        if (prefs.controlCenter && !prefs.topStatusBar) controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
+        if (prefs.controlCenter && !topStatusBar.Covers(projected[activeSlot],TopStatusBar::Action::Controls) && !controlCenter.IsOpen()) controlCenter.Prewarm(instance, ActiveDock().Handle(), ControlCenterLook());
         return FinishLayout(true, inventoryChanged);
     }
     bool FullscreenEdgeOptIn() const { return prefs.summonMode == dock::SummonMode::EdgeFullscreen; }
@@ -1623,23 +1644,30 @@ struct DockSession::Impl {
                         // Native language settings are the safe initial
                         // entry; do not inject Win+Space and cycle layouts.
                         ShellExecuteW(owner,L"open",L"ms-settings:regionlanguage",nullptr,nullptr,SW_SHOWNORMAL);
-                    } else ShellExecuteW(owner,L"open",L"ms-settings:dateandtime",nullptr,nullptr,SW_SHOWNORMAL);
+                    } else {
+                        const wchar_t* page=L"ms-settings:dateandtime";
+                        if(action==TopStatusBar::Action::Network)page=L"ms-settings:network-status";
+                        if(action==TopStatusBar::Action::Volume)page=L"ms-settings:sound";
+                        if(action==TopStatusBar::Action::Battery)page=L"ms-settings:powersleep";
+                        ShellExecuteW(owner,L"open",page,nullptr,nullptr,SW_SHOWNORMAL);
+                    }
                 }
             },[this](HWND owner) {
                 return options.verification?TopStatusLabels{}:controlCenter.RefreshStatus(instance,owner,ControlCenterLook());
             });
         if (!running) diag::Log("dock","top status bar unavailable");
     }
-    void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}) {
+    void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}, std::size_t displayed = DockWindow::None) {
+        if (displayed==DockWindow::None) displayed=index;
         if (index >= items.size()) return;
         const auto item = items[index];
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
         switch (item.kind) {
         case dock::Kind::Collection: ShowCollection(item.path.substr(11)); return;
-        case dock::Kind::NotificationArea: OpenNotificationArea(index); return;
+        case dock::Kind::NotificationArea: OpenNotificationArea(displayed); return;
         case dock::Kind::SystemTray: {
             launchpad.Hide();
-            auto anchor = ActiveDock().IconBounds(index);
+            auto anchor = ActiveDock().IconBounds(displayed);
             const auto bounds = ActiveDock().ScreenBounds();
             if (dock::Vertical(prefs.edge)) { anchor.left = bounds.left; anchor.right = bounds.right; }
             else { anchor.top = bounds.top; anchor.bottom = bounds.bottom; }
@@ -2426,6 +2454,10 @@ struct DockSession::Impl {
             case PageCommand::DockTopStatusBarOff: next.topStatusBar = false; break;
             case PageCommand::DockTopStatusBarReserveOn: next.topStatusBarReserve = true; break;
             case PageCommand::DockTopStatusBarReserveOff: next.topStatusBarReserve = false; break;
+            case PageCommand::DockTopStatusBarAllDisplaysOn: next.topStatusBarAllDisplays = true; break;
+            case PageCommand::DockTopStatusBarAllDisplaysOff: next.topStatusBarAllDisplays = false; break;
+            case PageCommand::DockTopStatusBarAutoDedupOn: next.topStatusBarAutoDedup = true; break;
+            case PageCommand::DockTopStatusBarAutoDedupOff: next.topStatusBarAutoDedup = false; break;
             case PageCommand::DockSummonEnable: next.summonEnabled = true; break;
             case PageCommand::DockSummonDisable: next.summonEnabled = false; break;
             case PageCommand::DockSummonShortcutMode: next.summonMode = dock::SummonMode::Shortcut; break;
