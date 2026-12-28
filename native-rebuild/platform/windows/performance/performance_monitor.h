@@ -1,5 +1,6 @@
 #pragma once
 #include "core/performance/performance_metrics.h"
+#include "platform/windows/performance/performance_demand.h"
 #include <functional>
 #include <memory>
 #include <optional>
@@ -15,8 +16,11 @@ public:
     PerformanceMonitor(const PerformanceMonitor&) = delete;
     PerformanceMonitor& operator=(const PerformanceMonitor&) = delete;
     bool Start();
-    // Stops sampling while the owning surface has no visible consumer.
+    // Legacy consumers request all counters while visible.
     void SetActive(bool active);
+    // Empty demand suspends this consumer. Start defaults to all counters
+    // unless the owner selected a narrower set before starting the monitor.
+    void SetDemand(PerformanceDemand demand);
     void Stop();
     bool Running() const;
     std::optional<performance::Snapshot> Latest() const;
