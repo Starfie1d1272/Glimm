@@ -425,7 +425,7 @@ struct TopStatusBar::Impl {
             (reserve && effects && !bar->appBar.Registered()))) bar->QueuePosition();
     }
     void Observe(const window_layer::Context& context) {
-        HWND visible=nullptr;
+        HWND visible=nullptr;bool primaryChanged=false;
         for (const auto& bar:bars) {
             // Reuse the shell's existing foreground observer; no second hook.
             const bool hide=context.allDisplays ||
@@ -433,6 +433,10 @@ struct TopStatusBar::Impl {
                 window_layer::ToolbarFullscreenOn(bar->monitor.bounds,context);
             if (hide!=bar->hidden) {
                 bar->hidden=hide;
+                if(bar->monitor.primary){
+                    primaryChanged=true;
+                    if(hide){if(trayStatus)trayStatus(false);trayIcons.clear();bar->regionReady=false;}
+                }
                 if (hide) { bar->pressed.reset();ShowWindow(bar->window,SW_HIDE);bar->appBar.Reset(); }
                 else if (bar->Position()) ShowWindow(bar->window,SW_SHOWNOACTIVATE);
             }
@@ -443,7 +447,7 @@ struct TopStatusBar::Impl {
             timer=visible;
             if (timer) { SetTimer(timer,StatusTimer,1000,nullptr); ReadStatus(); }
             else {if(trayStatus)trayStatus(false);trayIcons.clear();}
-        }
+        }else if(primaryChanged&&timer)ReadStatus();
     }
     bool Apply(HINSTANCE instance,const std::vector<DisplayMonitor>& screens,bool useReserve,bool systemEffects,
                Activate a, Status s,TrayStatus t,TrayActivate click) {

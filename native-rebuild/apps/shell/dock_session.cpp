@@ -886,7 +886,7 @@ struct DockSession::Impl {
     bool Refresh(bool force = false) {
         if (!ready) return false;
         if (gameIdle && !force && !summoned) {nativeTrayFallback->store(false);return true;}
-        if(nativeTrayFallback->exchange(false)&&options.revealNativeTray)options.revealNativeTray();
+        if(nativeTrayFallback->exchange(false)&&options.revealNativeTray){promotedTray.CancelActivation();options.revealNativeTray();}
         bool inventoryChanged = false;
         const auto now = GetTickCount64();
         if (force || now - checkedScreens >= 1000) {
@@ -1640,9 +1640,11 @@ struct DockSession::Impl {
                     launchpad.Hide();
                     controlCenter.Toggle(instance,owner,anchor,ControlCenterLook(),dock::Edge::Top);
                 } else if (action==TopStatusBar::Action::NativeTray) {
+                    promotedTray.CancelActivation();
                     launchpad.Hide();controlCenter.Close();
                     if(options.revealNativeTray)options.revealNativeTray();
                 } else if (action==TopStatusBar::Action::Tray) {
+                    promotedTray.CancelActivation();
                     launchpad.Hide();controlCenter.Close();
                     RequestNotificationArea({(anchor.left+anchor.right)/2,anchor.bottom+MulDiv(6,GetDpiForWindow(owner),96)},
                         control_center::TrayPlacement::Below,MonitorFromWindow(owner,MONITOR_DEFAULTTONULL));

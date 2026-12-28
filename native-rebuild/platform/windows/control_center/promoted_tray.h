@@ -10,8 +10,8 @@ struct PromotedTrayIcon {
     std::wstring id,name;
     std::shared_ptr<const WidgetBitmap> artwork;
     bool operator==(const PromotedTrayIcon& other)const {
-        return id==other.id&&name==other.name&&artwork&&other.artwork&&
-            artwork->width==other.artwork->width&&artwork->height==other.artwork->height&&artwork->pixels==other.artwork->pixels;
+        return id==other.id&&name==other.name&&(artwork==other.artwork||(artwork&&other.artwork&&
+            artwork->width==other.artwork->width&&artwork->height==other.artwork->height&&artwork->pixels==other.artwork->pixels));
     }
 };
 struct PromotedTraySnapshot {
@@ -28,6 +28,7 @@ public:
     PromotedTrayBridge& operator=(const PromotedTrayBridge&)=delete;
     PromotedTraySnapshot Poll(bool active);
     bool Activate(const std::wstring& id,bool contextMenu);
+    void CancelActivation();
 private:
     struct State;
     std::shared_ptr<State> state_;

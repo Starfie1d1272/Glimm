@@ -484,10 +484,10 @@ int Scenario(bool toolbarOnly) {
         const auto secondArtwork=std::make_shared<WidgetBitmap>(WidgetBitmap{1,1,{0xff993366}});
         std::vector<control_center::PromotedTrayIcon> trayRows{{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};
         std::vector<std::pair<std::wstring,bool>> trayClicks;
-        bool acceptTray=true;
+        bool acceptTray=true,trayDemand=false;
         Check(status.Apply(GetModuleHandleW(nullptr),{left,right},true,false,
               [&](TopStatusBar::Action action,HWND,RECT){++clicks;if(action==TopStatusBar::Action::NativeTray)++nativeReveals;},{},
-              [&](bool active){return control_center::PromotedTraySnapshot{active?trayRows:std::vector<control_center::PromotedTrayIcon>{},false};},
+              [&](bool active){trayDemand=active;return control_center::PromotedTraySnapshot{active?trayRows:std::vector<control_center::PromotedTrayIcon>{},false};},
               [&](const std::wstring& id,bool context){trayClicks.emplace_back(id,context);return acceptTray;}),
               "create optional native top status bars with isolated tray icon source");
         status.Observe({});
@@ -551,13 +551,23 @@ int Scenario(bool toolbarOnly) {
         Check(GetWindowRgn(bar,region)!=ERROR&&PtInRegion(region,hit.x,hit.y),
               "shrinking the Island restores controls immediately");
         island_layout::Release(island);DestroyWindow(island);
-        DeleteObject(region);
+        trayRows={{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};SendMessageW(bar,WM_TIMER,1,0);
+        Check(trayDemand&&status.Covers(left,TopStatusBar::Action::PromotedTray),"fixture restores promoted projection before fullscreen");
         window_layer::Context full;full.fullscreen.push_back(left.bounds);
         status.Observe(full);
         Check(!IsWindowVisible(bar)&&IsWindowVisible(other)&&!status.Covers(left,TopStatusBar::Action::Tray)&&
-              status.Covers(right,TopStatusBar::Action::Tray),"fullscreen hides only the covered display's bar and restores its Dock fallback");
-        status.Observe({});
-        Check(IsWindowVisible(bar)&&IsWindowVisible(other),"top bars return after fullscreen");
+              status.Covers(right,TopStatusBar::Action::Tray)&&!trayDemand,"fullscreen hides only the covered display and immediately cancels primary tray demand");
+        trayRows.clear();status.Observe({});
+        Check(IsWindowVisible(bar)&&IsWindowVisible(other)&&trayDemand&&!status.Covers(left,TopStatusBar::Action::PromotedTray)&&
+            GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,firstTray.x,firstTray.y),"primary restore with empty source cannot display a stale native icon");
+        trayRows={{L"fixture-a",L"first fixture",firstArtwork},{L"fixture-b",L"second fixture",secondArtwork}};SendMessageW(bar,WM_TIMER,1,0);
+        Check(status.Covers(left,TopStatusBar::Action::PromotedTray),"restore projection before both displays hide");
+        window_layer::Context all;all.allDisplays=true;status.Observe(all);
+        Check(!IsWindowVisible(bar)&&!IsWindowVisible(other)&&!trayDemand,"all-hidden cancels native tray demand");
+        trayRows.clear();status.Observe({});
+        Check(IsWindowVisible(bar)&&IsWindowVisible(other)&&!status.Covers(left,TopStatusBar::Action::PromotedTray)&&
+            GetWindowRgn(bar,region)!=ERROR&&!PtInRegion(region,firstTray.x,firstTray.y),"all-hidden restore clears stale native region even without label change");
+        DeleteObject(region);
         status.Stop();
         Check(!status.Running()&&!IsWindow(bar)&&!IsWindow(other),"disabling releases both native HWNDs");
         Check(status.Apply(GetModuleHandleW(nullptr),{left},true,false,{},{}),"select primary status display");

@@ -238,18 +238,18 @@ bool ActivateNative(const std::wstring& identity,bool contextMenu,const std::fun
         if(FAILED(Shell_NotifyIconGetRect(&nativeId,&nativeNow))||!EqualRect(&nativeNow,&live)||!active())return false;
         // Use the actual native provider, not an app launch or guessed owner
         // callback. Unsupported access stays available through native reveal.
-        if(contextMenu){ComPtr<IUIAutomationElement3> menu;return SUCCEEDED(peer.As(&menu))&&SUCCEEDED(menu->ShowContextMenu());}
+        if(contextMenu){ComPtr<IUIAutomationElement3> menu;return SUCCEEDED(peer.As(&menu))&&active()&&SUCCEEDED(menu->ShowContextMenu());}
         ComPtr<IUIAutomationInvokePattern> invoke;
-        return SUCCEEDED(peer->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(&invoke)))&&invoke&&SUCCEEDED(invoke->Invoke());
+        return SUCCEEDED(peer->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(&invoke)))&&invoke&&active()&&SUCCEEDED(invoke->Invoke());
     }
     return false;
 }
 }
 struct PromotedTrayBridge::State:std::enable_shared_from_this<State>{
-    struct Action{std::wstring id;bool menu=false;};
+    struct Action{std::wstring id;bool menu=false;std::uint64_t request=0;};
     std::mutex mutex;std::vector<PromotedTrayIcon> icons;
     bool active=false,busy=false,reveal=false;std::uint64_t generation=0;
-    ULONGLONG next=0,earliest=0;std::optional<Action> pending;
+    ULONGLONG next=0,earliest=0,requestDeadline=0;std::uint64_t requestEpoch=0;std::optional<Action> pending;
     std::optional<std::uint64_t> registryStamp;
     Key key;HANDLE changed=nullptr;
     ~State(){StopWatch();if(changed)CloseHandle(changed);}
@@ -262,6 +262,7 @@ struct PromotedTrayBridge::State:std::enable_shared_from_this<State>{
         }
     }
     void StopWatch(){if(key.handle){RegCloseKey(key.handle);key.handle=nullptr;}if(changed)ResetEvent(changed);}
+    void Cancel(){++requestEpoch;requestDeadline=0;pending.reset();reveal=false;}
     void Launch(std::optional<Action> action,bool periodic=false){
         busy=true;const auto version=generation;const auto oldStamp=registryStamp;auto self=shared_from_this();
         try{std::thread([self,version,oldStamp,periodic,action=std::move(action)]()mutable{
@@ -270,7 +271,11 @@ struct PromotedTrayBridge::State:std::enable_shared_from_this<State>{
                 const auto stillActive=[&]{std::lock_guard lock(self->mutex);return self->active&&self->generation==version;};
                 if(!stillActive()){std::lock_guard lock(self->mutex);self->busy=false;return;}
                 try{
-                    if(action)invoked=ActivateNative(action->id,action->menu,stillActive);
+                    if(action){
+                        const auto current=[&]{std::lock_guard lock(self->mutex);return self->active&&self->generation==version&&
+                            action->request==self->requestEpoch&&GetTickCount64()<self->requestDeadline;};
+                        if(current())invoked=ActivateNative(action->id,action->menu,current);
+                    }
                     else{
                         auto rows=ReadRecords();const auto value=RegistryStamp(rows);
                         // Changes to hidden or historical registry entries
@@ -281,13 +286,13 @@ struct PromotedTrayBridge::State:std::enable_shared_from_this<State>{
                 }catch(...){}
                 std::lock_guard lock(self->mutex);
                 if(self->active&&self->generation==version){
-                    if(action){if(!invoked)self->reveal=true;}
+                    if(action){if(action->request==self->requestEpoch){self->requestDeadline=0;if(!invoked)self->reveal=true;}}
                     else if(stamp){self->registryStamp=stamp;if(self->icons!=nextIcons)self->icons=std::move(nextIcons);}
                     if(self->pending){action=std::exchange(self->pending,std::nullopt);continue;}
                 }
                 self->busy=false;return;
             }
-        }).detach();}catch(...){busy=false;if(action)reveal=true;}
+        }).detach();}catch(...){busy=false;if(requestDeadline){requestDeadline=0;reveal=true;}}
     }
 };
 PromotedTrayBridge::PromotedTrayBridge():state_(std::make_shared<State>()){}
@@ -295,11 +300,12 @@ PromotedTrayBridge::~PromotedTrayBridge(){Poll(false);}
 PromotedTraySnapshot PromotedTrayBridge::Poll(bool active){
     auto& s=*state_;std::lock_guard lock(s.mutex);
     if(active!=s.active){
-        s.active=active;++s.generation;s.pending.reset();s.icons.clear();s.reveal=false;s.registryStamp.reset();s.next=s.earliest=0;
+        s.active=active;++s.generation;s.Cancel();s.icons.clear();s.registryStamp.reset();s.next=s.earliest=0;
         if(active)s.Watch();else s.StopWatch();
     }
     if(!active)return {};
     const auto now=GetTickCount64();
+    if(s.requestDeadline&&now>=s.requestDeadline){s.Cancel();s.reveal=true;}
     const bool changed=s.changed&&WaitForSingleObject(s.changed,0)==WAIT_OBJECT_0;
     if(!s.busy&&now>=s.earliest&&(changed||now>=s.next)){
         const bool periodic=now>=s.next;
@@ -309,10 +315,12 @@ PromotedTraySnapshot PromotedTrayBridge::Poll(bool active){
 }
 bool PromotedTrayBridge::Activate(const std::wstring& id,bool menu){
     auto& s=*state_;std::lock_guard lock(s.mutex);
-    if(!s.active||std::none_of(s.icons.begin(),s.icons.end(),[&](const auto& i){return i.id==id;}))return false;
-    State::Action action{id,menu};
-    if(s.busy){if(s.pending)return false;s.pending=std::move(action);}
+    if(!s.active||s.requestDeadline||std::none_of(s.icons.begin(),s.icons.end(),[&](const auto& i){return i.id==id;})){s.Cancel();return false;}
+    s.reveal=false;s.requestDeadline=GetTickCount64()+2000;
+    State::Action action{id,menu,++s.requestEpoch};
+    if(s.busy)s.pending=std::move(action);
     else s.Launch(std::move(action));
     return true;
 }
+void PromotedTrayBridge::CancelActivation(){auto& s=*state_;std::lock_guard lock(s.mutex);s.Cancel();}
 }
