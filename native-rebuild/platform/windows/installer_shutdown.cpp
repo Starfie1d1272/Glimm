@@ -172,6 +172,40 @@ bool GlimmExecutable(const fs::path& image) {
     }
     return false;
 }
+bool SafePayloadDestination(const fs::path& directory) {
+    // Only inspect names written by the installer. Personal data and other
+    // user-owned files in an existing Glimm directory are left alone.
+    const auto check = [](const fs::path& path, bool isDirectory) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const auto error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        }
+        return !(attributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == isDirectory;
+    };
+    for (const auto* name : {L"Glimm.exe", L"LumeIconHost.exe", L"LumeGlass.dll", L"LumeGlass.NOTICE",
+            L"WebView2Loader.dll", L"WebView2-LICENSE.txt", L"WebView2-NOTICE.txt", L"LumeMinimizeHost64.exe",
+            L"LumeMinimizeHost32.exe", L"LumeMinimizeHook64.dll", L"LumeMinimizeHook32.dll", L"LumeMinimize.NOTICE.md",
+            L"LumeMinimize.SOURCES.md", L"import-lume-preferences.ps1", L"LICENSE", L"THIRD-PARTY.md",
+            L"WidgetUI-LICENSE.txt", L"WidgetUI-SOURCES.md", L"START-HERE.txt", L"unins000.exe", L"unins000.dat"})
+        if (!check(directory / name, false)) return false;
+    for (const auto* name : {L"ui", L"licenses", L"taskbar-runtime"}) {
+        const auto path = directory / name;
+        if (!check(path, true)) return false;
+        std::error_code error;
+        if (!fs::exists(path, error)) { if (error) return false; continue; }
+        fs::recursive_directory_iterator iterator(path,error), end;
+        for (; !error && iterator != end; iterator.increment(error)) {
+            const auto attributes = GetFileAttributesW(iterator->path().c_str());
+            // Reject before incrementing: never follow a junction inside the
+            // destination tree even on filesystems that expose it as a directory.
+            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        }
+        if (error) return false;
+    }
+    return true;
+}
 bool PortablePreview(const fs::path& directory) {
     std::ifstream marker(directory / L"START-HERE.txt", std::ios::binary);
     char contents[2048]{};
@@ -206,6 +240,7 @@ InstallDirectoryCheck CheckGlimmInstallDirectory(const fs::path& requested) {
         if (first != fs::directory_iterator{} &&
             (!GlimmExecutable(directory / L"Glimm.exe") ||
              (registration != PathRegistration::Valid && !PortablePreview(directory)))) return Result::InvalidDirectory;
+        if (!SafePayloadDestination(directory)) return Result::InvalidDirectory;
     }
     fs::path data;
     const auto profile = ReadRegisteredPath(L"DataDirectory", data);

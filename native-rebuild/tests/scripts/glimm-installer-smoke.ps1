@@ -110,6 +110,25 @@ try {
         throw 'Legacy notification bookkeeping was not replaced with Glimm identity.'
     }
     Assert-Payload
+    # A real installed root is owned, but its payload subtrees must not redirect
+    # setup into an unrelated directory.
+    $ui = Join-Path $program 'ui'
+    $heldUi = Join-Path $root 'held-ui'
+    $outsideUi = Join-Path $root 'outside-ui'
+    New-Item -ItemType Directory -Path $outsideUi | Out-Null
+    $outsideSentinel = Join-Path $outsideUi 'index.html'
+    Set-Content -LiteralPath $outsideSentinel -Value 'unrelated UI sentinel'
+    $outsideHash = (Get-FileHash -LiteralPath $outsideSentinel).Hash
+    Move-Item -LiteralPath $ui -Destination $heldUi
+    try {
+        New-Item -ItemType Junction -Path $ui -Target $outsideUi | Out-Null
+        Invoke-Setup -ExpectedExit 7 -LogName 'nested-ui-junction.log'
+        if ((Get-FileHash -LiteralPath $outsideSentinel).Hash -ne $outsideHash) { throw 'Setup followed a nested UI junction.' }
+    } finally {
+        if (Test-Path -LiteralPath $ui) { [IO.Directory]::Delete($ui) }
+        Move-Item -LiteralPath $heldUi -Destination $ui
+    }
+    Assert-Payload
     if ((Get-ItemProperty -LiteralPath $productKey).DataDirectory -ne $profile) {
         throw 'Existing profile path was not preserved.'
     }
