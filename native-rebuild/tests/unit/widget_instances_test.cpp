@@ -108,8 +108,18 @@ int main() {
         Expect(reply && Has(*reply, L"\"instance\":1,\"instances\":1}"), "there is no second widget to select any more");
 
         // The freed slot starts over from the defaults.
+        const auto neighbor = std::filesystem::u8path(second.u8string() + ".notes");
+        const auto foreignDirectory = std::filesystem::u8path(second.u8string() + ".archive");
+        const auto temporary = std::filesystem::u8path(second.u8string() + ".bak.tmp");
+        std::ofstream(neighbor) << "user's notes";
+        std::filesystem::create_directory(foreignDirectory);
+        std::ofstream(foreignDirectory / "keep.txt") << "unrelated file";
+        std::ofstream(temporary) << "stale write";
         forgotten.clear();
         f.group.Create();
+        Expect(std::filesystem::is_regular_file(neighbor) && std::filesystem::is_regular_file(foreignDirectory / "keep.txt"),
+               "reusing a slot preserves unrelated same-prefix files and directories");
+        Expect(!std::filesystem::exists(temporary), "reusing a slot removes a known stale write");
         Expect(forgotten.size() == 1 && forgotten[0] == scope::ForInstance(scope::Almanac, 1), "reusing a slot forgets its glass settings too");
         Pump();
         reply = f.group.HandlePage(Instance(2));
@@ -287,12 +297,14 @@ int main() {
         reply = clocks.HandlePage(PageCommand::ClockDisable, clocks.Handle());
         Expect(reply && Has(*reply, L"\"instance\":1,\"instances\":1}") && !clocks->Running() && clocks.Selected().Running(),
                "closing the first time widget leaves only the enabled second in the settings count");
+        Expect(clocks.AnyRunning(&ClockSession::Running) && clocks.HasWindow(), "an extra widget alone keeps its service alive");
         reply = clocks.HandlePage(PageCommand::ClockEnable, clocks.Handle());
         Expect(reply && Has(*reply, L"\"instance\":2,\"instances\":2}") && clocks->Running(),
                "the first time widget can be enabled again while the second remains selected");
         reply = clocks.HandlePage(PageCommand::ClockDisable, clocks.Selected().Handle());
         Expect(reply && Has(*reply, L"\"instance\":1,\"instances\":1}") && clocks->Running(), "closing the second time widget leaves the first running");
         clocks.Shutdown();
+        Expect(!clocks.AnyRunning(&ClockSession::Running) && !clocks.HasWindow(), "shut down slots do not keep the service alive");
     }
     std::filesystem::remove_all(root, error);
     CoUninitialize();
