@@ -66,7 +66,7 @@ add_test(NAME lume-music-model-test COMMAND lume-music-model-test)
 
 add_executable(lume-music-preferences-test music_preferences_test.cpp
   ../../platform/windows/local_settings_file_store.cpp)
-target_link_libraries(lume-music-preferences-test PRIVATE lume-music-preferences)
+target_link_libraries(lume-music-preferences-test PRIVATE lume-music-preferences lume-core)
 target_compile_definitions(lume-music-preferences-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MINGW)
   target_link_options(lume-music-preferences-test PRIVATE -static)
