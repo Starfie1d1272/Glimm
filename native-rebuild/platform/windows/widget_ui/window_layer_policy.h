@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <functional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lume::platform::windows::window_layer {
@@ -46,10 +47,8 @@ inline thread_local std::function<HWND()> applicationCeiling;
 inline thread_local std::function<bool()> desktopForeground;
 // Injection seam for isolated tests; production uses the shared desktop observation.
 inline thread_local std::function<Context()> contextReader;
-inline Context ReadContext() { return contextReader ? contextReader() : desktop_context::Read(); }
-inline Context ResampleContext() {
-    desktop_context::Invalidate();
-    return ReadContext();
+inline Context ReadContext() {
+    return contextReader ? desktop_context::WithRevision(contextReader()) : desktop_context::Read();
 }
 enum class DockSummon { None, Normal, Fullscreen };
 struct Entry {
@@ -175,8 +174,8 @@ inline void HideCompanions(HWND owner) {
 inline UINT RestackMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.DesktopLevel.v1"); return value; }
 inline UINT PolicyMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.DisplayPolicy.v1"); return value; }
 inline UINT ContentVisibilityMessage() { static const UINT value = RegisterWindowMessageW(L"Lume.ContentVisibility.v1"); return value; }
-inline bool ContentOccluded(HWND window) {
-    if (!enabled || !context.foreignForeground || IsRectEmpty(&context.foregroundBounds)) return false;
+inline bool ContentOccluded(HWND window, const Context& snapshot) {
+    if (!enabled || !snapshot.foreignForeground || IsRectEmpty(&snapshot.foregroundBounds)) return false;
     const auto found = windows.find(window);
     if (found == windows.end()) return false;
     const Entry* entry=&found->second;
@@ -185,14 +184,15 @@ inline bool ContentOccluded(HWND window) {
     }
     if(!ResidentDesktop(*entry))return false;
     RECT bounds{};
-    return GetWindowRect(window, &bounds) && !IsRectEmpty(&bounds) && Covers(context.foregroundBounds, bounds);
+    return GetWindowRect(window, &bounds) && !IsRectEmpty(&bounds) && Covers(snapshot.foregroundBounds, bounds);
 }
+inline bool ContentOccluded(HWND window) { return ContentOccluded(window, context); }
 inline bool ContentVisible(HWND window) {
     return window && IsWindowVisible(window) && !IsIconic(window) && !Suppressed(window) && !ContentOccluded(window);
 }
-inline void Apply(HWND window) {
+inline void Apply(HWND window, const Context& snapshot) {
     const auto found = windows.find(window); if (found == windows.end() || !IsWindow(window)) return;
-    const bool occluded = ContentOccluded(window);
+    const bool occluded = ContentOccluded(window, snapshot);
     if (found->second.contentOccluded != occluded) {
         found->second.contentOccluded = occluded;
         if(occluded)SetPropW(window,lume::window_ids::ContentOccludedProp,reinterpret_cast<HANDLE>(1));
@@ -208,12 +208,12 @@ inline void Apply(HWND window) {
     }
     if (found->second.kind == Kind::Dock && !found->second.owner &&
         found->second.dockSummon == DockSummon::Fullscreen &&
-        (found->second.summonedFullscreen != context.foreground || context.fullscreen.empty() || context.exclusive || context.allDisplays)) {
+        (found->second.summonedFullscreen != snapshot.foreground || snapshot.fullscreen.empty() || snapshot.exclusive || snapshot.allDisplays)) {
         found->second.dockSummon = DockSummon::None;
         found->second.summonedFullscreen = nullptr;
     }
     const Entry previous = found->second;
-    const bool blocked = Blocked(window, previous, context);
+    const bool blocked = Blocked(window, previous, snapshot);
     if (blocked == previous.suppressed && !(Suppressed(window) && !blocked) &&
         !(blocked && IsWindowVisible(window))) return;
     found->second.suppressed = blocked;
@@ -247,19 +247,22 @@ inline void Apply(HWND window) {
     applying = wasApplying;
     if (observer) observer(window, previous.kind, blocked);
 }
-inline void Update(const Context& next) {
+inline void Apply(HWND window) { Apply(window, context); }
+inline void Update(Context next) {
     context = next;
     std::vector<HWND> roots, children;
     for (const auto& pair : windows) (pair.second.owner ? children : roots).push_back(pair.first);
-    for (const auto window : roots) Apply(window);
-    for (const auto window : children) Apply(window);
+    // Share one observation inside this synchronous watcher pass, not across
+    // separate show, summon or configuration decisions.
+    for (const auto window : roots) Apply(window, next);
+    for (const auto window : children) Apply(window, next);
 }
 inline void Refresh() {
     if (!enabled) return;
-    auto next = ResampleContext();
+    auto next = ReadContext();
     balancedPolicyIdle=balancedPolicy && balancedPolicy(next);
     balancedIdle=fullscreenProtection && balancedPolicyIdle;
-    Update(next);
+    Update(std::move(next));
 }
 inline void WantVisible(HWND window) {
     const auto i=windows.find(window);if(i==windows.end())return;
@@ -273,7 +276,6 @@ inline void Start(bool protectFullscreen = true) {
     Refresh();
 }
 inline void Stop() {
-    desktop_context::Invalidate();
     enabled = false;
     fullscreenProtection = true;
     configuredGame={}; balancedPolicy={}; balancedIdle=false; balancedPolicyIdle=false; Update({}); observer = {}; desktopForeground = {};

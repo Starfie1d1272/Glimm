@@ -182,12 +182,10 @@ inline std::vector<RECT> CapturePassiveFullscreen(HWND foreground, const std::ve
     return scan.result;
 }
 
-inline DesktopContext Capture(HWND foreground) {
+inline DesktopContext Capture(HWND foreground, QUERY_USER_NOTIFICATION_STATE state) {
     DesktopContext result;
     result.foreground = foreground;
     auto displays = MonitorBounds();
-    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (FAILED(SHQueryUserNotificationState(&state))) state = QUNS_ACCEPTS_NOTIFICATIONS;
     DWORD pid = 0; GetWindowThreadProcessId(foreground, &pid);
     const bool application = foreground && IsWindowVisible(foreground) && !IsIconic(foreground) &&
         pid && pid != GetCurrentProcessId() && !ShellDesktop(foreground);
@@ -216,41 +214,18 @@ inline DesktopContext Capture(HWND foreground) {
     return result;
 }
 
-class Observation {
-public:
-    template<typename Reader>
-    const DesktopContext& Read(HWND foreground, const RECT& bounds, ULONGLONG now, Reader&& read) {
-        // Coalesce synchronous window-family/show bursts, not entire timer
-        // periods. A changed foreground or frame always needs a fresh sample.
-        constexpr ULONGLONG MaxReuseMs = 16;
-        if (valid_ && current_.foreground == foreground && EqualRect(&bounds_, &bounds) &&
-            now - observedAt_ < MaxReuseMs) return current_;
-        const auto revision = current_.revision + 1;
-        current_ = read(foreground);
-        current_.revision = revision;
-        observedAt_ = now;
-        bounds_ = bounds;
-        valid_ = true;
-        return current_;
-    }
-    void Invalidate() { valid_ = false; }
-
-private:
-    DesktopContext current_;
-    RECT bounds_{};
-    ULONGLONG observedAt_ = 0;
-    bool valid_ = false;
-};
-
-// The shell watcher and its windows share this observation on the UI thread.
-// Do not publish a reference to mutable observation storage to callers.
-inline thread_local Observation observation;
-inline DesktopContext Read() {
-    const HWND foreground = GetForegroundWindow();
-    RECT bounds{};
-    if (foreground) GetWindowRect(foreground, &bounds);
-    return observation.Read(foreground, bounds, GetTickCount64(), &Capture);
+inline DesktopContext WithRevision(DesktopContext snapshot) {
+    static thread_local std::uint64_t revision = 0;
+    snapshot.revision = ++revision;
+    return snapshot;
 }
-inline void Invalidate() { observation.Invalidate(); }
+inline DesktopContext Read() {
+    // Foreground style, exclusive state and passive projector visibility can
+    // all change without any change to the foreground HWND or its bounds.
+    const HWND foreground = GetForegroundWindow();
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (FAILED(SHQueryUserNotificationState(&state))) state = QUNS_ACCEPTS_NOTIFICATIONS;
+    return WithRevision(Capture(foreground, state));
+}
 
 } // namespace lume::platform::windows::desktop_context

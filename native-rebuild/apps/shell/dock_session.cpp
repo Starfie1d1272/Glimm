@@ -1093,7 +1093,7 @@ struct DockSession::Impl {
         if (PointerButtonPressed()) { CancelEdgeSummon(); return; }
         // Re-read the foreground outside the low-level hook, including after
         // dwell. A queued request may have started in a different application.
-        const auto front = window_layer::ResampleContext();
+        const auto front = window_layer::ReadContext();
         const auto& display = projected[slot];
         const bool fullscreen = FullscreenOnDisplay(front, slot);
         if (front.exclusive || window_layer::PassiveFullscreenOn(display.bounds,front) || (front.foreignForeground && options.configuredGame && options.configuredGame(front.foreground)) ||

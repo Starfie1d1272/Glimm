@@ -576,10 +576,7 @@ private:
     static constexpr UINT_PTR SweepTimer = 1, SettleTimer = 2, DesktopTimer = 3, PolicyTimer = 4;
     static constexpr UINT PolicyMessage = WM_APP + 0x7d1;
     static void CALLBACK Location(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG, DWORD, DWORD) {
-        if (!current_ || object != OBJID_WINDOW || window != GetForegroundWindow()) return;
-        // A same-HWND fullscreen transition can precede the queued refresh.
-        desktop_context::Invalidate();
-        if (!current_->policyPending_)
+        if (current_ && !current_->policyPending_ && object == OBJID_WINDOW && window == GetForegroundWindow())
             current_->policyPending_=PostMessageW(current_->window_, PolicyMessage, 0, 0)!=FALSE;
     }
     // While the desktop is in front, Explorer raises it again without a new
@@ -610,7 +607,6 @@ private:
         if (GetAncestor(window, GA_PARENT) != GetDesktopWindow()) return;
         wchar_t name[16]{};
         if (!GetClassNameW(window, name, 16) || (wcscmp(name, L"WorkerW") && wcscmp(name, L"Progman"))) return;
-        desktop_context::Invalidate();
         if (IsDesktopInteractionForeground(GetForegroundWindow(), Host())) {
             window_layer::Refresh();
             RequestAll(true);
@@ -620,7 +616,6 @@ private:
     static void CALLBACK FolderShow(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG child, DWORD, DWORD) {
         if (!current_ || current_->folderRestackPending_ || !detail::FolderShowCandidate(event, window, object, child) ||
             !detail::ExplorerFolderProcess(window, ShellProcess())) return;
-        desktop_context::Invalidate();
         current_->folderRestackPending_ = true;
         // Reuse the queued policy refresh so bursts only issue one restack.
         if (!current_->policyPending_)
@@ -678,9 +673,7 @@ private:
             }
             return 0;
         }
-        if (message == WM_DISPLAYCHANGE) desktop_context::Invalidate();
         if (message == self->taskbarCreated_ && self->taskbarCreated_) {
-            desktop_context::Invalidate();
             self->Hook(); self->Sweep(); return 0;
         }
         if (message == WM_TIMER && w == DesktopTimer) {

@@ -23,37 +23,6 @@ HRESULT WINAPI PeekAttribute(HWND,DWORD attribute,LPCVOID value,DWORD bytes){
     if(value&&bytes==sizeof(BOOL))peekValue=*static_cast<const BOOL*>(value);
     return failPeekAttribute?E_FAIL:S_OK;
 }
-void DesktopObservationScenario() {
-    Observation source;
-    int samples = 0;
-    const auto capture = [&](HWND foreground) {
-        ++samples;
-        DesktopContext result;
-        result.foreground = foreground;
-        if (samples > 2) result.passiveFullscreen.push_back({0, 0, 800, 600});
-        return result;
-    };
-    const HWND first = reinterpret_cast<HWND>(static_cast<UINT_PTR>(1));
-    const HWND second = reinterpret_cast<HWND>(static_cast<UINT_PTR>(2));
-    const RECT windowed{50, 50, 700, 500}, expanded{0, 0, 800, 600};
-    const auto initial = source.Read(first, windowed, 100, capture);
-    const auto reused = source.Read(first, windowed, 101, capture);
-    Check(samples == 1 && initial.revision != 0 && reused.revision == initial.revision,
-          "one capture serves a same-foreground window family");
-    const auto resized = source.Read(first, expanded, 102, capture);
-    Check(samples == 2 && resized.revision > reused.revision, "same-HWND frame change resamples immediately");
-    const auto switched = source.Read(second, expanded, 103, capture);
-    Check(samples == 3 && switched.foreground == second && switched.revision > resized.revision &&
-          switched.passiveFullscreen.size() == 1 && initial.passiveFullscreen.empty(),
-          "foreground transition advances the revision and does not mutate prior observations");
-    source.Invalidate();
-    const auto invalidated = source.Read(second, expanded, 104, capture);
-    Check(samples == 4 && invalidated.revision > switched.revision,
-          "watcher invalidation resamples even on an unchanged foreground");
-    const auto expired = source.Read(second, expanded, 120, capture);
-    Check(samples == 5 && expired.revision > invalidated.revision,
-          "passive changes without a foreground event cannot leave an indefinitely stale observation");
-}
 void BalancedGames(){
     using namespace window_layer;
     HWND widget=Make(L"LumeBalancedGameTest",{60,60,230,200});
@@ -310,11 +279,37 @@ void PassiveFullscreenLiveScenario(const wchar_t* desktopName){
         Pump();Check(!protectedDisplay(),"production scan excludes background fullscreen behind a covering ordinary app");
         SetWindowPos(manager,HWND_TOP,r.left+20,r.top+20,width/4,height/4,SWP_NOACTIVATE);
         Pump();Check(protectedDisplay(),"production scan restores passive fullscreen after covering window shrinks");
+        // Exercise the production Dock HWND show gate without waiting on a
+        // watcher timer. Only the passive projector changes; the foreground
+        // handle and rectangle stay the same on both transitions.
+        const auto dock=Make(L"GlimmPassiveLiveDock",
+            {r.left+width/4,r.bottom-64,r.right-width/4,r.bottom-16},WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,nullptr,WS_POPUP);
+        contextReader=[&]{return desktop_context::Capture(manager,QUNS_ACCEPTS_NOTIFICATIONS);};
+        Check(Register(dock,Kind::Dock),"register passive projector Dock root");
+        Start(false);
+        const auto protectedBefore=context;
+        RECT before{};
+        GetWindowRect(manager,&before);
+        const auto showDock=[&]{SetWindowPos(dock,nullptr,0,0,0,0,restack|SWP_NOZORDER);};
+
         SendMessageW(projector,ProjectorMaximize,0,0);
-        Pump();Check(!protectedDisplay(),"production scan excludes ordinary maximized external app");
-        SendMessageW(projector,ProjectorRestore,0,0);Pump();
-        Check(protectedDisplay(),"production scan recognizes restored external borderless presentation");
-        DestroyWindow(helper);DestroyWindow(manager);
+        showDock();
+        const auto windowed=context;
+        Check(IsWindowVisible(dock)&&!Suppressed(dock)&&!ToolbarFullscreenOn(r,windowed)&&
+              windowed.revision>protectedBefore.revision,
+              "live Dock show is allowed immediately after passive projection ends");
+
+        ShowWindow(dock,SW_HIDE);
+        SendMessageW(projector,ProjectorRestore,0,0);
+        showDock();
+        RECT after{};
+        GetWindowRect(manager,&after);
+        Check(!IsWindowVisible(dock)&&Suppressed(dock)&&ToolbarFullscreenOn(r,context)&&
+              context.revision>windowed.revision&&context.foreground==windowed.foreground&&EqualRect(&before,&after),
+              "live Dock show yields immediately to restored projection with unchanged foreground geometry");
+
+        Stop();contextReader={};
+        DestroyWindow(dock);DestroyWindow(helper);DestroyWindow(manager);
         PostMessageW(projector,WM_CLOSE,0,0);
     }
     if(WaitForSingleObject(child.hProcess,5000)!=WAIT_OBJECT_0){
@@ -873,7 +868,6 @@ void ImmediateRestackScenario(){
 }
 int main(int argc,char** argv){
     if(argc==2&&std::string(argv[1])=="--passive-projector")return ExternalProjector();
-    DesktopObservationScenario();
     wchar_t name[80]{};swprintf_s(name,L"LumeLayerPolicy-%lu",GetCurrentProcessId());
     HDESK desktop=CreateDesktopW(name,nullptr,nullptr,0,GENERIC_ALL,nullptr);
     if(!desktop)return 2;
