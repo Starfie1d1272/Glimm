@@ -550,6 +550,8 @@ std::vector<dock::ProgramWindow> ProgramWindowsFor(const std::string& executable
 std::vector<dock::ProgramWindow> ProgramWindows() { return ProgramWindowsFor({}); }
 
 namespace {
+struct ActivationHandoff { HWND window = nullptr, popup = nullptr; ULONGLONG at = 0; };
+thread_local ActivationHandoff lastHandoff;
 bool IsForegroundTarget(HWND window, HWND target) {
     const HWND foreground = GetForegroundWindow();
     return foreground && !IsIconic(window) && !IsIconic(target) &&
@@ -595,34 +597,57 @@ ActivationResult BringForward(HWND window, bool animateActivation = false) {
     // the actual foreground window (or its owned active popup) confirms it.
     if (IsWindow(target) && !IsHungAppWindow(target))
         requested = (SetForegroundWindow(target) != FALSE) || requested;
-    if (IsWindow(window) && IsWindow(target) && IsForegroundTarget(window, target))
-        return ActivationResult::Confirmed;
+    const bool confirmed = IsWindow(window) && IsWindow(target) && IsForegroundTarget(window, target);
+    // A mouse-down may have been queued while the handoff was in progress.
+    // It must not count as a new request to minimize the incoming window.
+    if (confirmed || requested) lastHandoff = {window, target, GetTickCount64()};
+    if (confirmed) return ActivationResult::Confirmed;
     return requested ? ActivationResult::Requested : ActivationResult::Denied;
 }
 }  // namespace
+
+HWND MinimizeCandidate(HWND foreground, std::optional<DWORD> pressedAt) {
+    if (!foreground || !IsWindowVisible(foreground) || !IsWindowEnabled(foreground) ||
+        IsIconic(foreground) || GetPropW(foreground, window_ids::AnimationOwnerProperty)) return nullptr;
+    if (pressedAt && (foreground == lastHandoff.window || foreground == lastHandoff.popup)) {
+        const auto now = GetTickCount64();
+        if (now - lastHandoff.at <= static_cast<DWORD>(now) - *pressedAt) return nullptr;
+    }
+    return foreground;
+}
 
 ActivationResult FocusWindow(std::uint64_t handle) {
     const auto window = reinterpret_cast<HWND>(handle);
     return IsWindow(window) ? BringForward(window) : ActivationResult::NotFound;
 }
 
-ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation) {
+ActivationResult ActivateWindow(std::uint64_t handle, bool animateActivation, std::optional<ActivationClick> click) {
     const auto window = reinterpret_cast<HWND>(handle);
     if (!IsWindow(window)) return ActivationResult::NotFound;
-    if (!IsIconic(window) && GetForegroundWindow() == window) return MinimizeFromDock(window, animateActivation);
+    const HWND foreground = click ? click->foreground : GetForegroundWindow();
+    if (!IsIconic(window) && foreground == window) {
+        if (click && (click->pressed != window || GetForegroundWindow() != window))
+            return BringForward(window, animateActivation);
+        if (!MinimizeCandidate(window)) return ActivationResult::Confirmed;
+        return MinimizeFromDock(window, animateActivation);
+    }
     return BringForward(window, animateActivation);
 }
 
-ActivationResult ActivateProgram(const std::string& executable, bool animateActivation, std::string_view appId) {
+ActivationResult ActivateProgram(const std::string& executable, bool animateActivation, std::string_view appId,
+                                 std::optional<ActivationClick> click) {
     const auto key = dock::ProgramKey(executable, appId, PathKey);
     std::vector<HWND> mine;
     for (const auto& window : Windows())
         if (window.key == key) mine.push_back(window.handle);
     if (mine.empty()) return ActivationResult::NotFound;
-    const HWND foreground = GetForegroundWindow();
+    const HWND foreground = click ? click->foreground : GetForegroundWindow();
     const auto current = std::find(mine.begin(), mine.end(), foreground);
     HWND target = mine.front();
-    if (current != mine.end()) {
+    if (current != mine.end() && !IsIconic(foreground)) {
+        if (click && (click->pressed != foreground || GetForegroundWindow() != foreground))
+            return BringForward(foreground, animateActivation);
+        if (!MinimizeCandidate(foreground)) return ActivationResult::Confirmed;
         if (mine.size() == 1) return MinimizeFromDock(foreground, animateActivation);
         // EnumWindows is top-down: the next window is the one behind the current.
         target = std::next(current) == mine.end() ? mine.front() : *std::next(current);

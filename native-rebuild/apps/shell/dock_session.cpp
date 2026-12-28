@@ -265,7 +265,9 @@ struct DockSession::Impl {
     DockWindow& ActiveDock() const { return *docks[activeSlot]; }
     DockWindowPorts Ports(std::size_t slot) {
         return DockWindowPorts{[this](const dock::Item& item) { return Icon(item); },
-            [this,slot](std::size_t index) { activeSlot=slot; Activate(ResolveDockItem(index)); },
+            [this,slot](std::size_t index, HWND pressedForeground) {
+                activeSlot=slot; Activate(ResolveDockItem(index), dock_sources::ActivationClick{pressedForeground, GetForegroundWindow()});
+            },
             [this,slot](std::size_t index, POINT point) { activeSlot=slot; DockMenu(ResolveDockItem(index), point); },
             [this,slot](std::size_t index, std::size_t pinnedSlot, std::size_t lumePosition) {
                 activeSlot=slot; Place(ResolveDockItem(index), pinnedSlot, lumePosition);
@@ -1563,7 +1565,7 @@ struct DockSession::Impl {
             });
         if (!running) diag::Log("dock","top status bar unavailable");
     }
-    void Activate(std::size_t index) {
+    void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}) {
         if (index >= items.size()) return;
         const auto item = items[index];
         if (item.kind != dock::Kind::Collection) collectionPopup.Hide();
@@ -1591,7 +1593,7 @@ struct DockSession::Impl {
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
                 !item.target.empty() ? item.target : item.path;
             ActiveDock().RecordAppClick(index, target);
-            if (dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId) ==
+            if (dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click) ==
                 dock_sources::ActivationResult::NotFound) {
                 // Do not launch a second copy while the legacy pin is being
                 // resolved against the registered default shortcut.
@@ -1611,13 +1613,13 @@ struct DockSession::Impl {
             // A running entry only switches windows. A stale entry or a focus
             // refusal must never start another instance.
             if (IsLumePath(item.path)) { if (openManager) openManager(); }
-            else dock_sources::ActivateProgram(item.path, AnimationEnabled(), item.appId);
+            else dock_sources::ActivateProgram(item.path, AnimationEnabled(), item.appId, click);
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Window:
             launchpad.Hide();
             ActiveDock().RecordAppClick(index, item.path);
-            dock_sources::ActivateWindow(item.window,AnimationEnabled());
+            dock_sources::ActivateWindow(item.window,AnimationEnabled(),click);
             SetTimer(helper, SettleTimer, 40, nullptr);
             return;
         case dock::Kind::Separator: return;

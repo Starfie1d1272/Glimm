@@ -42,7 +42,7 @@ struct DockSystemTrayStatus {
 };
 struct DockWindowPorts {
     std::function<std::shared_ptr<const WidgetBitmap>(const dock::Item&)> icon;
-    std::function<void(std::size_t index)> activate;
+    std::function<void(std::size_t index, HWND pressedForeground)> activate;
     // index is npos for the empty background.
     std::function<void(std::size_t index, POINT screen)> context;
     // items[index] dropped at a primary Dock insertion slot. `pinnedSlot`
