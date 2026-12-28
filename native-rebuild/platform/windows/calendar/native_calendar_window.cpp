@@ -147,6 +147,9 @@ void NativeCalendarWindow::RefitDisplay() {
     const auto* preferred=preferences_.Active();
     const auto fallback=confirmedBounds_;
     if(ApplyBounds(true,preferred->hasPosition?preferred:(fallback?&*fallback:nullptr))) {
+        // SetWindowPos can synchronously enqueue WM_DPICHANGED work. Its
+        // suggested frame is superseded by the completed work-area fit.
+        dpiPending_=false;MSG refresh{};while(PeekMessageW(&refresh,window_,kDpiRefresh,kDpiRefresh,PM_REMOVE)) {}
         confirmedBounds_=CurrentBounds();
         Paint();
     }

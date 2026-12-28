@@ -593,6 +593,11 @@ void CheckDisplayRestore() {
     };
     for(const UINT message:{WM_DISPLAYCHANGE,WM_SETTINGCHANGE}) {
         work={full.left,full.top,full.right-600,full.bottom-450};
+        // Leave a DPI suggested-frame message queued across the display fit.
+        // Without clearing it the old, unclamped position overwrites the fit.
+        RECT suggested{original.x,original.y,original.x+original.width,original.y+original.height};
+        const auto dpi=GetDpiForWindow(window.Handle());
+        SendMessageW(window.Handle(),WM_DPICHANGED,MAKEWPARAM(dpi,dpi),reinterpret_cast<LPARAM>(&suggested));
         SendMessageW(window.Handle(),message,message==WM_SETTINGCHANGE?SPI_SETWORKAREA:0,0);
         Pump();
         const auto fitted=window.CurrentBounds();
