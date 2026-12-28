@@ -2,6 +2,7 @@
 #include <ws2ipdef.h>
 #include <iptypes.h>
 #include "platform/windows/control_center/system_controls.h"
+#include "platform/windows/control_center/tray_chevron.h"
 #include "platform/windows/silent_privacy.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include <dwmapi.h>
@@ -343,68 +344,110 @@ void ReadBrightness() {
 }
 
 // --- notification area -----------------------------------------------------
-HWND Win10Chevron(HWND tray) {
-    const HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
-    const HWND button = notify ? FindWindowExW(notify, nullptr, L"Button", nullptr) : nullptr;
-    // IsWindowVisible also tests the parent, which Lume may have hidden.
-    return button && (GetWindowLongPtrW(button,GWL_STYLE)&WS_VISIBLE) ? button : nullptr;
-}
-// Windows 11: the chevron is the leftmost SystemTray.NormalButton and, unlike
-// app icons, has no Image child. Language independent.
+// UIA candidate discovery adapted from Lume v1.2.0 (AGPL-3.0); see tray_chevron.h.
+struct ChevronText {
+    BSTR value = nullptr;
+    ~ChevronText() { SysFreeString(value); }
+    std::wstring_view View() const {
+        return value ? std::wstring_view(value, SysStringLen(value)) : std::wstring_view{};
+    }
+};
 com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
-    // Explorer creates the overflow lazily. Its absence before the first click
-    // says nothing about whether the chevron exists.
+    const DWORD owner = TrayWindowProcess(tray);
+    if (!owner) return nullptr;
+    const auto deadline = GetTickCount64() + 700;
     com_ptr<IUIAutomation> automation;
     if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation.put()))) &&
         FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(automation.put())))) return nullptr;
-    // Both open and close use the same native button. Avoid an implicit focus
-    // change that could dismiss the popup before Invoke toggles it.
-    const auto limits=automation.try_as<IUIAutomation2>();
-    if(!limits || FAILED(limits->put_AutoSetFocus(FALSE)) ||
-        FAILED(limits->put_ConnectionTimeout(500)) || FAILED(limits->put_TransactionTimeout(700))) return nullptr;
-    // Hidden taskbars expose no descendants through their root UIA provider.
-    // Explorer's XAML child still exposes the chevron without revealing the bar.
-    const HWND bridge=FindWindowExW(tray,nullptr,L"Windows.UI.Composition.DesktopWindowContentBridge",nullptr);
-    VARIANT name;
-    VariantInit(&name);
-    name.vt = VT_BSTR;name.bstrVal = SysAllocString(L"SystemTray.NormalButton");
+    // Preserve the existing focus guard: implicit focus can close the popup.
+    const auto limits = automation.try_as<IUIAutomation2>();
+    if (!limits || FAILED(limits->put_AutoSetFocus(FALSE)) ||
+        FAILED(limits->put_ConnectionTimeout(250)) || FAILED(limits->put_TransactionTimeout(350))) return nullptr;
+    // On a hidden taskbar only the XAML bridge may expose the controls. The
+    // root can duplicate those peers, so consult it only if all bridges miss.
+    std::vector<HWND> hosts;
+    for (HWND bridge = nullptr; (bridge = FindWindowExW(tray, bridge,
+             L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr));) {
+        if (hosts.size() >= 4 || GetTickCount64() >= deadline) return nullptr;
+        if (TrayWindowProcess(bridge) == owner) hosts.push_back(bridge);
+    }
+    hosts.push_back(tray);
+    VARIANT name{};
+    name.vt = VT_BSTR;
+    name.bstrVal = SysAllocString(L"SystemTray.NormalButton");
+    if (!name.bstrVal) return nullptr;
     com_ptr<IUIAutomationCondition> byClass, image;
     automation->CreatePropertyCondition(UIA_ClassNamePropertyId, name, byClass.put());
     VariantClear(&name);
-    VARIANT type;
-    VariantInit(&type);
-    type.vt = VT_I4;type.lVal = UIA_ImageControlTypeId;
+    VARIANT type{};
+    type.vt = VT_I4;
+    type.lVal = UIA_ImageControlTypeId;
     automation->CreatePropertyCondition(UIA_ControlTypePropertyId, type, image.put());
     com_ptr<IUIAutomationCacheRequest> cache;
-    if(!byClass||!image||FAILED(automation->CreateCacheRequest(cache.put()))||!cache||FAILED(cache->AddProperty(UIA_BoundingRectanglePropertyId)))return nullptr;
-    const auto started=GetTickCount64();
-    for(HWND host : {bridge,tray}) {
-        if(!host)continue;
-        if(GetTickCount64()-started>=700)break;
+    if (!byClass || !image || FAILED(automation->CreateCacheRequest(cache.put())) || !cache) return nullptr;
+    for (const auto property : {UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId,
+             UIA_ProcessIdPropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId})
+        if (FAILED(cache->AddProperty(property))) return nullptr;
+
+    std::vector<TrayChevronCandidate> candidates;
+    std::vector<com_ptr<IUIAutomationElement>> peers;
+    unsigned inspected = 0;
+    bool incompleteBridge = false;
+    for (const HWND host : hosts) {
+        if (host == tray && !candidates.empty()) {
+            if (incompleteBridge) return nullptr;
+            break;
+        }
+        if (GetTickCount64() >= deadline || TrayWindowProcess(host) != owner) return nullptr;
         com_ptr<IUIAutomationElement> root;
         com_ptr<IUIAutomationElementArray> buttons;
-        int count=0;
-        if(FAILED(automation->ElementFromHandle(host,root.put()))||!root||GetTickCount64()-started>=700||
-           FAILED(root->FindAllBuildCache(TreeScope_Descendants,byClass.get(),cache.get(),buttons.put()))||!buttons||
-           FAILED(buttons->get_Length(&count)))continue;
-        std::vector<std::pair<LONG,com_ptr<IUIAutomationElement>>> candidates;
-        for(int i=0;i<count;++i){
-            if(GetTickCount64()-started>=700)break;
+        int count = 0;
+        if (FAILED(automation->ElementFromHandle(host, root.put())) || !root || GetTickCount64() >= deadline ||
+            FAILED(root->FindAllBuildCache(TreeScope_Descendants, byClass.get(), cache.get(), buttons.put())) ||
+            !buttons || FAILED(buttons->get_Length(&count))) {
+            if (host == tray) return nullptr;
+            incompleteBridge = true;
+            continue;
+        }
+        if (count < 0 || count > 128) return nullptr;
+        for (int i = 0; i < count; ++i) {
+            if (GetTickCount64() >= deadline) return nullptr;
             com_ptr<IUIAutomationElement> button;
             RECT bounds{};
-            if(SUCCEEDED(buttons->GetElement(i,button.put()))&&button&&SUCCEEDED(button->get_CachedBoundingRectangle(&bounds))&&!IsRectEmpty(&bounds))
-                candidates.emplace_back(bounds.left,std::move(button));
-        }
-        std::stable_sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){return a.first<b.first;});
-        for(const auto& [left,button]:candidates){
-            if(GetTickCount64()-started>=700)break;
-            com_ptr<IUIAutomationElement> child;
-            if(FAILED(button->FindFirst(TreeScope_Descendants,image.get(),child.put()))||child)continue;
-            com_ptr<IUIAutomationInvokePattern> invoke;
-            if(SUCCEEDED(button->GetCurrentPatternAs(UIA_InvokePatternId,IID_PPV_ARGS(invoke.put())))&&invoke)return invoke;
+            int pid = 0;
+            CONTROLTYPEID control = 0;
+            BOOL enabled = FALSE;
+            ChevronText id;
+            if (FAILED(buttons->GetElement(i, button.put())) || !button ||
+                FAILED(button->get_CachedProcessId(&pid)) ||
+                FAILED(button->get_CachedControlType(&control)) ||
+                FAILED(button->get_CachedBoundingRectangle(&bounds))) return nullptr;
+            if (static_cast<DWORD>(pid) != owner || control != UIA_ButtonControlTypeId || IsRectEmpty(&bounds)) continue;
+            if (FAILED(button->get_CachedAutomationId(&id.value)) || FAILED(button->get_CachedIsEnabled(&enabled))) return nullptr;
+            TrayChevronCandidate entry{static_cast<int>(bounds.left), static_cast<int>(bounds.right),
+                std::wstring(id.View()), false, enabled != FALSE, false};
+            if (IsSpecificTrayChevronId(id.View()) || IsGenericTrayButtonId(id.View())) {
+                if (++inspected > 12 || GetTickCount64() >= deadline) return nullptr;
+                com_ptr<IUIAutomationElement> child;
+                if (FAILED(button->FindFirst(TreeScope_Descendants, image.get(), child.put()))) return nullptr;
+                entry.hasImage = static_cast<bool>(child);
+                if (!entry.hasImage) {
+                    ChevronText label;
+                    if (GetTickCount64() >= deadline || FAILED(button->get_CurrentName(&label.value))) return nullptr;
+                    entry.namedChevron = IsTrayChevronName(label.View());
+                }
+            } else if (id.View() != L"NotifyItemIcon") continue;
+            candidates.push_back(std::move(entry));
+            peers.push_back(std::move(button));
         }
     }
-    return nullptr;
+    const bool rtl = (GetWindowLongPtrW(tray, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    const int chosen = ChooseTrayChevron(candidates, rtl);
+    if (chosen < 0 || GetTickCount64() >= deadline || TrayWindowProcess(tray) != owner) return nullptr;
+    com_ptr<IUIAutomationInvokePattern> invoke;
+    if (FAILED(peers[chosen]->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(invoke.put()))) ||
+        GetTickCount64() >= deadline || TrayWindowProcess(tray) != owner) return nullptr;
+    return invoke;
 }
 bool VisibleTrayWindow(HWND window) {
     if (!window || !IsWindowVisible(window) || IsIconic(window)) return false;
@@ -419,43 +462,60 @@ bool VisibleTrayWindow(HWND window) {
         IntersectRect(&intersection,&bounds,&monitor.rcMonitor) &&
         intersection.right-intersection.left>8 && intersection.bottom-intersection.top>8;
 }
-HWND VisibleOverflow(HWND tray) {
-    struct Search { DWORD process; HWND found = nullptr; } search{};
-    GetWindowThreadProcessId(tray,&search.process);
-    if (!search.process) return nullptr;
-    // Explorer can have hidden overflow hosts as well as a live XAML popup.
-    // Do not stop at the first class match or manipulate an unrelated process.
-    EnumWindows([](HWND window, LPARAM data)->BOOL {
-        auto& result=*reinterpret_cast<Search*>(data);
-        DWORD process=0;
-        GetWindowThreadProcessId(window,&process);
-        if(process!=result.process) return TRUE;
-        wchar_t name[64]{};
-        if(!GetClassNameW(window,name,64) ||
-            (wcscmp(name,L"TopLevelWindowForOverflowXamlIsland") && wcscmp(name,L"NotifyIconOverflowWindow")) ||
-            !VisibleTrayWindow(window)) return TRUE;
-        result.found=window;
-        return FALSE;
-    },reinterpret_cast<LPARAM>(&search));
-    return search.found;
-}
-bool InvokeTrayChevron(HWND tray) {
-    // On Windows 11, prefer its actual XAML entry point; a legacy hidden
-    // Button can coexist with the current notification area.
-    const auto bridge=FindWindowExW(tray,nullptr,L"Windows.UI.Composition.DesktopWindowContentBridge",nullptr);
-    if(!bridge) {
-        if(const auto chevron=Win10Chevron(tray))
-            return SendMessageTimeoutW(chevron,BM_CLICK,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,nullptr)!=0;
+struct ExplorerTray {
+    HWND bar = nullptr;
+    DWORD pid = 0;
+    bool Current() const {
+        const auto shell = TrayWindowProcess(GetShellWindow());
+        return pid && TrayWindowProcess(bar) == pid && (shell ? shell == pid : pid == GetCurrentProcessId());
     }
-    const HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-    if(FAILED(apartment)&&apartment!=RPC_E_CHANGED_MODE)return false;
+    HWND Panel() const {
+        if (!Current()) return nullptr;
+        // Multiple taskbar implementations and stale flyouts may coexist.
+        for (const auto* cls : {L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
+            HWND panel = nullptr;
+            while ((panel = FindWindowExW(nullptr, panel, cls, nullptr))) {
+                if (TrayWindowProcess(panel) == pid && VisibleTrayWindow(panel)) return panel;
+            }
+        }
+        return nullptr;
+    }
+};
+ExplorerTray FindExplorerTray() {
+    const auto shell = TrayWindowProcess(GetShellWindow());
+    // Without a shell (e.g. an isolated desktop), never target another process.
+    const auto pid = shell ? shell : GetCurrentProcessId();
+    HWND bar = nullptr;
+    while ((bar = FindWindowExW(nullptr, bar, L"Shell_TrayWnd", nullptr))) {
+        if (TrayWindowProcess(bar) == pid) return {bar, pid};
+    }
+    return {};
+}
+
+// After a slow lookup, recheck both Explorer and the expected popup state.
+// A failed or timed-out invocation must never be followed by another toggle.
+enum class TrayInvoke { Unavailable, Uncertain, Confirmed };
+TrayInvoke InvokeTrayChevron(const ExplorerTray& tray, HWND expected) {
+    const auto ready = [&] { return tray.Current() && tray.Panel() == expected; };
+    const auto bridge = FindWindowExW(tray.bar, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr);
+    // Legacy buttons can coexist with the Windows 11 XAML notification area.
+    // Only use the validated native Win10 button without a XAML bridge.
+    if (!bridge) {
+        if (const auto button = Win10Chevron(tray.bar)) {
+            if (!ready() || TrayWindowProcess(button) != tray.pid) return TrayInvoke::Unavailable;
+            return SendMessageTimeoutW(button, BM_CLICK, 0, 0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 500, nullptr)
+                ? TrayInvoke::Confirmed : TrayInvoke::Uncertain;
+        }
+    }
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return TrayInvoke::Unavailable;
     struct Apartment { HRESULT result; ~Apartment(){if(SUCCEEDED(result))CoUninitialize();} } guard{apartment};
-    if(const auto invoke=Win11Chevron(tray)) return SUCCEEDED(invoke->Invoke());
-    // Only fall back when no UIA button was found, not after an attempted
-    // Invoke: a timed-out native call might still complete asynchronously.
-    if(const auto chevron=Win10Chevron(tray))
-        return SendMessageTimeoutW(chevron,BM_CLICK,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,nullptr)!=0;
-    return false;
+    if (const auto invoke = Win11Chevron(tray.bar)) {
+        if (!ready()) return TrayInvoke::Unavailable;
+        return SUCCEEDED(invoke->Invoke()) ? TrayInvoke::Confirmed : TrayInvoke::Uncertain;
+    }
+    return TrayInvoke::Unavailable;
 }
 POINT OverflowPosition(POINT anchor, TrayPlacement placement, const RECT& bounds, const RECT& work) {
     const LONG width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
@@ -466,33 +526,36 @@ POINT OverflowPosition(POINT anchor, TrayPlacement placement, const RECT& bounds
     return {std::clamp(desiredLeft,work.left,std::max(work.left,work.right-width)),
         std::clamp(desiredTop,work.top,std::max(work.top,work.bottom-height))};
 }
-bool PositionOverflow(HWND tray, HWND overflow, POINT anchor, TrayPlacement placement, const RECT& work) {
-    // Moving a popup between monitors can resize it in WM_DPICHANGED. Read
-    // its actual physical rectangle after each move; at most three requests.
-    const auto deadline=GetTickCount64()+600;
-    RECT bounds{};
-    if(!GetWindowRect(overflow,&bounds))return false;
-    for(unsigned attempt=0;attempt<3;++attempt) {
-        if(bounds.right<=bounds.left||bounds.bottom<=bounds.top||VisibleOverflow(tray)!=overflow)return false;
-        const auto desired=OverflowPosition(anchor,placement,bounds,work);
-        if(!SetWindowPos(overflow,HWND_TOPMOST,desired.x,desired.y,0,0,
-            SWP_NOSIZE|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS))return false;
-        const auto width=bounds.right-bounds.left,height=bounds.bottom-bounds.top;
-        // Give Explorer its message-loop turn, including a possible DPI resize.
-        do {
-            Sleep(12);
-            if(!VisibleTrayWindow(overflow)||!GetWindowRect(overflow,&bounds))return false;
-            if(bounds.right-bounds.left!=width||bounds.bottom-bounds.top!=height)break;
-            if(bounds.left==desired.x&&bounds.top==desired.y) {
-                if(!GetWindowRect(overflow,&bounds))return false;
-                const auto corrected=OverflowPosition(anchor,placement,bounds,work);
-                if(bounds.left==corrected.x&&bounds.top==corrected.y)return true;
-                break;
+bool PositionOverflow(const ExplorerTray& tray, HWND overflow, POINT anchor, TrayPlacement placement, HMONITOR monitor) {
+    // A move to another monitor can resize the popup in WM_DPICHANGED.
+    // Require several stable physical rectangles before accepting placement.
+    const auto deadline = GetTickCount64() + 600;
+    unsigned stable = 0, moves = 0;
+    RECT previous{};
+    for (;;) {
+        RECT bounds{};
+        MONITORINFO info{sizeof(info)};
+        if (tray.Panel() != overflow || !GetMonitorInfoW(monitor, &info) ||
+            IsRectEmpty(&info.rcWork) || !GetWindowRect(overflow, &bounds) || IsRectEmpty(&bounds)) return false;
+        const auto desired = OverflowPosition(anchor, placement, bounds, info.rcWork);
+        const bool atTarget = MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) == monitor &&
+            std::abs(bounds.left - desired.x) <= 2 && std::abs(bounds.top - desired.y) <= 2;
+        if (atTarget) {
+            stable = EqualRect(&bounds, &previous) ? stable + 1 : 1;
+            if (stable >= 3) return true;
+        } else {
+            stable = 0;
+            if (moves < 4) {
+                if (tray.Panel() != overflow ||
+                    !SetWindowPos(overflow, HWND_TOPMOST, desired.x, desired.y, 0, 0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) return false;
+                ++moves;
             }
-        } while(GetTickCount64()<deadline);
-        if(GetTickCount64()>=deadline)return false;
+        }
+        previous = bounds;
+        if (GetTickCount64() >= deadline) return false;
+        Sleep(20);
     }
-    return false;
 }
 }  // namespace
 
@@ -610,27 +673,32 @@ bool SetBrightness(const std::wstring& display, int percent) {
 bool ToggleTrayOverflow(POINT anchor, TrayPlacement placement, HMONITOR targetMonitor) {
     const auto started=GetTickCount64();
     const auto finish=[started](bool ok,const char* stage){diag::Log("control-center-tray",std::string(stage)+(ok?" success":" failed")+" elapsed-ms="+std::to_string(GetTickCount64()-started));return ok;};
-    const HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);
-    if(!tray)return finish(false,"taskbar-missing");
+    const auto tray=FindExplorerTray();
+    if(!tray.Current())return finish(false,"taskbar-missing");
     MONITORINFO monitor{sizeof(monitor)};
     if(!targetMonitor)targetMonitor=MonitorFromPoint(anchor,MONITOR_DEFAULTTONULL);
     if(!targetMonitor||!GetMonitorInfoW(targetMonitor,&monitor)||IsRectEmpty(&monitor.rcWork))
         return finish(false,"overflow-monitor");
     // State belongs to Explorer, not an independent Glimm session/cache.
-    const bool closing=VisibleOverflow(tray)!=nullptr;
-    const bool invoked=InvokeTrayChevron(tray);
+    const HWND previous=GetForegroundWindow();
+    const HWND expected=tray.Panel();
+    const bool closing=expected!=nullptr;
+    const auto invoked=InvokeTrayChevron(tray,expected);
+    if(invoked==TrayInvoke::Unavailable)return finish(false,"overflow-button-unavailable");
     const auto deadline=GetTickCount64()+1200;
     HWND overflow=nullptr;
     do {
-        overflow=VisibleOverflow(tray);
+        if(!tray.Current())return finish(false,"taskbar-changed");
+        overflow=tray.Panel();
         if(closing?!overflow:overflow!=nullptr)break;
-        if(!invoked)break;
         Sleep(12);
     }while(GetTickCount64()<deadline);
     if(closing)return finish(!overflow,overflow?"tray-close-unconfirmed":"overflow-hidden");
-    if(!overflow)return finish(false,invoked?"tray-open-unconfirmed":"overflow-button-unavailable");
-    if(!PositionOverflow(tray,overflow,anchor,placement,monitor.rcWork))return finish(false,"overflow-position");
-    SetForegroundWindow(overflow);
-    return finish(VisibleOverflow(tray)==overflow,"overflow-visible");
+    if(!overflow)return finish(false,"tray-open-unconfirmed");
+    if(!PositionOverflow(tray,overflow,anchor,placement,targetMonitor))return finish(false,"overflow-position");
+    if(tray.Panel()!=overflow)return finish(false,"overflow-dismissed");
+    const auto foreground=GetForegroundWindow();
+    if(foreground!=overflow&&(foreground==previous||foreground==tray.bar))SetForegroundWindow(overflow);
+    return finish(tray.Panel()==overflow,"overflow-visible");
 }
 }  // namespace lume::platform::windows::control_center
