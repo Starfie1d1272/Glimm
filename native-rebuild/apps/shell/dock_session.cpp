@@ -6,6 +6,8 @@
 #include "platform/windows/control_center/system_controls.h"
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/dock/window_tray.h"
+#include "platform/windows/dock/window_icon_schedule.h"
 #include "platform/windows/dock/dock_summon_edge.h"
 #include "platform/windows/shell_location.h"
 #include "platform/windows/dock/dock_window.h"
@@ -203,6 +205,7 @@ struct DockSession::Impl {
     MaterialSelectionHandler materialSelection;
     LocalSettingsFileStore local;
     settings::IFileStore& files;
+    WindowTray windowTray;
     dock::TextKey pathKey = dock_sources::PathKey, searchKey = dock_sources::SearchKey;
     dock::Preferences prefs;
     std::vector<dock::ProgramIdentity> targets;
@@ -226,6 +229,7 @@ struct DockSession::Impl {
         POINT point;
         dock::Item item;
         DockShellMenuOptions options;
+        std::optional<DockWindowIdentity> trayTarget;
     };
     std::optional<PendingMenu> pendingMenu;
     static inline thread_local UINT_PTR nextMenuToken = 0;
@@ -261,6 +265,15 @@ struct DockSession::Impl {
     unsigned iconPixels = 0;
     // Dock and Launchpad both render with lightForeground = 1.
     OrganizerIconCache icons{{}, false, MaxIconPaths, OrganizerImagePurpose::LightForeground};
+    struct WindowArtwork {
+        DockWindowIdentity identity;
+        std::shared_ptr<const WidgetBitmap> bitmap;
+        ULONGLONG checked = 0;
+    };
+    using WindowArtworkMap = std::map<std::string, WindowArtwork>;
+    WindowArtworkMap windowArtwork;
+    std::map<std::string, DockWindowIdentity> windowArtworkTargets;
+    std::future<WindowArtworkMap> resolvingWindowArtwork;
     ULONG applicationEvents = 0;
     bool applicationsChanged = false;
     enum class Artwork { Launchpad, RecycleBin, ControlCenter, SystemTray, Count };
@@ -376,6 +389,8 @@ struct DockSession::Impl {
          std::function<bool()> visible, settings::IFileStore* f)
         : instance(i), options(std::move(o)), notify(std::move(n)), openManager(std::move(manager)),
           openSettings(std::move(settings)), managerVisible(std::move(visible)), files(f ? *f : local),
+          windowTray(i, files, options.preferencesPath.empty() ? std::string{} : options.preferencesPath + ".tray-recovery.json",
+              [this] { if (notify) notify(L"无法将窗口最小化到托盘，窗口未隐藏。", true); }),
           topBar(i, options.verification, {
               [this](TopBarSession::Action action,HWND owner,RECT anchor){HandleTopBarAction(action,owner,anchor);},
               [this]{return controlCenter.IsOpen();},
@@ -673,11 +688,97 @@ struct DockSession::Impl {
         if (!item.iconPath.empty() || !item.appId.empty() || !item.comparisonIdentity.empty()) return item.iconPath;
         return item.kind == dock::Kind::Lume ? lumePath : item.path;
     }
-    std::shared_ptr<const WidgetBitmap> AppIcon(const dock::Item& item) const {
+    std::shared_ptr<const WidgetBitmap> PathIcon(const dock::Item& item) const {
         const auto& source = IconPath(item);
         if (!source.empty())
             if (const auto image = icons.Find(OrganizerWide(source))) return image;
         return item.fallbackIconPath.empty() ? nullptr : icons.Find(OrganizerWide(item.fallbackIconPath));
+    }
+    std::shared_ptr<const WidgetBitmap> AppIcon(const dock::Item& item) const {
+        if (const auto image = PathIcon(item)) return image;
+        const auto key = dock::MotionKey(item);
+        const auto target = windowArtworkTargets.find(key);
+        const auto cached = windowArtwork.find(key);
+        return target != windowArtworkTargets.end() && cached != windowArtwork.end() &&
+            target->second == cached->second.identity ? cached->second.bitmap : nullptr;
+    }
+    void RefreshWindowArtwork(const std::vector<dock::Item>& next, const std::vector<dock::RunningApp>& running,
+                              ULONGLONG now) {
+        // Only live, exact item identities may borrow window artwork. It is
+        // never stored by the common host executable (RemoteApp, browser, etc.).
+        std::map<std::string, DockWindowIdentity> artworkTargets;
+        for (const auto& item : next) {
+            if (artworkTargets.size() >= 64) break;
+            if (item.launchOnly || (item.kind != dock::Kind::Running && item.kind != dock::Kind::Pinned &&
+                                    item.kind != dock::Kind::Window)) continue;
+            auto handle = item.window;
+            if (!handle && item.running) {
+                const auto& program = !item.runningProgram.empty() ? item.runningProgram :
+                    !item.target.empty() ? item.target : item.path;
+                const auto identity = dock::ProgramKey(program, item.appId, pathKey, item.comparisonIdentity);
+                const auto app = std::find_if(running.begin(), running.end(), [&](const auto& candidate) {
+                    return dock::ProgramKey(candidate.executable, candidate.appId, pathKey,
+                                            candidate.comparisonIdentity) == identity;
+                });
+                if (app != running.end()) handle = app->frontWindow;
+            }
+            if (!handle || PathIcon(item)) continue;
+            if (const auto identity = IdentifyDockWindow(reinterpret_cast<HWND>(handle));
+                identity && identity->process != GetCurrentProcessId())
+                artworkTargets.emplace(dock::MotionKey(item), *identity);
+        }
+        windowArtworkTargets = std::move(artworkTargets);
+        bool artworkChanged = false;
+        for (auto it = windowArtwork.begin(); it != windowArtwork.end();) {
+            const auto target = windowArtworkTargets.find(it->first);
+            if (target == windowArtworkTargets.end() || target->second != it->second.identity) {
+                artworkChanged = artworkChanged || static_cast<bool>(it->second.bitmap);
+                it = windowArtwork.erase(it);
+            } else ++it;
+        }
+        if (resolvingWindowArtwork.valid() &&
+            resolvingWindowArtwork.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                for (auto& [key, art] : resolvingWindowArtwork.get()) {
+                    const auto target = windowArtworkTargets.find(key);
+                    if (target == windowArtworkTargets.end() || target->second != art.identity) continue;
+                    const auto cached = windowArtwork.find(key);
+                    if (!art.bitmap && cached != windowArtwork.end() && cached->second.identity == art.identity &&
+                        cached->second.bitmap) {
+                        cached->second.checked = art.checked; // a transient timeout is not new artwork
+                        continue;
+                    }
+                    windowArtwork.insert_or_assign(key, std::move(art)); artworkChanged = true;
+                }
+            } catch (...) {}
+        }
+        if (artworkChanged) for (std::size_t slot = 0; slot < projected.size(); ++slot) docks[slot]->RequestPaint();
+        if (resolvingWindowArtwork.valid()) return;
+        std::vector<WindowIconRequest> candidates;
+        for (const auto& [key, identity] : windowArtworkTargets) {
+            const auto cached = windowArtwork.find(key);
+            candidates.push_back({key, cached == windowArtwork.end() ? 0 : cached->second.checked,
+                cached != windowArtwork.end() && static_cast<bool>(cached->second.bitmap)});
+        }
+        std::map<std::string, DockWindowIdentity> requests;
+        for (const auto& key : DueWindowIcons(std::move(candidates), now, 4))
+            requests.emplace(key, windowArtworkTargets.at(key));
+        if (requests.empty()) return;
+        try {
+            resolvingWindowArtwork = std::async(std::launch::async, [requests = std::move(requests)] {
+                WindowArtworkMap results;
+                for (const auto& [key, identity] : requests) {
+                    const auto hwnd = reinterpret_cast<HWND>(identity.handle);
+                    std::shared_ptr<const WidgetBitmap> bitmap;
+                    if (IdentifyDockWindow(hwnd) == identity) {
+                        if (auto icon = ReadWindowIcon(hwnd); icon && IdentifyDockWindow(hwnd) == identity)
+                            bitmap = std::move(icon->bitmap);
+                    }
+                    results.emplace(key, WindowArtwork{identity, std::move(bitmap), GetTickCount64()});
+                }
+                return results;
+            });
+        } catch (...) {}
     }
     std::shared_ptr<const WidgetBitmap> Icon(const dock::Item& item) {
         switch (item.kind) {
@@ -952,6 +1053,7 @@ struct DockSession::Impl {
                                        collectionTargets, nativePins.pins, defaultApps);
         for (auto& item : next)
             if (item.kind == dock::Kind::Lume) item.running = managerOpen;
+        RefreshWindowArtwork(next, running, now);
         // Explorer can hide one of the two layered Dock windows while
         // restarting its desktop host. Keep refreshing in that state so the
         // Dock re-shows and restacks instead of waiting for a process restart.
@@ -1302,7 +1404,7 @@ struct DockSession::Impl {
             return 0;
         }
         if (self && message == DockShellMenuResultMessage) {
-            if (l >= 0 && l <= static_cast<LPARAM>(DockShellMenuAction::Reveal))
+            if (l >= 0 && l <= static_cast<LPARAM>(DockShellMenuAction::MinimizeToTray))
                 self->FinishDockShellMenu(w, static_cast<DockShellMenuAction>(l));
             return 0;
         }
@@ -1933,7 +2035,20 @@ struct DockSession::Impl {
         // A real shortcut's Explorer verbs belong to the shortcut itself.
         return organizer::NormalizeLocalPath(item.path) ? original : std::wstring{};
     }
-    DockShellMenuOptions IconMenuOptions(const dock::Item& item, bool shellItem) const {
+    std::optional<DockWindowIdentity> TrayTarget(const dock::Item& item) const {
+        using K = dock::Kind;
+        if (item.launchOnly || IsLumePath(item.path) ||
+            (item.kind != K::Running && item.kind != K::Pinned && item.kind != K::Window)) return {};
+        if (item.kind == K::Window && item.window) return IdentifyDockWindow(reinterpret_cast<HWND>(item.window));
+        if (!item.running) return {};
+        const auto& target = !item.runningProgram.empty() ? item.runningProgram :
+            !item.target.empty() ? item.target : item.path;
+        const auto windows = dock_sources::ProgramWindowsFor(target, item.appId, item.comparisonIdentity);
+        // Never hide an ambiguous set of windows from a grouped application.
+        if (windows.size() != 1) return {};
+        return IdentifyDockWindow(reinterpret_cast<HWND>(windows.front().handle));
+    }
+    DockShellMenuOptions IconMenuOptions(const dock::Item& item, bool shellItem, bool canTray) const {
         using K = dock::Kind;
         using A = MenuAction;
         DockShellMenuOptions menu;
@@ -1948,6 +2063,7 @@ struct DockSession::Impl {
         add(A::Settings); add(A::NewCollection); add(A::CloseDock);
         if (!prefs.showStartMenu) add(A::AddStartMenu);
         if (!shellItem) add(A::Open);
+        if (canTray) add(A::MinimizeToTray);
         const bool pinned = item.kind == K::Pinned || item.kind == K::Lume;
         if (item.taskbarMirror) {
             add(A::Pin); add(A::Unpin);
@@ -1973,6 +2089,13 @@ struct DockSession::Impl {
             const auto key = dock::MotionKey(item);
             const auto found = std::find_if(items.begin(), items.end(), [&](const auto& entry) { return dock::MotionKey(entry) == key; });
             if (found != items.end()) Activate(static_cast<std::size_t>(found - items.begin()));
+            return;
+        }
+        if (action == A::MinimizeToTray) {
+            if (!menu.trayTarget || TrayTarget(item) != menu.trayTarget ||
+                !windowTray.Hide(reinterpret_cast<HWND>(menu.trayTarget->handle), menu.options.english)) {
+                if (notify) notify(L"无法将窗口最小化到托盘，窗口未隐藏。", true);
+            }
             return;
         }
         if (item.kind == dock::Kind::Collection && dock::IsCollectionKey(item.path)) {
@@ -2016,7 +2139,7 @@ struct DockSession::Impl {
             if (IsWindow(menu.owner)) PostMessageW(menu.owner, WM_NULL, 0, 0);
         }
         DestroyMenu(root);
-        if (command >= base && command <= base + static_cast<UINT>(MenuAction::Reveal))
+        if (command >= base && command <= base + static_cast<UINT>(MenuAction::MinimizeToTray))
             ExecuteIconMenu(menu, static_cast<MenuAction>(command - base));
     }
     void FinishDockShellMenu(UINT_PTR token, MenuAction action) {
@@ -2055,7 +2178,8 @@ struct DockSession::Impl {
             const auto owner = ActiveDock().Handle();
             const auto path = ContextPath(*item);
             if (++nextMenuToken == 0) ++nextMenuToken;
-            PendingMenu menu{nextMenuToken, owner, point, *item, IconMenuOptions(*item, !path.empty())};
+            const auto trayTarget = TrayTarget(*item);
+            PendingMenu menu{nextMenuToken, owner, point, *item, IconMenuOptions(*item, !path.empty(), trayTarget.has_value()), trayTarget};
             if (!path.empty() && helper) {
                 pendingMenu = menu;
                 const auto submit = options.shellContextMenu ? options.shellContextMenu : ShowDockShellContextMenu;
@@ -2518,6 +2642,7 @@ struct DockSession::Impl {
     void Shutdown() {
         if (stopped) return;
         stopped = true;
+        windowTray.RestoreAll();
         CancelRestore();
         FinishMotionStart();
         animation.Stop();
