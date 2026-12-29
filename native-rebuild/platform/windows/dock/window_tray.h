@@ -42,6 +42,7 @@ private:
         ULONGLONG requestedAt = 0;
         bool restoring = false, closeAfterRestore = false, english = false, activateAfterRestore = false, wasMaximized = false;
         bool hidePending = true;
+        std::shared_future<void> operation;
     };
     HINSTANCE instance_;
     settings::IFileStore& files_;
@@ -56,6 +57,7 @@ private:
     DockWindowIdentity pendingIdentity_;
     bool pendingEnglish_ = false;
     bool CompleteHide(DockWindowIdentity, std::optional<WindowIcon>, bool english);
+    bool StartOperation(Entry&, bool hide);
     bool Create();
     bool Save();
     void Recover();
