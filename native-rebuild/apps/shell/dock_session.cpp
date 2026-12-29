@@ -7,6 +7,7 @@
 #include "platform/windows/diagnostics/runtime_log.h"
 #include "platform/windows/dock/dock_sources.h"
 #include "platform/windows/dock/window_tray.h"
+#include "platform/windows/dock/window_icon_schedule.h"
 #include "platform/windows/dock/dock_summon_edge.h"
 #include "platform/windows/shell_location.h"
 #include "platform/windows/dock/dock_window.h"
@@ -727,33 +728,41 @@ struct DockSession::Impl {
                 artworkTargets.emplace(dock::MotionKey(item), *identity);
         }
         windowArtworkTargets = std::move(artworkTargets);
+        bool artworkChanged = false;
         for (auto it = windowArtwork.begin(); it != windowArtwork.end();) {
             const auto target = windowArtworkTargets.find(it->first);
-            if (target == windowArtworkTargets.end() || target->second != it->second.identity)
+            if (target == windowArtworkTargets.end() || target->second != it->second.identity) {
+                artworkChanged = artworkChanged || static_cast<bool>(it->second.bitmap);
                 it = windowArtwork.erase(it);
-            else ++it;
+            } else ++it;
         }
         if (resolvingWindowArtwork.valid() &&
             resolvingWindowArtwork.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            bool changed = false;
             try {
                 for (auto& [key, art] : resolvingWindowArtwork.get()) {
                     const auto target = windowArtworkTargets.find(key);
                     if (target == windowArtworkTargets.end() || target->second != art.identity) continue;
-                    windowArtwork.insert_or_assign(key, std::move(art)); changed = true;
+                    const auto cached = windowArtwork.find(key);
+                    if (!art.bitmap && cached != windowArtwork.end() && cached->second.identity == art.identity &&
+                        cached->second.bitmap) {
+                        cached->second.checked = art.checked; // a transient timeout is not new artwork
+                        continue;
+                    }
+                    windowArtwork.insert_or_assign(key, std::move(art)); artworkChanged = true;
                 }
             } catch (...) {}
-            if (changed) for (std::size_t slot = 0; slot < projected.size(); ++slot) docks[slot]->RequestPaint();
         }
+        if (artworkChanged) for (std::size_t slot = 0; slot < projected.size(); ++slot) docks[slot]->RequestPaint();
         if (resolvingWindowArtwork.valid()) return;
-        std::map<std::string, DockWindowIdentity> requests;
+        std::vector<WindowIconRequest> candidates;
         for (const auto& [key, identity] : windowArtworkTargets) {
             const auto cached = windowArtwork.find(key);
-            if (cached != windowArtwork.end() &&
-                now - cached->second.checked < (cached->second.bitmap ? 30000u : 5000u)) continue;
-            requests.emplace(key, identity);
-            if (requests.size() >= 4) break;
+            candidates.push_back({key, cached == windowArtwork.end() ? 0 : cached->second.checked,
+                cached != windowArtwork.end() && static_cast<bool>(cached->second.bitmap)});
         }
+        std::map<std::string, DockWindowIdentity> requests;
+        for (const auto& key : DueWindowIcons(std::move(candidates), now, 4))
+            requests.emplace(key, windowArtworkTargets.at(key));
         if (requests.empty()) return;
         try {
             resolvingWindowArtwork = std::async(std::launch::async, [requests = std::move(requests)] {

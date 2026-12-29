@@ -2,6 +2,7 @@
 #include "core/settings/file_store.h"
 #include "platform/windows/dock/window_icon.h"
 #include <windows.h>
+#include <shellapi.h>
 #include <cstdint>
 #include <map>
 #include <future>
@@ -25,7 +26,8 @@ std::optional<DockWindowIdentity> IdentifyDockWindow(HWND);
 
 class WindowTray final {
 public:
-    WindowTray(HINSTANCE, settings::IFileStore&, std::string journalPath, std::function<void()> failed = {});
+    using NotifyIcon = std::function<BOOL(DWORD, NOTIFYICONDATAW*)>;
+    WindowTray(HINSTANCE, settings::IFileStore&, std::string journalPath, std::function<void()> failed = {}, NotifyIcon port = {});
     ~WindowTray();
     WindowTray(const WindowTray&) = delete;
     WindowTray& operator=(const WindowTray&) = delete;
@@ -38,7 +40,8 @@ private:
         std::wstring title;
         std::optional<WindowIcon> icon;
         ULONGLONG requestedAt = 0;
-        bool restoring = false, closeAfterRestore = false, english = false, activateAfterRestore = false, wasMaximized = false, hiddenConfirmed = false;
+        bool restoring = false, closeAfterRestore = false, english = false, activateAfterRestore = false, wasMaximized = false;
+        bool hidePending = true;
     };
     HINSTANCE instance_;
     settings::IFileStore& files_;
@@ -48,6 +51,7 @@ private:
     bool blocked_ = false, stopped_ = false;
     std::map<UINT, Entry> entries_;
     std::function<void()> failed_;
+    NotifyIcon notifyIcon_;
     std::future<std::optional<WindowIcon>> pending_;
     DockWindowIdentity pendingIdentity_;
     bool pendingEnglish_ = false;
