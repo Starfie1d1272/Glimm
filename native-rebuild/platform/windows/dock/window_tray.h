@@ -27,7 +27,8 @@ std::optional<DockWindowIdentity> IdentifyDockWindow(HWND);
 class WindowTray final {
 public:
     using NotifyIcon = std::function<BOOL(DWORD, NOTIFYICONDATAW*)>;
-    WindowTray(HINSTANCE, settings::IFileStore&, std::string journalPath, std::function<void()> failed = {}, NotifyIcon port = {});
+    using ShowWindowPort = std::function<BOOL(HWND, int)>;
+    WindowTray(HINSTANCE, settings::IFileStore&, std::string journalPath, std::function<void()> failed = {}, NotifyIcon port = {}, ShowWindowPort show = {});
     ~WindowTray();
     WindowTray(const WindowTray&) = delete;
     WindowTray& operator=(const WindowTray&) = delete;
@@ -53,6 +54,7 @@ private:
     std::map<UINT, Entry> entries_;
     std::function<void()> failed_;
     NotifyIcon notifyIcon_;
+    ShowWindowPort showWindow_;
     std::future<std::optional<WindowIcon>> pending_;
     DockWindowIdentity pendingIdentity_;
     bool pendingEnglish_ = false;

@@ -74,9 +74,10 @@ std::optional<DockWindowIdentity> IdentifyDockWindow(HWND hwnd) {
     return DockWindowIdentity{reinterpret_cast<std::uintptr_t>(hwnd), ticks, pid, thread};
 }
 
-WindowTray::WindowTray(HINSTANCE instance, settings::IFileStore& files, std::string path, std::function<void()> failed, NotifyIcon port)
+WindowTray::WindowTray(HINSTANCE instance, settings::IFileStore& files, std::string path, std::function<void()> failed, NotifyIcon port, ShowWindowPort show)
     : instance_(instance), files_(files), path_(std::move(path)), failed_(std::move(failed)),
-      notifyIcon_(port ? std::move(port) : NotifyIcon{Shell_NotifyIconW}) { Recover(); }
+      notifyIcon_(port ? std::move(port) : NotifyIcon{Shell_NotifyIconW}),
+      showWindow_(show ? std::move(show) : ShowWindowPort{ShowWindow}) { Recover(); }
 WindowTray::~WindowTray() { RestoreAll(); }
 
 bool WindowTray::Create() {
@@ -189,16 +190,16 @@ bool WindowTray::StartOperation(Entry& entry, bool hide) {
     // The worker owns only values, never WindowTray or any live Entry reference.
     // The durable journal is written before launch and retained across exit.
     try {
-        std::packaged_task<void()> task([identity, marker, hide, activate, maximize] {
+        std::packaged_task<void()> task([identity, marker, hide, activate, maximize, show = showWindow_] {
             const auto hwnd = Handle(identity);
             if (WindowMatch(identity, marker) != Match::Exact) return;
             if (hide) {
-                ShowWindow(hwnd, SW_MINIMIZE);
-                if (WindowMatch(identity, marker) == Match::Exact) ShowWindow(hwnd, SW_HIDE);
+                show(hwnd, SW_MINIMIZE);
+                if (WindowMatch(identity, marker) == Match::Exact) show(hwnd, SW_HIDE);
             } else {
-                ShowWindow(hwnd, SW_SHOW);
+                show(hwnd, SW_SHOW);
                 if (WindowMatch(identity, marker) == Match::Exact)
-                    ShowWindow(hwnd, activate ? (maximize ? SW_SHOWMAXIMIZED : SW_RESTORE) : SW_SHOWMINNOACTIVE);
+                    show(hwnd, activate ? (maximize ? SW_SHOWMAXIMIZED : SW_RESTORE) : SW_SHOWMINNOACTIVE);
             }
         });
         auto result = task.get_future().share();
@@ -248,6 +249,9 @@ bool WindowTray::CompleteHide(DockWindowIdentity identity, std::optional<WindowI
             entry.title = title.data(); entry.icon = std::move(icon); entry.english = english;
             if (!AddIcon(existing->first, entry)) { entry.icon.reset(); return false; }
         }
+        WINDOWPLACEMENT placement{}; placement.length = sizeof(placement);
+        entry.wasMaximized = IsZoomed(hwnd) || (GetWindowPlacement(hwnd, &placement) &&
+            (placement.flags & WPF_RESTORETOMAXIMIZED));
         entry.restoring = entry.closeAfterRestore = entry.activateAfterRestore = false;
         return Save() && StartOperation(entry, true);
     }
@@ -300,11 +304,18 @@ void WindowTray::Poll() {
             completed = true;
         }
         if (entry.hidePending) {
-            // ShowWindowAsync confirms only enqueue. Keep the notification,
-            // marker and durable journal until the hide is observed, however
-            // long the foreign thread takes.
+            // Legacy pending records have no completion evidence: a currently
+            // visible window could still receive a queued hide. A completed
+            // synchronous worker has no more window operations to deliver.
             if (IsWindowVisible(hwnd)) {
-                if (completed && entry.icon && failed_ && !stopped_) failed_();
+                if (completed) {
+                    if (entry.icon && failed_ && !stopped_) failed_();
+                    if (entry.restoring && (entry.activateAfterRestore || entry.closeAfterRestore)) {
+                        entry.hidePending = false;
+                        Save();
+                        restore.push_back(id);
+                    } else removed.push_back(id);
+                }
                 continue;
             }
             entry.hidePending = false;
