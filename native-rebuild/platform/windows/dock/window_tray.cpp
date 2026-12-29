@@ -269,7 +269,6 @@ void WindowTray::Restore(UINT id, bool activate, bool close) {
     const auto found = entries_.find(id);
     if (found == entries_.end()) return;
     auto& entry = found->second;
-    const HWND hwnd = Handle(entry.identity);
     const auto match = WindowMatch(entry.identity, entry.marker);
     if (match == Match::Invalid) { Remove(id); return; }
     entry.restoring = true; entry.closeAfterRestore = close; entry.activateAfterRestore = activate;
