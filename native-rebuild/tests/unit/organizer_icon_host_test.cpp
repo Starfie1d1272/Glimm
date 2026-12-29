@@ -338,6 +338,9 @@ void VerifyAppArtwork(const std::filesystem::path& root,const std::wstring& fixt
     const auto smaller=extractor.Read(request,cancelled,88);
     Check(smaller&&smaller->width==128&&smaller->height==128,
         "normal DPI keeps the smallest sufficient app-list variant instead of always loading 256px");
+    write(L"Brand.targetsize-128_altform-lightunplated.png",128,32);
+    const auto onGlass = extractor.Read(request, cancelled, 88, OrganizerImagePurpose::LightForeground);
+    Check(onGlass && onGlass->width == 128, "light foreground uses dark-surface artwork even on a light desktop");
 }
 void VerifyMediaArtwork(const std::filesystem::path& directory,const std::atomic_bool& cancelled) {
     const auto photo=directory/L"organizer media.BMP",broken=directory/L"not an image.BMP";

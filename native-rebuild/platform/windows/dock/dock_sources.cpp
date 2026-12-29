@@ -578,10 +578,10 @@ std::string ShellName(IShellItem& item) {
 
 // Artwork is scoped to both the registration and the exact executable image.
 struct DisplayDetails { std::string name, iconPath, executableIcon; };
+thread_local std::map<std::pair<std::string, std::string>, DisplayDetails> programDetails;
 const DisplayDetails& ProgramDetails(const std::string& path, const std::string& appId) {
-    static thread_local std::map<std::pair<std::string, std::string>, DisplayDetails> cache;
-    if (cache.size() >= 512) cache.clear();
-    const auto [it, fresh] = cache.try_emplace(std::make_pair(PathKey(path), appId));
+    if (programDetails.size() >= 512) programDetails.clear();
+    const auto [it, fresh] = programDetails.try_emplace(std::make_pair(PathKey(path), appId));
     auto& details = it->second;
     if (!fresh) return details;
     if (appId.empty()) {
@@ -731,6 +731,13 @@ bool VisitInstalledShortcuts(Visitor visit) {
     return complete;
 }
 }  // namespace
+
+void InvalidatePackageDetails() {
+    for (auto it = programDetails.begin(); it != programDetails.end();) {
+        if (it->first.second.find('!') != std::string::npos) it = programDetails.erase(it);
+        else ++it;
+    }
+}
 
 dock::ProgramIdentity ShortcutIdentity(const std::string& path) {
     dock::ProgramIdentity result{path, {}};

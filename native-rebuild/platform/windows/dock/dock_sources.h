@@ -1,6 +1,7 @@
 #pragma once
 #include "core/dock/dock_model.h"
 #include <windows.h>
+#include <objidl.h>
 #include <functional>
 #include <map>
 #include <optional>
@@ -33,6 +34,11 @@ std::optional<std::string> CopyTaskbarPin(const std::string& source, std::wstrin
 // The program a shortcut starts, or the path itself for anything else.
 dock::ProgramIdentity ShortcutIdentity(const std::string& path);
 std::string ShortcutTarget(const std::string& path);
+// Resolve a versioned WindowsApps executable only if one visible application
+// in the current user's registered package declares that exact relative path.
+std::wstring PackagePinId(const std::string& path);
+std::wstring VisibleApplication(IStream& manifest, std::wstring_view relativeExecutable);
+void InvalidatePackageDetails();
 std::optional<std::string> InstalledAppShortcut(std::string_view appId, std::string_view comparisonIdentity = {});
 // Proven Chrome profile resource comparison, never passed as a launch target.
 std::string ChromeProfileIdentity(std::string_view executable, std::string_view appId,
