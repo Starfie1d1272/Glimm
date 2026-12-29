@@ -246,7 +246,8 @@ bool TargetLogo(IWICImagingFactory* factory,Message& message,const Path& root,co
     if(_wcsicmp(extension.c_str(),L".png")&&_wcsicmp(extension.c_str(),L".jpg")&&
        _wcsicmp(extension.c_str(),L".jpeg"))return false;
     const auto stem=logo.parent_path()/logo.stem();
-    const bool light=lume::platform::windows::ThemeRegistryValue(L"SystemUsesLightTheme",0)!=0;
+    const bool light = message.operation != Operation::ExtractLightForeground &&
+        lume::platform::windows::ThemeRegistryValue(L"SystemUsesLightTheme", 0) != 0;
     // Choose the smallest suitable unplated asset before a plated icon;
     // the final renderer scales the preserved samples. Missing/small assets
     // defer to the Shell's resource resolution rather than guessing other IDs.
@@ -613,7 +614,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int) {
         if(status==WAIT_OBJECT_0)break;
         if(status!=WAIT_OBJECT_0+1){result=5;break;}
         if(message->magic!=Magic||message->version!=Version||
-           (message->operation!=Operation::Extract&&message->operation!=Operation::ExtractMediaThumbnail)||message->pathLength<3||
+           (message->operation != Operation::Extract && message->operation != Operation::ExtractMediaThumbnail &&
+            message->operation != Operation::ExtractLightForeground) || message->pathLength < 3 ||
            message->pathLength>=MaxPath||message->path[message->pathLength]!=L'\0'||
            !message->requestedSide||message->requestedSide>MaxSide||
            wcslen(message->path)!=message->pathLength){result=6;break;}

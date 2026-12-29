@@ -1,5 +1,8 @@
 #include "core/dock/dock_model.h"
 #include "core/ui/page_bridge.h"
+#include "platform/windows/dock/dock_sources.h"
+#include <shlwapi.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -17,6 +20,25 @@ std::string Lower(std::string_view text) {
 const TextKey key = [](std::string_view text) { return Lower(text); };
 }  // namespace
 int main() {
+    {
+        using namespace lume::platform::windows::dock_sources;
+        const auto resolve = [](std::string entries) {
+            const auto xml = "<Package xmlns:uap='urn:test'><Applications>" + entries + "</Applications></Package>";
+            Microsoft::WRL::ComPtr<IStream> stream;
+            stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE*>(xml.data()), static_cast<UINT>(xml.size())));
+            return stream ? VisibleApplication(*stream.Get(), L"bin\\client.exe") : std::wstring{};
+        };
+        const std::string app = "<Application Id='Main' Executable='Bin/Client.exe'><uap:VisualElements/></Application>";
+        const std::string hidden = "<Application Id='Service' Executable='bin/client.exe'>"
+                                   "<uap:VisualElements AppListEntry='none'/></Application>";
+        Check(resolve(app + hidden) == L"Main", "match a visible entry by full relative executable");
+        Check(resolve(hidden).empty(), "never adopt a hidden package entry");
+        Check(resolve(app + "<Application Id='Other' Executable='bin/client.exe'><uap:VisualElements/></Application>").empty(),
+              "ambiguous visible entries keep the original pin");
+        Check(resolve("<Application Id='Other' Executable='other/client.exe'><uap:VisualElements/></Application>").empty(),
+              "a matching basename in another directory has no authority");
+        Check(resolve(app + "<broken>").empty(), "never migrate from partial XML");
+    }
     {
         Preferences prefs, restored;
         std::string encoded;

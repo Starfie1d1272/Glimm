@@ -409,8 +409,10 @@ struct OrganizerIconExtractor::Impl {
         message->result=organizer_icon_ipc::Result::Pending;
         message->width=0;message->height=0;
         message->requestedSide=pixelSize;
-        message->operation=purpose==OrganizerImagePurpose::MediaThumbnail?
-            organizer_icon_ipc::Operation::ExtractMediaThumbnail:organizer_icon_ipc::Operation::Extract;
+        using organizer_icon_ipc::Operation;
+        message->operation = Operation::Extract;
+        if (purpose == OrganizerImagePurpose::MediaThumbnail) message->operation = Operation::ExtractMediaThumbnail;
+        if (purpose == OrganizerImagePurpose::LightForeground) message->operation = Operation::ExtractLightForeground;
         message->pathLength=static_cast<std::uint32_t>(path.size());
         std::copy(path.begin(),path.end(),message->path);message->path[path.size()]=L'\0';
         if(!SetEvent(request.value)){Stop();return {};}

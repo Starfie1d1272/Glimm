@@ -51,6 +51,7 @@ std::atomic_bool openingNotificationArea = false;
 constexpr UINT IconsUpdated = WM_APP + 0x7b1, RecycleDropped = WM_APP + 0x7b5, SummonedDockDismissed = WM_APP + 0x7b6;
 constexpr UINT EdgeSummonRequested = WM_APP + 0x7b7;
 constexpr UINT DockLayoutLost = WM_APP + 0x7bb;
+constexpr UINT ApplicationsChanged = WM_APP + 0x7bc;
 constexpr UINT_PTR SettleTimer = 0x7b2, PollTimer = 0x7b3, PrepareTimer = 0x7b4;
 constexpr UINT_PTR EdgeSummonTimer = 0x7b8, EdgeLeaveTimer = 0x7ba;
 constexpr UINT_PTR MotionTimer = 0x7b9;
@@ -258,7 +259,10 @@ struct DockSession::Impl {
         return prefs.transparent ? M::None : prefs.acrylic ? M::Acrylic : prefs.frosted ? M::Frosted : M::Liquid;
     }
     unsigned iconPixels = 0;
-    OrganizerIconCache icons;
+    // Dock and Launchpad both render with lightForeground = 1.
+    OrganizerIconCache icons{{}, false, MaxIconPaths, OrganizerImagePurpose::LightForeground};
+    ULONG applicationEvents = 0;
+    bool applicationsChanged = false;
     enum class Artwork { Launchpad, RecycleBin, ControlCenter, SystemTray, Count };
     struct ArtworkSlot { std::shared_ptr<const WidgetBitmap> bitmap; bool attempted = false; };
     std::array<ArtworkSlot, static_cast<std::size_t>(Artwork::Count)> artwork;
@@ -742,6 +746,29 @@ struct DockSession::Impl {
             }, iconPixels))
             OutputDebugStringW(L"Glimm Dock icon cache update rejected\n");
     }
+    bool MigratePackagePins(dock::Preferences& next) {
+        bool changed = false;
+        const auto original = next.pinned;
+        for (const auto& path : original) {
+            const auto id = dock_sources::PackagePinId(path);
+            if (id.empty()) continue;
+            const auto link = ShellLocationShortcut(AppsFolderItem(id));
+            if (!link || dock_sources::ShortcutIdentity(*link).appId != OrganizerUtf8(id)) continue;
+            if (dock::IsPinned(next, *link, pathKey)) {
+                dock::Unpin(next, path, pathKey);
+            } else {
+                std::replace(next.pinned.begin(), next.pinned.end(), path, *link);
+            }
+            changed = true;
+        }
+        return changed;
+    }
+    void RestorePackagePins() {
+        auto migrated = prefs;
+        if (!MigratePackagePins(migrated)) return;
+        if (dock::Valid(migrated, pathKey) && Save(migrated)) prefs = std::move(migrated);
+        else diag::Log("dock", "package pin migration deferred");
+    }
     void ResolveTargets() {
         targets.clear();
         for (const auto& path : prefs.pinned) targets.push_back(dock_sources::ShortcutIdentity(path));
@@ -1182,6 +1209,14 @@ struct DockSession::Impl {
         if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
         helper = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
         if (!helper) return false;
+        PIDLIST_ABSOLUTE apps = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderIDList(FOLDERID_AppsFolder, 0, nullptr, &apps))) {
+            SHChangeNotifyEntry entry{apps, TRUE};
+            applicationEvents = SHChangeNotifyRegister(helper, SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+                SHCNE_CREATE | SHCNE_DELETE | SHCNE_UPDATEITEM | SHCNE_UPDATEDIR | SHCNE_RENAMEITEM,
+                ApplicationsChanged, 1, &entry);
+            CoTaskMemFree(apps);
+        }
         current = this;
         hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, WindowEvent, 0, 0,
                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -1211,6 +1246,8 @@ struct DockSession::Impl {
         else icons.Stop();
         launchpadDesktop.clear();
         iconNotificationPending=std::make_shared<std::atomic_bool>(false);
+        if (applicationEvents) SHChangeNotifyDeregister(applicationEvents);
+        applicationEvents = 0;
         if (helper) { DestroyWindow(helper); helper = nullptr; }
         if (current == this) current = nullptr;
     }
@@ -1273,6 +1310,10 @@ struct DockSession::Impl {
             self->CompleteRecycleRequest();
             return 0;
         }
+        if (self && message == ApplicationsChanged) {
+            self->applicationsChanged = true;
+            return 0;
+        }
         if (self && message == IconsUpdated) {
             self->iconNotificationPending->store(false);
             for (std::size_t slot = 0; slot < self->projected.size(); ++slot) self->docks[slot]->RequestPaint();
@@ -1293,6 +1334,18 @@ struct DockSession::Impl {
         if (self && message == WM_TIMER && (w == SettleTimer || w == PollTimer)) {
             if (w == SettleTimer) KillTimer(hwnd, SettleTimer);
             if (self->gameIdle && !self->summoned) return 0;
+            if (self->applicationsChanged && !self->applying) {
+                self->applicationsChanged = false;
+                dock_sources::InvalidatePackageDetails();
+                self->RestorePackagePins();
+                self->ResolveTargets();
+                std::vector<std::wstring> artwork;
+                for (const auto& item : self->items) {
+                    const auto source = OrganizerWide(self->IconPath(item));
+                    if (IsAppsFolderItem(source)) artwork.push_back(source);
+                }
+                if (!artwork.empty()) self->icons.Invalidate(artwork);
+            }
             if (self->motionRunning && !self->motionStart.valid() && !self->animation.Snapshot().running) {
                 self->motionRunning = false;
                 self->LogMotionFailure();
@@ -1469,6 +1522,7 @@ struct DockSession::Impl {
         CancelRestore();
         if (!retry) restoreAttempts = 0;
         applying = true;
+        RestorePackagePins();
         ResolveTargets();
         const bool ok = Runtime(prefs, true);
         if (!ok) {
@@ -1488,6 +1542,10 @@ struct DockSession::Impl {
     bool Apply(dock::Preferences next) {
         if (stopped || applying || !dock::Valid(next, pathKey)) return false;
         applying = true;
+        if (next.pinned != prefs.pinned && MigratePackagePins(next) && !dock::Valid(next, pathKey)) {
+            applying = false;
+            return false;
+        }
         const auto previous = prefs;
         if (next.edge != prefs.edge) {
             collectionPopup.Hide();
