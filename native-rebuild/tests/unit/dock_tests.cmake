@@ -119,3 +119,11 @@ target_link_libraries(lume-dock-launchpad-lifecycle-probe PRIVATE lume-dock-runt
 set_target_properties(lume-dock-launchpad-lifecycle-probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 lume_enable_native_warnings(lume-dock-launchpad-lifecycle-probe)
 add_dependencies(lume-dock-launchpad-lifecycle-probe lume-material-dll)
+
+add_executable(lume-dock-window-tray-test dock_window_tray_test.cpp)
+target_compile_definitions(lume-dock-window-tray-test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_link_libraries(lume-dock-window-tray-test PRIVATE lume-dock-runtime user32 gdi32 shell32 ole32)
+set_target_properties(lume-dock-window-tray-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+lume_enable_native_warnings(lume-dock-window-tray-test)
+add_test(NAME lume-dock-window-tray-test COMMAND lume-dock-window-tray-test)
+set_tests_properties(lume-dock-window-tray-test PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS "isolated;dock")

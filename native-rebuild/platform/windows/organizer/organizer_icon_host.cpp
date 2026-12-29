@@ -481,7 +481,7 @@ bool ShowShellContextMenu(HWND parent,POINT point,const std::vector<std::wstring
         context->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
     }else{
         if(dockSelected&&selected>DockCommandBase&&
-           selected<=DockCommandBase+static_cast<UINT>(DockShellMenuAction::Reveal))
+           selected<=DockCommandBase+static_cast<UINT>(DockShellMenuAction::MinimizeToTray))
             *dockSelected=selected-DockCommandBase;
         if(IsWindow(parent))SetForegroundWindow(parent);
     }

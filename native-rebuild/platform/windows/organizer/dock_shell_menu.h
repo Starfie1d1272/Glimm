@@ -6,7 +6,7 @@ namespace lume::platform::windows {
 enum class DockShellMenuAction : unsigned {
     None, Unavailable, Pin, Unpin, CloseWindow, Settings, Options, Open,
     NewCollection, Remove, CloseDock, NoneMaterial, Liquid, Frosted, Acrylic,
-    AddStartMenu, RenameCollection, DeleteCollection, Reveal
+    AddStartMenu, RenameCollection, DeleteCollection, Reveal, MinimizeToTray
 };
 
 struct DockShellMenuOptions {
@@ -18,13 +18,13 @@ struct DockShellMenuOptions {
 inline constexpr UINT DockShellMenuResultMessage=WM_APP+0x6c4;
 inline constexpr std::uint32_t DockShellMenuBit(DockShellMenuAction action) {
     const auto id=static_cast<unsigned>(action);
-    return id>=2&&id<=static_cast<unsigned>(DockShellMenuAction::Reveal)?1u<<id:0;
+    return id>=2&&id<=static_cast<unsigned>(DockShellMenuAction::MinimizeToTray)?1u<<id:0;
 }
 inline constexpr auto DockShellMenuMaterialBits=DockShellMenuBit(DockShellMenuAction::NoneMaterial)|
     DockShellMenuBit(DockShellMenuAction::Liquid)|DockShellMenuBit(DockShellMenuAction::Frosted)|
     DockShellMenuBit(DockShellMenuAction::Acrylic);
 inline constexpr bool ValidDockShellMenuOptions(DockShellMenuOptions options) {
-    constexpr auto allowed=(DockShellMenuBit(DockShellMenuAction::Reveal)<<1)-4;
+    constexpr auto allowed=(DockShellMenuBit(DockShellMenuAction::MinimizeToTray)<<1)-4;
     return options.actions&&!(options.actions&~allowed)&&
         (options.material==DockShellMenuAction::None||
          (DockShellMenuBit(options.material)&DockShellMenuMaterialBits));
@@ -44,6 +44,7 @@ inline bool AppendDockShellMenu(HMENU root,DockShellMenuOptions options,UINT com
         add(menu,A::Reveal,L"打开文件所在位置",L"Open file location")&&
         add(menu,A::Pin,taskbarMirror?L"保留到 Dock":L"固定到 Dock",taskbarMirror?L"Keep in Dock":L"Pin to Dock")&&
         add(menu,A::Unpin,taskbarMirror?L"从 Dock 隐藏":L"从 Dock 移除",taskbarMirror?L"Hide from Dock":L"Remove from Dock")&&
+        add(menu,A::MinimizeToTray,L"最小化到托盘",L"Minimize to tray")&&
         add(menu,A::CloseWindow,L"关闭窗口",L"Close window")&&
         add(menu,A::RenameCollection,L"重命名集合",L"Rename collection")&&
         add(menu,A::DeleteCollection,L"删除集合",L"Delete collection")&&

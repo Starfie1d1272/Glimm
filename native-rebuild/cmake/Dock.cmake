@@ -10,6 +10,8 @@ lume_enable_native_warnings(lume-top-bar-runtime)
 add_library(lume-dock-runtime STATIC
   platform/windows/dock/package_pin.cpp
   platform/windows/dock/dock_sources.cpp
+  platform/windows/dock/window_icon.cpp
+  platform/windows/dock/window_tray.cpp
   platform/windows/dock/dock_desktop_layer.cpp
   platform/windows/dock/dock_window.cpp
   platform/windows/dock/launchpad_window.cpp)
