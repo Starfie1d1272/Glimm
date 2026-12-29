@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 #include <chrono>
+#include <thread>
 
 namespace lume::platform::windows {
 namespace {
@@ -18,6 +19,9 @@ constexpr UINT_PTR PollTimer = 1;
 constexpr std::size_t MaxEntries = 32, MaxJournalBytes = 32 * 1024;
 constexpr UINT RestoreCommand = 1, CloseCommand = 2;
 constexpr auto MarkerValue = static_cast<ULONG_PTR>(1);
+// All tray sessions live on the shell thread. Retain in-flight workers across
+// Dock shutdown/recreation in that process; the worker never touches this map.
+std::map<std::wstring, std::shared_future<void>> liveOperations;
 
 HWND Handle(const DockWindowIdentity& value) {
     return reinterpret_cast<HWND>(static_cast<ULONG_PTR>(value.handle));
@@ -70,9 +74,10 @@ std::optional<DockWindowIdentity> IdentifyDockWindow(HWND hwnd) {
     return DockWindowIdentity{reinterpret_cast<std::uintptr_t>(hwnd), ticks, pid, thread};
 }
 
-WindowTray::WindowTray(HINSTANCE instance, settings::IFileStore& files, std::string path, std::function<void()> failed, NotifyIcon port)
+WindowTray::WindowTray(HINSTANCE instance, settings::IFileStore& files, std::string path, std::function<void()> failed, NotifyIcon port, ShowWindowPort show)
     : instance_(instance), files_(files), path_(std::move(path)), failed_(std::move(failed)),
-      notifyIcon_(port ? std::move(port) : NotifyIcon{Shell_NotifyIconW}) { Recover(); }
+      notifyIcon_(port ? std::move(port) : NotifyIcon{Shell_NotifyIconW}),
+      showWindow_(show ? std::move(show) : ShowWindowPort{ShowWindow}) { Recover(); }
 WindowTray::~WindowTray() { RestoreAll(); }
 
 bool WindowTray::Create() {
@@ -132,6 +137,8 @@ void WindowTray::Recover() {
             // Old records lack a hide completion proof. Conservatively adopt
             // them as pending; a currently visible window may hide later.
             entry.hidePending = item.value("hidePending", true);
+            if (const auto operation = liveOperations.find(marker); operation != liveOperations.end())
+                entry.operation = operation->second;
             entries_.emplace(nextId_++, std::move(entry));
         }
     } catch (...) { blocked_ = true; entries_.clear(); return; }
@@ -165,18 +172,60 @@ void WindowTray::Remove(UINT id) {
     if (found == entries_.end()) return;
     if (WindowMatch(found->second.identity, found->second.marker) == Match::Exact)
         RemovePropW(Handle(found->second.identity), found->second.marker.c_str());
+    liveOperations.erase(found->second.marker);
     DeleteIcon(id); entries_.erase(found);
     // A failed removal leaves a harmless stale journal; its marker is gone.
     Save();
 }
 
+bool WindowTray::StartOperation(Entry& entry, bool hide) {
+    if (entry.operation.valid() || WindowMatch(entry.identity, entry.marker) != Match::Exact) return false;
+    const auto identity = entry.identity;
+    const auto marker = entry.marker;
+    const bool activate = entry.activateAfterRestore || entry.closeAfterRestore;
+    const bool maximize = entry.wasMaximized;
+    // ShowWindow synchronizes with the target UI, unlike two queued ShowWindowAsync
+    // requests which a remote application can ignore or reorder. A packaged task
+    // does not block the Dock thread or future destruction if that UI stalls.
+    // The worker owns only values, never WindowTray or any live Entry reference.
+    // The durable journal is written before launch and retained across exit.
+    try {
+        std::packaged_task<void()> task([identity, marker, hide, activate, maximize, show = showWindow_] {
+            const auto hwnd = Handle(identity);
+            if (WindowMatch(identity, marker) != Match::Exact) return;
+            if (hide) {
+                show(hwnd, SW_MINIMIZE);
+                if (WindowMatch(identity, marker) == Match::Exact) show(hwnd, SW_HIDE);
+            } else {
+                show(hwnd, SW_SHOW);
+                if (WindowMatch(identity, marker) == Match::Exact)
+                    show(hwnd, activate ? (maximize ? SW_SHOWMAXIMIZED : SW_RESTORE) : SW_SHOWMINNOACTIVE);
+            }
+        });
+        auto result = task.get_future().share();
+        liveOperations.insert_or_assign(marker, result);
+        std::thread(std::move(task)).detach();
+        entry.operation = std::move(result);
+        entry.requestedAt = GetTickCount64();
+        return true;
+    } catch (...) { liveOperations.erase(marker); return false; }
+}
+
 bool WindowTray::Hide(HWND hwnd, bool english) {
-    if (blocked_ || stopped_ || entries_.size() >= MaxEntries || !Eligible(hwnd) ||
-        std::any_of(entries_.begin(), entries_.end(), [hwnd](const auto& entry) {
-            return Handle(entry.second.identity) == hwnd;
-        })) return false;
+    if (blocked_ || stopped_ || !Eligible(hwnd)) return false;
     const auto identity = IdentifyDockWindow(hwnd);
     if (!identity || identity->process == GetCurrentProcessId() || pending_.valid() || !Create()) return false;
+    const auto existing = std::find_if(entries_.begin(), entries_.end(), [hwnd](const auto& entry) {
+        return Handle(entry.second.identity) == hwnd;
+    });
+    if (existing != entries_.end()) {
+        const auto& entry = existing->second;
+        // Explicit retry of a visible unresolved record, including one made
+        // by the previous asynchronous implementation. Keep its original
+        // marker and recovery record; never create a duplicate notification.
+        if (!entry.hidePending || entry.operation.valid() || WindowMatch(*identity, entry.marker) != Match::Exact)
+            return false;
+    } else if (entries_.size() >= MaxEntries) return false;
     pendingIdentity_ = *identity; pendingEnglish_ = english;
     try { pending_ = std::async(std::launch::async, [hwnd] { return ReadWindowIcon(hwnd); }); }
     catch (...) { return false; }
@@ -186,6 +235,26 @@ bool WindowTray::Hide(HWND hwnd, bool english) {
 bool WindowTray::CompleteHide(DockWindowIdentity identity, std::optional<WindowIcon> icon, bool english) {
     const HWND hwnd = Handle(identity);
     if (stopped_ || !icon || !Eligible(hwnd) || IdentifyDockWindow(hwnd) != identity) return false;
+    const auto existing = std::find_if(entries_.begin(), entries_.end(), [&](const auto& entry) {
+        return entry.second.identity == identity;
+    });
+    if (existing != entries_.end()) {
+        auto& entry = existing->second;
+        if (!entry.hidePending || entry.operation.valid() || WindowMatch(identity, entry.marker) != Match::Exact)
+            return false;
+        std::array<wchar_t, 256> title{};
+        GetWindowTextW(hwnd, title.data(), static_cast<int>(title.size()));
+        if (!title[0]) return false;
+        if (!entry.icon) {
+            entry.title = title.data(); entry.icon = std::move(icon); entry.english = english;
+            if (!AddIcon(existing->first, entry)) { entry.icon.reset(); return false; }
+        }
+        WINDOWPLACEMENT placement{}; placement.length = sizeof(placement);
+        entry.wasMaximized = IsZoomed(hwnd) || (GetWindowPlacement(hwnd, &placement) &&
+            (placement.flags & WPF_RESTORETOMAXIMIZED));
+        entry.restoring = entry.closeAfterRestore = entry.activateAfterRestore = false;
+        return Save() && StartOperation(entry, true);
+    }
     Entry entry; entry.identity = identity; entry.marker = Marker();
     std::array<wchar_t, 256> title{};
     GetWindowTextW(hwnd, title.data(), static_cast<int>(title.size()));
@@ -197,36 +266,20 @@ bool WindowTray::CompleteHide(DockWindowIdentity identity, std::optional<WindowI
     if (!SetPropW(hwnd, entry.marker.c_str(), reinterpret_cast<HANDLE>(MarkerValue))) return false;
     const auto id = nextId_++;
     auto& stored = entries_.emplace(id, std::move(entry)).first->second;
-    if (!AddIcon(id, stored) || !Save()) { Remove(id); return false; }
-    // Both the visible tray entry and durable recovery record exist before
-    // changing the foreign window. Never post WM_CLOSE during minimization.
-    stored.requestedAt = GetTickCount64();
-    if (WindowMatch(stored.identity, stored.marker) != Match::Exact ||
-        !ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE) || !ShowWindowAsync(hwnd, SW_HIDE)) {
-        // No hide request was accepted, so there cannot be a late hide.
-        Remove(id); return false;
-    }
+    if (!AddIcon(id, stored) || !Save() || !StartOperation(stored, true)) { Remove(id); return false; }
     return true;
 }
-
 void WindowTray::Restore(UINT id, bool activate, bool close) {
     const auto found = entries_.find(id);
     if (found == entries_.end()) return;
     auto& entry = found->second;
-    const HWND hwnd = Handle(entry.identity);
     const auto match = WindowMatch(entry.identity, entry.marker);
     if (match == Match::Invalid) { Remove(id); return; }
     entry.restoring = true; entry.closeAfterRestore = close; entry.activateAfterRestore = activate;
     // A pending asynchronous hide may be delivered long after this call.
     // Wait for actual hidden state; otherwise a restore could race the hide.
     if (match != Match::Exact || entry.hidePending) return;
-    entry.requestedAt = GetTickCount64();
-    // User chooses Restore or Close explicitly. Closing first shows the
-    // original window so any application-owned save prompt remains reachable.
-    if (activate || close) {
-        ShowWindowAsync(hwnd, entry.wasMaximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
-        SetForegroundWindow(hwnd);
-    } else ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+    StartOperation(entry, false);
 }
 void WindowTray::Poll() {
     if (!stopped_ && pending_.valid() && pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -242,11 +295,29 @@ void WindowTray::Poll() {
         const auto match = WindowMatch(entry.identity, entry.marker);
         if (match == Match::Invalid) { removed.push_back(id); continue; }
         if (match == Match::Unknown) continue; // query failure is not window destruction
+        bool completed = false;
+        if (entry.operation.valid()) {
+            if (entry.operation.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+            try { entry.operation.get(); } catch (...) {}
+            entry.operation = {};
+            liveOperations.erase(entry.marker);
+            completed = true;
+        }
         if (entry.hidePending) {
-            // ShowWindowAsync confirms only enqueue. Keep the notification,
-            // marker and durable journal until the hide is observed, however
-            // long the foreign thread takes.
-            if (IsWindowVisible(hwnd)) continue;
+            // Legacy pending records have no completion evidence: a currently
+            // visible window could still receive a queued hide. A completed
+            // synchronous worker has no more window operations to deliver.
+            if (IsWindowVisible(hwnd)) {
+                if (completed) {
+                    if (entry.icon && failed_ && !stopped_) failed_();
+                    if (entry.restoring && (entry.activateAfterRestore || entry.closeAfterRestore)) {
+                        entry.hidePending = false;
+                        Save();
+                        restore.push_back(id);
+                    } else removed.push_back(id);
+                }
+                continue;
+            }
             entry.hidePending = false;
             Save(); // a failed write leaves the conservative pending record
             if (!IsIconic(hwnd)) {
@@ -259,9 +330,7 @@ void WindowTray::Poll() {
         if (entry.restoring) {
             if (!IsWindowVisible(hwnd)) {
                 if (now - entry.requestedAt >= 3000 && !IsHungAppWindow(hwnd)) {
-                    entry.requestedAt = now;
-                    ShowWindowAsync(hwnd, entry.activateAfterRestore || entry.closeAfterRestore ?
-                        (entry.wasMaximized ? SW_SHOWMAXIMIZED : SW_RESTORE) : SW_SHOWMINNOACTIVE);
+                    StartOperation(entry, false);
                 }
                 continue;
             }
@@ -285,7 +354,7 @@ void WindowTray::RestoreAll() {
     stopped_ = true;
     for (auto& [id, entry] : entries_) {
         entry.restoring = true; entry.closeAfterRestore = false; entry.activateAfterRestore = false;
-        if (WindowMatch(entry.identity, entry.marker) == Match::Exact) ShowWindowAsync(Handle(entry.identity), SW_SHOWMINNOACTIVE);
+        if (!entry.hidePending) StartOperation(entry, false);
     }
     for (unsigned attempt = 0; attempt < 20 && !entries_.empty(); ++attempt) {
         Poll();

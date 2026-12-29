@@ -167,6 +167,44 @@ void DelayedHide() {
     Check(WaitFor([&] { return !files.Exists("journal") && IsWindowVisible(child.window); }, 7000),
         "requested restore waits for delayed hide then actual visibility");
 }
+void RetryRecovered() {
+    Child child;
+    const auto identity = IdentifyDockWindow(child.window);
+    Check(identity.has_value(), "retry identity");
+    const std::wstring marker = L"Glimm.Dock.Tray.{29C10E6A-7209-4F55-B8B2-D3EBA421D197}";
+    Check(SetPropW(child.window, marker.c_str(), reinterpret_cast<HANDLE>(1)) != FALSE, "retry marker");
+    Files files; TrayPort port;
+    files.Write("journal", Journal(*identity, marker));
+    WindowTray tray(GetModuleHandleW(nullptr), files, "journal", {}, [&](DWORD c, NOTIFYICONDATAW* d) { return port(c, d); });
+    Check(tray.Hide(child.window, true), "explicit retry of preexisting visible unresolved record");
+    Check(WaitFor([&] { return !IsWindowVisible(child.window) && IsIconic(child.window) && !Pending(files); }),
+          "synchronous ordered minimize and hide completes recovered record");
+    Check(port.owner && port.id && GetPropW(child.window, marker.c_str()) == reinterpret_cast<HANDLE>(1),
+          "reuse exact durable marker and create one tray icon");
+    PostMessageW(port.owner, WM_APP + 0x700, port.id, WM_LBUTTONUP);
+    Check(WaitFor([&] { return IsWindowVisible(child.window) && !IsIconic(child.window) && !files.Exists("journal"); }),
+          "synchronous show and restore resolves exact original window");
+}
+void RejectedHide() {
+    Child child;
+    Files files; TrayPort port; int failures = 0;
+    WindowTray tray(GetModuleHandleW(nullptr), files, "journal", [&] { ++failures; },
+        [&](DWORD c, NOTIFYICONDATAW* d) { return port(c, d); },
+        [](HWND hwnd, int command) -> BOOL {
+            if (command == SW_MINIMIZE) { Sleep(800); return TRUE; }
+            if (command == SW_HIDE) return TRUE; // completed but ineffective
+            return ShowWindow(hwnd, command);
+        });
+    Check(tray.Hide(child.window, true), "attempt rejected hide");
+    Check(WaitFor([&] { return failures == 1 && !files.Exists("journal"); }),
+          "completed visible hide failure retires tray record");
+    Check(IsWindowVisible(child.window), "failed hide leaves original visible");
+    Check(tray.Hide(child.window, true), "retry after completed rejection");
+    Check(WaitFor([&] { return port.owner && port.id && Pending(files); }), "retry registered");
+    PostMessageW(port.owner, WM_APP + 0x700, port.id, WM_LBUTTONUP);
+    Check(WaitFor([&] { return failures == 2 && !files.Exists("journal") && IsWindowVisible(child.window); }),
+          "restore requested while failed hide pending is not stranded");
+}
 void PendingStartup() {
     Child child;
     const auto identity = IdentifyDockWindow(child.window);
@@ -286,5 +324,5 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && !wcscmp(argv[1], L"--fixture-empty")) return Fixture(false, true);
     if (argc > 1 && !wcscmp(argv[1], L"--fixture-delay")) return Fixture(false, false, true);
     if (argc > 1 && !wcscmp(argv[1], L"--tray-smoke")) { TraySmoke(); return 0; }
-    Icon(); Recovery(); DelayedHide(); PendingStartup(); PendingExit(); ExplorerFailure(); FairSchedule(); return 0;
+    Icon(); Recovery(); DelayedHide(); RetryRecovered(); RejectedHide(); PendingStartup(); PendingExit(); ExplorerFailure(); FairSchedule(); return 0;
 }

@@ -27,7 +27,8 @@ std::optional<DockWindowIdentity> IdentifyDockWindow(HWND);
 class WindowTray final {
 public:
     using NotifyIcon = std::function<BOOL(DWORD, NOTIFYICONDATAW*)>;
-    WindowTray(HINSTANCE, settings::IFileStore&, std::string journalPath, std::function<void()> failed = {}, NotifyIcon port = {});
+    using ShowWindowPort = std::function<BOOL(HWND, int)>;
+    WindowTray(HINSTANCE, settings::IFileStore&, std::string journalPath, std::function<void()> failed = {}, NotifyIcon port = {}, ShowWindowPort show = {});
     ~WindowTray();
     WindowTray(const WindowTray&) = delete;
     WindowTray& operator=(const WindowTray&) = delete;
@@ -42,6 +43,7 @@ private:
         ULONGLONG requestedAt = 0;
         bool restoring = false, closeAfterRestore = false, english = false, activateAfterRestore = false, wasMaximized = false;
         bool hidePending = true;
+        std::shared_future<void> operation;
     };
     HINSTANCE instance_;
     settings::IFileStore& files_;
@@ -52,10 +54,12 @@ private:
     std::map<UINT, Entry> entries_;
     std::function<void()> failed_;
     NotifyIcon notifyIcon_;
+    ShowWindowPort showWindow_;
     std::future<std::optional<WindowIcon>> pending_;
     DockWindowIdentity pendingIdentity_;
     bool pendingEnglish_ = false;
     bool CompleteHide(DockWindowIdentity, std::optional<WindowIcon>, bool english);
+    bool StartOperation(Entry&, bool hide);
     bool Create();
     bool Save();
     void Recover();
