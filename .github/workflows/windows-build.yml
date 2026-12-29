@@ -64,7 +64,7 @@ jobs:
                 # cannot be narrowed safely. Run the complete qualification.
                 foreach ($path in $changed) {
                   if ($path -notmatch '^(native-rebuild/|\.github/workflows/windows-build\.yml$)') { continue }
-                  if ($path -match '^(\.github/workflows/|native-rebuild/(cmake/|CMake[^/]*$|third_party/))') {
+                  if ($path -match '^(\.github/workflows/|native-rebuild/(cmake/|CMake[^/]*$|third_party/|core/widget/widget_preferences\.(cpp|h)$|platform/windows/widget_ui/|apps/shell/desktop_application\.(cpp|h)$))') {
                     $all = $true
                     break
                   }
