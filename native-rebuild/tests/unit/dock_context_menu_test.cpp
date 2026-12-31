@@ -7,6 +7,9 @@
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/dock/dock_sources.h"
+#include "platform/windows/dock/dock_target_repair.h"
+#include <shlobj.h>
+#include <wrl/client.h>
 #include "platform/windows/organizer/organizer_icon_client.h"
 #include "platform/windows/organizer/organizer_text.h"
 #include "platform/windows/ui_stall_trace.h"
@@ -145,6 +148,143 @@ void Pump(DWORD ms) {
         Sleep(2);
     } while (GetTickCount64() < end);
 }
+void PinRepairScenario() {
+    using namespace lume;
+    using namespace platform::windows;
+    using Microsoft::WRL::ComPtr;
+    namespace fs = std::filesystem;
+    Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize shortcut fixture COM");
+    wchar_t module[32768]{};
+    Check(GetModuleFileNameW(nullptr, module, ARRAYSIZE(module)) > 0, "locate fixture binary");
+    const auto bin = fs::path(module).parent_path();
+    const auto root = bin / (L"pin-repair-fixture-" + std::to_wstring(GetCurrentProcessId()));
+    Check(fs::create_directory(root), "create task-specific fixture folder");
+    const auto install = [&](const fs::path& image) {
+        fs::create_directories(image.parent_path());
+        Check(fs::copy_file(bin / L"lume-dock-pin-launch-fixture.exe", image), "install isolated marker executable");
+    };
+    const auto argumentTarget = root / L"ArgsFixture.exe";
+    const auto stale = root / L"GlimmFixture" / L"app-1.0" / L"GlimmFixture.exe";
+    const auto upgrade = root / L"GlimmFixture" / L"app-2.0" / L"GlimmFixture.exe";
+    const auto duplicate = root / L"GlimmFixture" / L"app-02.0" / L"GlimmFixture.exe";
+    const auto argumentLink = root / L"args.lnk";
+    const auto registeredLink = root / L"registered.lnk";
+    const auto elevatedLink = root / L"elevated.lnk";
+    const auto versionLink = root / L"updated.lnk";
+    install(argumentTarget);
+    install(stale);
+    const auto makeLink = [&](const fs::path& path, const fs::path& image, const wchar_t* args, bool elevated = false) {
+        ComPtr<IShellLinkW> link;
+        ComPtr<IPersistFile> file;
+        Check(SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+              SUCCEEDED(link->SetPath(image.c_str())) && SUCCEEDED(link->SetArguments(args)) &&
+              SUCCEEDED(link.As(&file)), "create real Windows shortcut");
+        if (elevated) {
+            ComPtr<IShellLinkDataList> data;
+            DWORD flags = 0;
+            Check(SUCCEEDED(link.As(&data)) && SUCCEEDED(data->GetFlags(&flags)) &&
+                  SUCCEEDED(data->SetFlags(flags | SLDF_RUNAS_USER)), "mark elevated launcher without running it");
+        }
+        Check(SUCCEEDED(file->Save(path.c_str(), TRUE)), "save shortcut fixture");
+    };
+    makeLink(argumentLink, argumentTarget, L"--tag=\"keep spaces\"");
+    makeLink(registeredLink, argumentTarget, L"");
+    makeLink(elevatedLink, argumentTarget, L"", true);
+    makeLink(versionLink, stale, L"");
+    std::vector<dock_sources::DockShortcutCache::RegisteredApp> catalog{{L"Glimm.Fixture", argumentTarget.native()}};
+    dock_sources::DockShortcutCache cache([&] { return catalog; });
+    cache.Refresh({argumentLink.u8string(), registeredLink.u8string(), elevatedLink.u8string(), versionLink.u8string()});
+    Check(cache.LaunchPath(argumentLink.u8string()) == argumentLink.u8string(), "existing argument link is untouched");
+    Check(fs::remove(registeredLink) && fs::remove(elevatedLink), "simulate deleted registered and elevated links");
+    cache.Refresh({argumentLink.u8string(), registeredLink.u8string(), elevatedLink.u8string(), versionLink.u8string()});
+    Check(cache.LaunchPath(registeredLink.u8string()) == "shell:AppsFolder\\Glimm.Fixture",
+          "only a previously observed ordinary link can use its unique registered app");
+    Check(cache.LaunchPath(elevatedLink.u8string()).empty() && cache.LaunchPath((root / L"unknown.lnk").u8string()).empty(),
+          "never infer an unknown or formerly elevated link");
+    catalog.push_back({L"Glimm.OtherFixture", argumentTarget.native()});
+    Check(cache.LaunchPath(registeredLink.u8string()).empty(), "multiple registered identities cannot recover a deleted link");
+    Check(fs::remove(stale), "simulate uninstalled previous version");
+    for (const auto* host : {L"wsl", L"chrome"}) {
+        auto file = std::wstring(host) + L".exe";
+        const auto obsoleteHost = root / host / L"app-1.0" / file;
+        install(root / host / L"app-2.0" / file);
+        Check(dock_sources::RepairDockTarget(obsoleteHost.u8string()) == obsoleteHost.u8string(),
+              "remote application and PWA hosts cannot be inferred as ordinary installations");
+    }
+
+    Files files;
+    dock::Preferences prefs;
+    prefs.enabled = prefs.transparent = true;
+    prefs.lumeVisible = prefs.showRunning = prefs.showStartMenu = prefs.launchpadEnabled =
+        prefs.controlCenter = prefs.showNotificationArea = false;
+    prefs.pinned = {argumentLink.u8string(), stale.u8string()};
+    Check(dock::Encode(prefs, files.values["pin-repair.json"]), "store fixture pins in memory");
+    const auto expected = files.values["pin-repair.json"];
+    std::vector<std::string> dispatches;
+    lume::shell::DockSessionOptions options{"pin-repair.json", true};
+    options.pinnedDispatchObserved = [&](const std::string& path) {
+        std::printf("pin dispatch: %s\n", path.c_str());
+        std::fflush(stdout);
+        dispatches.push_back(path);
+    };
+    DockSession session(GetModuleHandleW(nullptr), std::move(options), {}, {}, {}, [] { return false; }, &files);
+    Check(session.Restore() && session.Running(), "show real Dock on isolated desktop");
+    const auto click = [&](std::size_t index) {
+        const auto window = session.Handle();
+        SendMessageW(window, WM_MOUSELEAVE, 0, 0);
+        const auto bounds = session.PinnedBoundsForVerification(prefs.pinned[index]);
+        Check(bounds.has_value(), "the exact configured pin has current native icon bounds");
+        POINT center{bounds->left + (bounds->right - bounds->left) / 2,
+                     bounds->top + (bounds->bottom - bounds->top) / 2};
+        Check(ScreenToClient(window, &center) != FALSE, "convert the actual icon center to client coordinates");
+        const auto point = MAKELPARAM(center.x, center.y);
+        std::printf("pin[%zu] actual center x=%ld y=%ld dpi=%u\n", index, center.x, center.y, GetDpiForWindow(window));
+        std::fflush(stdout);
+        SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        SendMessageW(window, WM_LBUTTONUP, 0, point);
+    };
+    const auto invocations = [](fs::path image) {
+        image.replace_extension(L".invocations");
+        std::ifstream stream(image, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto waitForLaunch = [&](const fs::path& image, const char* line) {
+        const auto end = GetTickCount64() + 3500;
+        do { Pump(20); } while (invocations(image).empty() && GetTickCount64() < end);
+        Pump(350);
+        const auto observed = invocations(image);
+        if (observed != line)
+            std::fprintf(stderr, "launch probe image=%s expected=%s observed=%s (size=%zu) state=%s\n",
+                         image.u8string().c_str(), line, observed.c_str(), observed.size(), OrganizerUtf8(session.State()).c_str());
+
+        Check(observed == line, "exactly one real dispatch with the expected launch contract");
+    };
+    Pump(350);
+    click(0);
+    Check(dispatches == std::vector<std::string>{argumentLink.u8string()}, "ordinary link click dispatches the exact original pin");
+    waitForLaunch(argumentTarget, "args\n");
+    install(upgrade);
+    Check(cache.MatchingTarget(versionLink.u8string(), stale.u8string()) == upgrade.u8string() &&
+          cache.LaunchPath(versionLink.u8string()) == versionLink.u8string(),
+          "safe intact shortcut matches the upgraded window but continues to launch its original link");
+    click(1);
+    Check(dispatches == std::vector<std::string>{argumentLink.u8string(), upgrade.u8string()},
+          "upgraded pin click dispatches exactly the new executable");
+    waitForLaunch(upgrade, "bare\n");
+    install(duplicate);
+    click(1);
+    Pump(700);
+    Check(dispatches == std::vector<std::string>{argumentLink.u8string(), upgrade.u8string()} &&
+          invocations(upgrade) == "bare\n" && invocations(duplicate).empty(), "ambiguous version repair issues no launch");
+    Check(files.values["pin-repair.json"] == expected && session.Snapshot().pinned == prefs.pinned,
+          "repair never rewrites configured pins or their saved preferences");
+    Check(fs::remove(argumentLink), "simulate deletion of the previously used argument link");
+    Check(cache.LaunchPath(argumentLink.u8string()).empty(), "a missing argument link cannot be replaced by a bare launch");
+    session.Shutdown();
+    if (fs::canonical(root).parent_path() == fs::canonical(bin)) fs::remove_all(root);
+    CoUninitialize();
+}
+
 void ToggleLatencyProbe(bool animation = false) {
     using namespace lume;
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize toggle fixture COM");
@@ -1233,6 +1373,11 @@ void DragGhostProbe(bool acrylic = false) {
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc > 1 && wcscmp(argv[1], L"--pin-repair-scenario") == 0) {
+        PinRepairScenario();
+        std::puts("PASS isolated Dock pin repair, preserved arguments, and ambiguous-link rejection");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--toggle-latency-scenario") == 0) {
         ToggleLatencyProbe();
         std::puts("PASS isolated real Dock repeated toggle latency and first-frame icons");
@@ -1274,7 +1419,9 @@ int wmain(int argc, wchar_t** argv) {
     const bool animationToggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
     const bool topBarOnly = argc > 1 && wcscmp(argv[1],L"--topbar-lifecycle") == 0;
-    auto command = std::wstring(L"\"") + executable + (topBarOnly ? L"\" --topbar-lifecycle-scenario" :
+    const bool pinRepairOnly = argc > 1 && wcscmp(argv[1], L"--pin-repair") == 0;
+    auto command = std::wstring(L"\"") + executable + (pinRepairOnly ? L"\" --pin-repair-scenario" :
+        topBarOnly ? L"\" --topbar-lifecycle-scenario" :
         animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :

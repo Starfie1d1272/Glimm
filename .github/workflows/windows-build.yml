@@ -42,7 +42,7 @@ jobs:
           # PR checkout is the merge commit: diff against its base, not the last push.
           $all = $env:GITHUB_EVENT_NAME -ne 'pull_request'
           $groups = [ordered]@{
-            selected = '^native-rebuild/(platform/windows/dock/|core/dock/|apps/shell/(dock_session\.cpp|top_bar_session\.(cpp|h))$|platform/windows/control_center/|platform/windows/menu_bar/|platform/windows/widget_ui/(desktop_context|desktop_level|window_layer_policy)\.h$|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|platform/windows/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/(control_center_native|organizer_(icon_host|icons|desktop|model|session)|window_layer_policy|dynamic_island|dock_(application_layer|model|interaction|context_menu|window_tray)|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)'
+            selected = '^native-rebuild/(platform/windows/dock/|core/dock/|apps/shell/(dock_session\.cpp|top_bar_session\.(cpp|h))$|platform/windows/control_center/|platform/windows/menu_bar/|platform/windows/widget_ui/(desktop_context|desktop_level|window_layer_policy)\.h$|platform/windows/calendar/|platform/windows/calendar_runtime\.cpp$|platform/windows/application_settings/|core/application_settings/|core/organizer/|platform/windows/organizer/|apps/shell/organizer_session\.cpp$|tests/unit/dock_pin_launch_fixture\.cpp$|tests/unit/(control_center_native|organizer_(icon_host|icons|desktop|model|session)|window_layer_policy|dynamic_island|dock_(application_layer|model|interaction|context_menu|window_tray)|application_settings_(service|session|file)|native_calendar_window)_test\.cpp$)'
             shell_selected = '^native-rebuild/(platform/windows/(taskbar|desktop_icons)/|core/(taskbar|desktop_icons|diagnostics)/|apps/shell/(self_check|diagnostic_operations|taskbar_session)\.cpp$|tests/unit/(taskbar_.*|desktop_icons_.*|diagnostic_report)_test\.cpp$)'
             install_selected = '^(\.github/workflows/windows-build\.yml$|native-rebuild/(packaging/|apps/setup-shutdown/|apps/shell/(desktop_application|application_settings_session)\.cpp$|platform/windows/(installer_shutdown\.|product_identity\.h$|application_settings/|shell_activation\.|local_settings_file_store\.)|core/application_settings/|tests/(scripts/glimm-installer-smoke\.ps1$|unit/installer_shutdown_test\.cpp$)))'
             performance_selected = '^(\.github/workflows/windows-build\.yml$|native-rebuild/(platform/windows/performance/|core/performance/|apps/shell/performance_session\.cpp$|platform/windows/dynamic_island/island_window\.cpp$|core/widget/widget_preferences\.(cpp|h)$|tests/unit/performance_(runtime|session)_test\.cpp$))'
@@ -164,7 +164,7 @@ jobs:
         shell: pwsh
         run: |
           $ctest = Join-Path (Split-Path $env:GLIMM_CMAKE) 'ctest.exe'
-          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-dock-(model|interaction|window-tray)-test$'
+          & $ctest --test-dir ../build-artifacts/native-rebuild/release --output-on-failure --no-tests=error -R '^lume-dock-(model|interaction|window-tray|pin-repair)-test$'
           exit $LASTEXITCODE
       - name: Check application settings and startup ownership
         if: steps.fixtures.outputs.selected == 'true'
