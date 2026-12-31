@@ -220,7 +220,14 @@ void PinRepairScenario() {
     prefs.pinned = {argumentLink.u8string(), stale.u8string()};
     Check(dock::Encode(prefs, files.values["pin-repair.json"]), "store fixture pins in memory");
     const auto expected = files.values["pin-repair.json"];
-    DockSession session(GetModuleHandleW(nullptr), {"pin-repair.json", true}, {}, {}, {}, [] { return false; }, &files);
+    std::vector<std::string> dispatches;
+    lume::shell::DockSessionOptions options{"pin-repair.json", true};
+    options.pinnedActivationTrace = [&](const char* stage, const std::string& value) {
+        std::printf("pin trace: %s %s\n", stage, value.c_str());
+        std::fflush(stdout);
+        if (!std::strcmp(stage, "dispatch")) dispatches.push_back(value);
+    };
+    DockSession session(GetModuleHandleW(nullptr), std::move(options), {}, {}, {}, [] { return false; }, &files);
     Check(session.Restore() && session.Running(), "show real Dock on isolated desktop");
     const std::vector<dock::Item> projection{{dock::Kind::Pinned}, {dock::Kind::Pinned}};
     const auto click = [&](std::size_t index) {
@@ -246,21 +253,36 @@ void PinRepairScenario() {
         if (observed != line)
             std::fprintf(stderr, "launch probe image=%s expected=%s observed=%s (size=%zu) state=%s\n",
                          image.u8string().c_str(), line, observed.c_str(), observed.size(), OrganizerUtf8(session.State()).c_str());
+        if (observed.empty() && image == upgrade) {
+            // Diagnose the unchanged desktop-launch endpoint independently
+            // without retrying or accepting the failed repaired-pin dispatch.
+            const auto probe = image.parent_path() / L"baseline-direct-launch.exe";
+            install(probe);
+            const bool requested = OpenDesktopApplication(probe.native());
+            const auto probeDeadline = GetTickCount64() + 3500;
+            do { Pump(20); } while (invocations(probe).empty() && GetTickCount64() < probeDeadline);
+            std::fprintf(stderr, "baseline direct launch requested=%d observed=%s (size=%zu)\n",
+                         requested ? 1 : 0, invocations(probe).c_str(), invocations(probe).size());
+        }
         Check(observed == line, "exactly one real dispatch with the expected launch contract");
     };
     Pump(350);
     click(0);
+    Check(dispatches == std::vector<std::string>{argumentLink.u8string()}, "ordinary link click dispatches the exact original pin");
     waitForLaunch(argumentTarget, "args\n");
     install(upgrade);
     Check(cache.MatchingTarget(versionLink.u8string(), stale.u8string()) == upgrade.u8string() &&
           cache.LaunchPath(versionLink.u8string()) == versionLink.u8string(),
           "safe intact shortcut matches the upgraded window but continues to launch its original link");
     click(1);
+    Check(dispatches == std::vector<std::string>{argumentLink.u8string(), upgrade.u8string()},
+          "upgraded pin click dispatches exactly the new executable");
     waitForLaunch(upgrade, "bare\n");
     install(duplicate);
     click(1);
     Pump(700);
-    Check(invocations(upgrade) == "bare\n" && invocations(duplicate).empty(), "ambiguous version repair issues no launch");
+    Check(dispatches == std::vector<std::string>{argumentLink.u8string(), upgrade.u8string()} &&
+          invocations(upgrade) == "bare\n" && invocations(duplicate).empty(), "ambiguous version repair issues no launch");
     Check(files.values["pin-repair.json"] == expected && session.Snapshot().pinned == prefs.pinned,
           "repair never rewrites configured pins or their saved preferences");
     Check(fs::remove(argumentLink), "simulate deletion of the previously used argument link");

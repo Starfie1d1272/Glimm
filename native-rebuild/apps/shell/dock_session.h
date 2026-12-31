@@ -33,6 +33,8 @@ struct DockSessionOptions {
     std::function<void(POINT)> openNotificationAreaForTest;
     std::function<bool(HWND)> configuredGame;
     std::function<bool()> revealNativeTray;
+    // Observes the real pinned-click path in isolated verification only.
+    std::function<void(const char*, const std::string&)> pinnedActivationTrace;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.

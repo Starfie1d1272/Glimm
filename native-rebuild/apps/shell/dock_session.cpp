@@ -1829,6 +1829,10 @@ struct DockSession::Impl {
             return;
         case dock::Kind::Pinned: {
             launchpad.Hide();
+            const auto trace = [&](const char* stage, const std::string& value) {
+                if (options.verification && options.pinnedActivationTrace) options.pinnedActivationTrace(stage, value);
+            };
+            trace("click", item.path);
             const bool configuredExe = !item.taskbarMirror && item.orderIndex < prefs.pinned.size() &&
                 item.path == prefs.pinned[item.orderIndex] &&
                 !_wcsicmp(std::filesystem::path(OrganizerWide(item.path)).extension().c_str(), L".exe");
@@ -1836,19 +1840,25 @@ struct DockSession::Impl {
                 // Upgrades can happen after the Dock's initial snapshot. Reproject
                 // before activating so the existing AUMID/pending-window rules apply.
                 ResolveTargets();
-                if (!Refresh(true)) return;
+                if (!Refresh(true)) { trace("refresh-failed", item.path); return; }
                 const auto pin = std::find_if(items.begin(), items.end(), [&](const auto& next) {
                     return next.kind == dock::Kind::Pinned && !next.taskbarMirror && next.path == item.path;
                 });
-                if (pin == items.end()) return;
+                if (pin == items.end()) { trace("pin-lost", item.path); return; }
                 item = *pin;
+                trace("reprojected", item.target);
             }
             const auto dispatchPin = [&] {
                 const auto dispatch = item.taskbarMirror ? item.path : shortcutCache.LaunchPath(item.path);
                 // If installation changed again during activation, let the next
                 // click reproject rather than launch a different executable.
-                if (!dispatch.empty() && (!configuredExe || pathKey(dispatch) == pathKey(item.target)))
+                if (!dispatch.empty() && (!configuredExe || pathKey(dispatch) == pathKey(item.target))) {
+                    trace("dispatch", dispatch);
                     OpenDesktopApplication(OrganizerWide(dispatch));
+                } else {
+                    trace("dispatch-refused", dispatch);
+                    trace("projected-target", item.target);
+                }
             };
             if (item.launchOnly) {
                 dispatchPin();
@@ -1857,12 +1867,14 @@ struct DockSession::Impl {
             }
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
                 !item.target.empty() ? item.target : item.path;
-            if (dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click, item.comparisonIdentity,
-                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, target, selected); }) ==
-                dock_sources::ActivationResult::NotFound) {
+            const auto activated = dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click, item.comparisonIdentity,
+                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, target, selected); });
+            trace(activated == dock_sources::ActivationResult::NotFound ? "window-not-found" : "window-matched", target);
+            if (activated == dock_sources::ActivationResult::NotFound) {
                 // Do not launch a second copy while the legacy pin is being
                 // resolved against the registered default shortcut.
                 if (item.appId.empty() && item.comparisonIdentity.empty() && pendingRunningPaths.count(pathKey(item.path))) {
+                    trace("registration-pending", item.path);
                     SetTimer(helper, SettleTimer, 100, nullptr);
                     return;
                 }
