@@ -189,7 +189,7 @@ void PinRepairScenario() {
     };
     makeLink(argumentLink, argumentTarget, L"--tag=\"keep spaces\"");
     makeLink(registeredLink, argumentTarget, L"");
-        makeLink(elevatedLink, argumentTarget, L"", true);
+    makeLink(elevatedLink, argumentTarget, L"", true);
     makeLink(versionLink, stale, L"");
     std::vector<dock_sources::DockShortcutCache::RegisteredApp> catalog{{L"Glimm.Fixture", argumentTarget.native()}};
     dock_sources::DockShortcutCache cache([&] { return catalog; });
@@ -227,6 +227,9 @@ void PinRepairScenario() {
         SendMessageW(session.Handle(), WM_MOUSELEAVE, 0, 0);
         const auto slot = DockWindow::Slot(projection, index);
         const auto point = At(session, slot.x + slot.width / 2, 50);
+        std::printf("pin[%zu] click x=%d y=%d dpi=%u\n", index, GET_X_LPARAM(point), GET_Y_LPARAM(point),
+                    GetDpiForWindow(session.Handle()));
+        std::fflush(stdout);
         SendMessageW(session.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, point);
         SendMessageW(session.Handle(), WM_LBUTTONUP, 0, point);
     };
@@ -239,7 +242,11 @@ void PinRepairScenario() {
         const auto end = GetTickCount64() + 3500;
         do { Pump(20); } while (invocations(image).empty() && GetTickCount64() < end);
         Pump(350);
-        Check(invocations(image) == line, "exactly one real dispatch with the expected launch contract");
+        const auto observed = invocations(image);
+        if (observed != line)
+            std::fprintf(stderr, "launch probe image=%s expected=%s observed=%s (size=%zu) state=%s\n",
+                         image.u8string().c_str(), line, observed.c_str(), observed.size(), OrganizerUtf8(session.State()).c_str());
+        Check(observed == line, "exactly one real dispatch with the expected launch contract");
     };
     Pump(350);
     click(0);
@@ -1349,13 +1356,13 @@ void DragGhostProbe(bool acrylic = false) {
 }
 }  // namespace
 int wmain(int argc, wchar_t** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && wcscmp(argv[1], L"--pin-repair-scenario") == 0) {
         PinRepairScenario();
         std::puts("PASS isolated Dock pin repair, preserved arguments, and ambiguous-link rejection");
         return 0;
     }
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && wcscmp(argv[1], L"--toggle-latency-scenario") == 0) {
         ToggleLatencyProbe();
         std::puts("PASS isolated real Dock repeated toggle latency and first-frame icons");
