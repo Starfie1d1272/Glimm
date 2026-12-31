@@ -11,6 +11,7 @@
 #include "platform/windows/dock/dock_summon_edge.h"
 #include "platform/windows/shell_location.h"
 #include "platform/windows/dock/dock_window.h"
+#include "platform/windows/dock/dock_target_repair.h"
 #include "platform/windows/dock/launchpad_window.h"
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/organizer/organizer_icon_client.h"
@@ -213,6 +214,7 @@ struct DockSession::Impl {
     std::future<std::optional<dock_sources::NativePinSnapshot>> resolvingNativePins;
     ULONGLONG nativePinsReadAt = 0, nativePinsFullReadAt = 0;
     std::set<std::string> defaultAppPaths, pendingRunningPaths;
+    dock_sources::DockShortcutCache shortcutCache;
     dock_sources::InstalledApps defaultApps;
     std::future<dock_sources::InstalledApps> resolvingDefaultApps;
     ULONGLONG defaultAppsCheckedAt = 0;
@@ -872,7 +874,16 @@ struct DockSession::Impl {
     }
     void ResolveTargets() {
         targets.clear();
-        for (const auto& path : prefs.pinned) targets.push_back(dock_sources::ShortcutIdentity(path));
+        shortcutCache.Refresh(prefs.pinned);
+        for (const auto& path : prefs.pinned) {
+            auto identity = dock_sources::ShortcutIdentity(path);
+            const auto repaired = shortcutCache.MatchingTarget(path, identity.path);
+            if (repaired != identity.path) {
+                identity.path = repaired;
+                if (identity.iconPath.empty()) identity.iconPath = repaired;
+            }
+            targets.push_back(std::move(identity));
+        }
         collectionTargets.clear();
         if (!AnimationRequested()) return;
         for (const auto& id : prefs.dockCollections) {
@@ -924,9 +935,10 @@ struct DockSession::Impl {
         // Only adopt the ID when a window confirms the exact registration.
         std::set<std::string> rawPins;
         for (std::size_t i = 0; i < targets.size(); ++i) {
-            const auto key = pathKey(prefs.pinned[i]);
-            if (targets[i].appId.empty() && targets[i].comparisonIdentity.empty() && key.size() >= 4 && key.compare(key.size() - 4, 4, ".exe") == 0)
-                rawPins.insert(key);
+            const auto pin = pathKey(prefs.pinned[i]);
+            if (targets[i].appId.empty() && targets[i].comparisonIdentity.empty() &&
+                pin.size() >= 4 && pin.compare(pin.size() - 4, 4, ".exe") == 0)
+                rawPins.insert(pathKey(targets[i].path));
         }
         for (const auto& pin : nativePins.pins) {
             const auto& identity = pin.second;
@@ -974,14 +986,16 @@ struct DockSession::Impl {
         }
         pendingRunningPaths.clear();
         for (std::size_t i = 0; i < resolved.size(); ++i) {
-            const auto key = pathKey(prefs.pinned[i]);
-            if (!resolved[i].appId.empty() || !resolved[i].comparisonIdentity.empty() || !rawPins.count(key)) continue;
+            const auto pin = pathKey(prefs.pinned[i]);
+            const auto key = pathKey(resolved[i].path);
+            if (pin.size() < 4 || pin.compare(pin.size() - 4, 4, ".exe") != 0 ||
+                !resolved[i].appId.empty() || !resolved[i].comparisonIdentity.empty() || !rawPins.count(key)) continue;
             const auto found = defaultApps.find(key);
             if (found != defaultApps.end() && !found->second.name.empty()) resolved[i].name = found->second.name;
             const dock::RunningApp* match = nullptr;
             for (const auto& app : running) {
                 if (app.appId.empty() || !app.comparisonIdentity.empty() || pathKey(app.executable) != key) continue;
-                if (resolvingDefaultApps.valid() && found == defaultApps.end()) pendingRunningPaths.insert(key);
+                if (resolvingDefaultApps.valid() && found == defaultApps.end()) pendingRunningPaths.insert(pin);
                 const bool registered = found != defaultApps.end() && app.appId == found->second.appId;
                 if (!app.nativePackage && !registered) continue;
                 if (match && match->appId != app.appId) { match = nullptr; break; }
@@ -1787,7 +1801,7 @@ struct DockSession::Impl {
     }
     void Activate(std::size_t index, std::optional<dock_sources::ActivationClick> click = {}, std::size_t displayed = DockWindow::None) {
         if (index >= items.size()) return;
-        const auto item = items[index];
+        auto item = items[index];
         if (displayed == DockWindow::None) {
             for (std::size_t i = 0; const auto candidate = ActiveDock().ItemAt(i); ++i) {
                 if (dock::MotionKey(*candidate) == dock::MotionKey(item)) { displayed = i; break; }
@@ -1815,8 +1829,29 @@ struct DockSession::Impl {
             return;
         case dock::Kind::Pinned: {
             launchpad.Hide();
+            const bool configuredExe = !item.taskbarMirror && item.orderIndex < prefs.pinned.size() &&
+                item.path == prefs.pinned[item.orderIndex] &&
+                !_wcsicmp(std::filesystem::path(OrganizerWide(item.path)).extension().c_str(), L".exe");
+            if (configuredExe && dock_sources::RepairDockTarget(item.path) != item.target) {
+                // Upgrades can happen after the Dock's initial snapshot. Reproject
+                // before activating so the existing AUMID/pending-window rules apply.
+                ResolveTargets();
+                if (!Refresh(true)) return;
+                const auto pin = std::find_if(items.begin(), items.end(), [&](const auto& next) {
+                    return next.kind == dock::Kind::Pinned && !next.taskbarMirror && next.path == item.path;
+                });
+                if (pin == items.end()) return;
+                item = *pin;
+            }
+            const auto dispatchPin = [&] {
+                const auto dispatch = item.taskbarMirror ? item.path : shortcutCache.LaunchPath(item.path);
+                // If installation changed again during activation, let the next
+                // click reproject rather than launch a different executable.
+                if (!dispatch.empty() && (!configuredExe || pathKey(dispatch) == pathKey(item.target)))
+                    OpenDesktopApplication(OrganizerWide(dispatch));
+            };
             if (item.launchOnly) {
-                OpenDesktopApplication(OrganizerWide(item.path));
+                dispatchPin();
                 SetTimer(helper, SettleTimer, 600, nullptr);
                 return;
             }
@@ -1833,7 +1868,7 @@ struct DockSession::Impl {
                 }
                 ActiveDock().RecordAppClick(displayed, target);
                 if (dock_sources::IsWindowsSettings(target)) OpenOrganizerTarget(L"ms-settings:");
-                else OpenDesktopApplication(OrganizerWide(item.path));
+                else dispatchPin();
             }
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;

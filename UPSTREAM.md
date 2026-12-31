@@ -23,6 +23,12 @@ git diff --no-renames --name-status a0435a714804e553391f0d1aa25cfaed06e42820 64f
 
 共同祖先之后公开上游只有一个提交。163 个新增/修改文件（50 A、113 M），另有 5,467 个删除文件。删除主要是 1.2.0 公开模块快照范围变化：宿主、原生材质引擎、账户服务、音乐运行时、网页 UI、安装/打包与资源等。这里完整审计的是**公开差异**；官方安装包的私有实现不能由此推断。禁止直接 merge 该快照或依据删除列表裁剪 Glimm。原有 AGPL、第三方资源许可、来源归属及本分支可独立构建/分发必须保留。
 
+## 2026-12-29：两项单独吸收
+
+- [上游账号测试 UTF-8 修复](https://github.com/HloongDev/Lumedesktop/commit/1883ecf9f3d69cd0bcfb52edbc2312d6b21b1d6f)：仅给 MSVC 的 11 个账号测试目标加 /utf-8；账号库、MinGW 和全局告警策略保持原样。
+- [上游 Dock 目标修复源码](https://github.com/HloongDev/Lumedesktop/blob/d2a51ab275ed9b4887150fc7414374c86edcf378/native-rebuild/platform/windows/dock/dock_target_repair.cpp)：只为有唯一注册身份或同产品安装目录版本证据的旧路径补位，不改原 pin 或参数。已知删除的普通快捷方式仅在系统注册身份唯一时恢复；未知、歧义、共享宿主或提权快捷方式不猜测。WindowsApps 继续由 #110 的包名/AUMID 迁移处理；#112/#113 的托盘逻辑未改。
+- 验证范围：中文 Windows 的 MSVC 账号测试、隔离桌面的实际 Dock 单击和合成应用矩阵。未安装到日用环境，也未把合成覆盖当成真实 WSLg/PWA 或第三方升级验收。
+
 ## 功能吸收批次
 
 以下状态是审计基线，不是发布承诺。**吸收**为已发现独立价值；**融合**需保留 Glimm 现有设计与兼容性；**决策**为用户可感知的产品取舍；**范围**为公开源码或本分支职责限制。只为有意义的功能批次创建 PR/issue，不逐文件开重复 issue。
