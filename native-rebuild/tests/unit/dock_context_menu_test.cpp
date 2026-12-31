@@ -222,23 +222,26 @@ void PinRepairScenario() {
     const auto expected = files.values["pin-repair.json"];
     std::vector<std::string> dispatches;
     lume::shell::DockSessionOptions options{"pin-repair.json", true};
-    options.pinnedActivationTrace = [&](const char* stage, const std::string& value) {
-        std::printf("pin trace: %s %s\n", stage, value.c_str());
+    options.pinnedDispatchObserved = [&](const std::string& path) {
+        std::printf("pin dispatch: %s\n", path.c_str());
         std::fflush(stdout);
-        if (!std::strcmp(stage, "dispatch")) dispatches.push_back(value);
+        dispatches.push_back(path);
     };
     DockSession session(GetModuleHandleW(nullptr), std::move(options), {}, {}, {}, [] { return false; }, &files);
     Check(session.Restore() && session.Running(), "show real Dock on isolated desktop");
-    const std::vector<dock::Item> projection{{dock::Kind::Pinned}, {dock::Kind::Pinned}};
     const auto click = [&](std::size_t index) {
-        SendMessageW(session.Handle(), WM_MOUSELEAVE, 0, 0);
-        const auto slot = DockWindow::Slot(projection, index);
-        const auto point = At(session, slot.x + slot.width / 2, 50);
-        std::printf("pin[%zu] click x=%d y=%d dpi=%u\n", index, GET_X_LPARAM(point), GET_Y_LPARAM(point),
-                    GetDpiForWindow(session.Handle()));
+        const auto window = session.Handle();
+        SendMessageW(window, WM_MOUSELEAVE, 0, 0);
+        const auto bounds = session.PinnedBoundsForVerification(prefs.pinned[index]);
+        Check(bounds.has_value(), "the exact configured pin has current native icon bounds");
+        POINT center{bounds->left + (bounds->right - bounds->left) / 2,
+                     bounds->top + (bounds->bottom - bounds->top) / 2};
+        Check(ScreenToClient(window, &center) != FALSE, "convert the actual icon center to client coordinates");
+        const auto point = MAKELPARAM(center.x, center.y);
+        std::printf("pin[%zu] actual center x=%ld y=%ld dpi=%u\n", index, center.x, center.y, GetDpiForWindow(window));
         std::fflush(stdout);
-        SendMessageW(session.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, point);
-        SendMessageW(session.Handle(), WM_LBUTTONUP, 0, point);
+        SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, point);
+        SendMessageW(window, WM_LBUTTONUP, 0, point);
     };
     const auto invocations = [](fs::path image) {
         image.replace_extension(L".invocations");
@@ -253,17 +256,7 @@ void PinRepairScenario() {
         if (observed != line)
             std::fprintf(stderr, "launch probe image=%s expected=%s observed=%s (size=%zu) state=%s\n",
                          image.u8string().c_str(), line, observed.c_str(), observed.size(), OrganizerUtf8(session.State()).c_str());
-        if (observed.empty() && image == upgrade) {
-            // Diagnose the unchanged desktop-launch endpoint independently
-            // without retrying or accepting the failed repaired-pin dispatch.
-            const auto probe = image.parent_path() / L"baseline-direct-launch.exe";
-            install(probe);
-            const bool requested = OpenDesktopApplication(probe.native());
-            const auto probeDeadline = GetTickCount64() + 3500;
-            do { Pump(20); } while (invocations(probe).empty() && GetTickCount64() < probeDeadline);
-            std::fprintf(stderr, "baseline direct launch requested=%d observed=%s (size=%zu)\n",
-                         requested ? 1 : 0, invocations(probe).c_str(), invocations(probe).size());
-        }
+
         Check(observed == line, "exactly one real dispatch with the expected launch contract");
     };
     Pump(350);

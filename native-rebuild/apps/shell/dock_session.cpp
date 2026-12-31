@@ -1829,10 +1829,6 @@ struct DockSession::Impl {
             return;
         case dock::Kind::Pinned: {
             launchpad.Hide();
-            const auto trace = [&](const char* stage, const std::string& value) {
-                if (options.verification && options.pinnedActivationTrace) options.pinnedActivationTrace(stage, value);
-            };
-            trace("click", item.path);
             const bool configuredExe = !item.taskbarMirror && item.orderIndex < prefs.pinned.size() &&
                 item.path == prefs.pinned[item.orderIndex] &&
                 !_wcsicmp(std::filesystem::path(OrganizerWide(item.path)).extension().c_str(), L".exe");
@@ -1840,24 +1836,20 @@ struct DockSession::Impl {
                 // Upgrades can happen after the Dock's initial snapshot. Reproject
                 // before activating so the existing AUMID/pending-window rules apply.
                 ResolveTargets();
-                if (!Refresh(true)) { trace("refresh-failed", item.path); return; }
+                if (!Refresh(true)) return;
                 const auto pin = std::find_if(items.begin(), items.end(), [&](const auto& next) {
                     return next.kind == dock::Kind::Pinned && !next.taskbarMirror && next.path == item.path;
                 });
-                if (pin == items.end()) { trace("pin-lost", item.path); return; }
+                if (pin == items.end()) return;
                 item = *pin;
-                trace("reprojected", item.target);
             }
             const auto dispatchPin = [&] {
                 const auto dispatch = item.taskbarMirror ? item.path : shortcutCache.LaunchPath(item.path);
                 // If installation changed again during activation, let the next
                 // click reproject rather than launch a different executable.
                 if (!dispatch.empty() && (!configuredExe || pathKey(dispatch) == pathKey(item.target))) {
-                    trace("dispatch", dispatch);
+                    if (options.verification && options.pinnedDispatchObserved) options.pinnedDispatchObserved(dispatch);
                     OpenDesktopApplication(OrganizerWide(dispatch));
-                } else {
-                    trace("dispatch-refused", dispatch);
-                    trace("projected-target", item.target);
                 }
             };
             if (item.launchOnly) {
@@ -1867,14 +1859,12 @@ struct DockSession::Impl {
             }
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
                 !item.target.empty() ? item.target : item.path;
-            const auto activated = dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click, item.comparisonIdentity,
-                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, target, selected); });
-            trace(activated == dock_sources::ActivationResult::NotFound ? "window-not-found" : "window-matched", target);
-            if (activated == dock_sources::ActivationResult::NotFound) {
+            if (dock_sources::ActivateProgram(target, AnimationEnabled(), item.appId, click, item.comparisonIdentity,
+                [&](HWND selected) { ActiveDock().RecordAppClick(displayed, target, selected); }) ==
+                dock_sources::ActivationResult::NotFound) {
                 // Do not launch a second copy while the legacy pin is being
                 // resolved against the registered default shortcut.
                 if (item.appId.empty() && item.comparisonIdentity.empty() && pendingRunningPaths.count(pathKey(item.path))) {
-                    trace("registration-pending", item.path);
                     SetTimer(helper, SettleTimer, 100, nullptr);
                     return;
                 }
@@ -2713,6 +2703,17 @@ std::wstring DockSession::State() const { return impl_->State(); }
 bool DockSession::Running() const { return impl_->Running(); }
 bool DockSession::CanReplaceTaskbar() const { return impl_->CanReplaceTaskbar(); }
 HWND DockSession::Handle() const { return impl_->ActiveDock().Handle(); }
+std::optional<RECT> DockSession::PinnedBoundsForVerification(std::string_view path) const {
+    if (!impl_->options.verification || !impl_->Running()) return {};
+    auto& window = impl_->ActiveDock();
+    for (std::size_t index = 0; const auto item = window.ItemAt(index); ++index) {
+        if (item->kind != dock::Kind::Pinned || item->taskbarMirror || item->path != path) continue;
+        const auto bounds = window.IconBounds(index);
+        if (!IsRectEmpty(&bounds)) return bounds;
+        break;
+    }
+    return {};
+}
 void DockSession::SetGameIdle(bool idle, bool protectDockEdge) { impl_->SetGameIdle(idle, protectDockEdge); }
 void DockSession::ObserveFullscreenEdge(const window_layer::Context& front, bool protectDockEdge) {
     impl_->ObserveFullscreenEdge(front, protectDockEdge);

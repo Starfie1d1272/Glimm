@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace lume::platform::windows::window_layer { struct Context; }
 
@@ -33,8 +34,8 @@ struct DockSessionOptions {
     std::function<void(POINT)> openNotificationAreaForTest;
     std::function<bool(HWND)> configuredGame;
     std::function<bool()> revealNativeTray;
-    // Observes the real pinned-click path in isolated verification only.
-    std::function<void(const char*, const std::string&)> pinnedActivationTrace;
+    // Observes the real pinned dispatch without replacing it, only in verification.
+    std::function<void(const std::string&)> pinnedDispatchObserved;
 };
 // The Dock bar and its launchpad: pinned and running programs, the Lume
 // manager, and a searchable grid of desktop items plus user-added paths.
@@ -52,6 +53,7 @@ public:
     bool Running() const;
     bool CanReplaceTaskbar() const;
     HWND Handle() const;
+    std::optional<RECT> PinnedBoundsForVerification(std::string_view path) const;
     // Re-reads running programs and the manager state (Lume's dot).
     void Refresh();
     void SetGameIdle(bool idle, bool protectDockEdge = false);
